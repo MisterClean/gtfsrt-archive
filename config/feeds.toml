@@ -1,4 +1,4 @@
-version = "2026-11-14.1"
+version = "2026-11-14.2"
 profile = "canary"
 
 [expected]
@@ -117,7 +117,8 @@ name = "RIPTA"
 canary = true
 
 [agencies.static_gtfs]
-url = "https://ripta.com/RIPTA-GTFS.zip"
+# The legacy URL redirects through HTTP; this is its verified HTTPS destination.
+url = "https://ripta.com/system/files/gtfs_file/RIPTA-GTFS.zip"
 
 [[agencies.feeds]]
 id = "ripta-vp"

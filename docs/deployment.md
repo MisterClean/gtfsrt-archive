@@ -7,6 +7,7 @@ Provisioned 2026-11-14 for the private repository
 - Service: `collector`, production, one replica in US East
 - Persistent volume: `archive-spool`, `/data`, 10,000 MB
 - Runtime limits: 1 vCPU and 1 GB; sleep disabled, overlap disabled
+- Build: auto-detected root Dockerfile; start `gtfsrt-archive run`; health `/health`, 60-second startup timeout; 30-second drain
 - Private B2 bucket: `gtfsrt-archive-mclean`
 - B2 endpoint: `https://s3.us-west-001.backblazeb2.com`, region `us-west-001`
 - B2 encryption enabled; lifecycle keeps all versions
@@ -49,3 +50,8 @@ Railway's GitHub integration does not currently have access to the new private
 repository. Deployment uses `railway up` from the committed checkout. Automatic
 deploys on push are not configured; connect the repository after granting the
 Railway GitHub app access to this repository if automatic deploys are desired.
+
+Build/deploy settings are persisted on the Railway service. The repository does
+not rely on legacy `railway.toml`, which stops being read on 2026-12-01. The Dockerfile
+is portable and needs no account-specific build-cache IDs or non-Rust application
+runtime. Recreating the project requires the settings and variables listed above.

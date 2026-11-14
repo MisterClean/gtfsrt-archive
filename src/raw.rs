@@ -320,6 +320,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn raw_export_round_trips_every_observation_and_separates_quarantine() -> Result<()> {
+        let initial = b"\x0a\x07\x0a\x032.0\x18\x01";
+        let changed = b"\x0a\x07\x0a\x032.0\x18\x02";
+        let later = b"\x0a\x07\x0a\x032.0\x18\x03\x80\x08\x01";
+        let malformed = b"\x0a\x07\x0a";
+        let observations: [(&[u8], &str); 6] = [
+            (initial, "success"),
+            (initial, "unchanged"),
+            (changed, "success"),
+            (changed, "success"),
+            (later, "success"),
+            (malformed, "failed"),
+        ];
+        let dir = tempfile::tempdir()?;
+        let outbox = dir.path().join("outbox");
+        let mut journal = Journal::open(dir.path())?;
+        for (index, (body, outcome)) in observations.iter().copied().enumerate() {
+            let mut capture = skipped_capture();
+            capture.attempt_id = index.to_string();
+            capture.scheduled_at += 30_000 * index as i64;
+            capture.started_at = Some(capture.scheduled_at);
+            capture.completed_at = capture.scheduled_at + 1;
+            capture.outcome = outcome.to_owned();
+            capture.http_status = Some(if outcome == "unchanged" { 304 } else { 200 });
+            capture.error_category = (outcome == "failed").then(|| "invalid_protobuf".to_owned());
+            capture.validation_status = if outcome == "failed" {
+                "invalid"
+            } else {
+                "valid"
+            }
+            .to_owned();
+            capture.payload_length = Some(body.len() as u64);
+            capture.payload_sha256 = Some(sha256(body));
+            journal.commit(&capture, (outcome != "unchanged").then_some(body))?;
+        }
+
+        assert_eq!(export_page(&journal, &outbox)?, observations.len());
+        let manifests = list_files(&outbox.join("manifests/raw/v1"))?;
+        assert_eq!(manifests.len(), 1);
+        let manifest: RawManifest =
+            serde_json::from_slice(&zstd::stream::decode_all(fs::File::open(&manifests[0])?)?)?;
+        assert_eq!(manifest.captures.len(), observations.len());
+        assert_eq!(manifest.files.len(), 2);
+        let mut restored = BTreeMap::new();
+        for artifact in &manifest.files {
+            assert!(artifact.path.ends_with(".gtfr.zst"));
+            let bytes = fs::read(outbox.join(&artifact.path))?;
+            assert_eq!(sha256(&bytes), artifact.sha256);
+            assert_eq!(bytes.len() as u64, artifact.bytes);
+            for (hash, body) in decode(&bytes)? {
+                assert!(restored.insert(hash, (&artifact.path, body)).is_none());
+            }
+        }
+        assert_eq!(restored.len(), 4);
+        for (index, ((expected_body, outcome), capture)) in
+            observations.iter().zip(&manifest.captures).enumerate()
+        {
+            assert_eq!(capture.attempt_id, index.to_string());
+            assert_eq!(&capture.outcome, outcome);
+            let hash = capture
+                .payload_sha256
+                .as_deref()
+                .context("capture hash missing")?;
+            let (path, body) = restored
+                .get(hash)
+                .context("capture payload missing from packs")?;
+            assert_eq!(body.as_slice(), *expected_body);
+            if *outcome == "failed" {
+                assert!(!capture.is_valid());
+                assert!(path.starts_with("quarantine/"));
+            } else {
+                assert!(capture.is_valid());
+                assert!(path.starts_with("raw/"));
+            }
+        }
+        Ok(())
+    }
+
     fn skipped_capture() -> Capture {
         Capture {
             attempt_id: "first".to_owned(),
