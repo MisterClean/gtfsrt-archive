@@ -1,0 +1,603 @@
+version = "2026-11-14.1"
+profile = "canary"
+
+[expected]
+agencies = 22
+vehicle_positions = 23
+trip_updates = 23
+alerts = 22
+
+[collector]
+user_agent = "gtfsrt-archive/0.1 (+https://github.com/MisterClean/gtfsrt-archive)"
+connect_timeout_seconds = 5
+request_timeout_seconds = 20
+max_concurrent_requests = 16
+max_requests_per_host = 4
+max_response_bytes = 16777216
+
+[[agencies]]
+id = "mbta"
+name = "MBTA"
+canary = true
+
+[agencies.static_gtfs]
+url = "https://cdn.mbta.com/MBTA_GTFS.zip"
+
+[[agencies.feeds]]
+id = "mbta-vp"
+kind = "vehicle_positions"
+url = "https://cdn.mbta.com/realtime/VehiclePositions.pb"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "mbta-tu"
+kind = "trip_updates"
+url = "https://cdn.mbta.com/realtime/TripUpdates.pb"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "mbta-alerts"
+kind = "alerts"
+url = "https://cdn.mbta.com/realtime/Alerts.pb"
+interval_seconds = 30
+
+[[agencies]]
+id = "cttransit"
+name = "CTtransit"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://www.cttransit.com/sites/default/files/gtfs/googlect_transit.zip"
+
+[[agencies.feeds]]
+id = "cttransit-vp"
+kind = "vehicle_positions"
+url = "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "cttransit-tu"
+kind = "trip_updates"
+url = "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "cttransit-alerts"
+kind = "alerts"
+url = "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/Alert/Alerts.pb"
+interval_seconds = 30
+
+[[agencies]]
+id = "prt"
+name = "Pittsburgh Regional Transit"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://www.rideprt.org/developerresources/GTFS.zip"
+
+[[agencies.feeds]]
+id = "prt-bus-vp"
+kind = "vehicle_positions"
+url = "https://truetime.rideprt.org/gtfsrt-bus/vehicles"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "prt-bus-tu"
+kind = "trip_updates"
+url = "https://truetime.rideprt.org/gtfsrt-bus/trips"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "prt-bus-alerts"
+kind = "alerts"
+url = "https://truetime.rideprt.org/gtfsrt-bus/alerts"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "prt-rail-vp"
+kind = "vehicle_positions"
+url = "https://truetime.rideprt.org/gtfsrt-train/vehicles"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "prt-rail-tu"
+kind = "trip_updates"
+url = "https://truetime.rideprt.org/gtfsrt-train/trips"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "prt-rail-alerts"
+kind = "alerts"
+url = "https://truetime.rideprt.org/gtfsrt-train/alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "ripta"
+name = "RIPTA"
+canary = true
+
+[agencies.static_gtfs]
+url = "https://ripta.com/RIPTA-GTFS.zip"
+
+[[agencies.feeds]]
+id = "ripta-vp"
+kind = "vehicle_positions"
+url = "http://realtime.ripta.com:81/api/vehiclepositions?format=gtfs.proto"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "ripta-tu"
+kind = "trip_updates"
+url = "http://realtime.ripta.com:81/api/tripupdates?format=gtfs.proto"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "ripta-alerts"
+kind = "alerts"
+url = "http://realtime.ripta.com:81/api/servicealerts?format=gtfs.proto"
+interval_seconds = 30
+
+[[agencies]]
+id = "rtd"
+name = "Denver RTD"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://www.rtd-denver.com/files/gtfs/google_transit.zip"
+
+[[agencies.feeds]]
+id = "rtd-vp"
+kind = "vehicle_positions"
+url = "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/VehiclePosition.pb"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "rtd-tu"
+kind = "trip_updates"
+url = "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/TripUpdate.pb"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "rtd-alerts"
+kind = "alerts"
+url = "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/Alerts.pb"
+interval_seconds = 30
+
+[[agencies]]
+id = "bustang"
+name = "CDOT Bustang"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://www.rtd-denver.com/files/gtfs/bustang-co-us.zip"
+
+[[agencies.feeds]]
+id = "bustang-vp"
+kind = "vehicle_positions"
+url = "https://open-data.rtd-denver.com/files/gtfs-rt/cdot/Bustang_VehiclePosition.pb"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "bustang-tu"
+kind = "trip_updates"
+url = "https://open-data.rtd-denver.com/files/gtfs-rt/cdot/Bustang_TripUpdate.pb"
+interval_seconds = 30
+
+[[agencies]]
+id = "wta"
+name = "Whatcom WTA"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://raw.githubusercontent.com/whatcomtrans/publicwtadata/master/GTFS/wta_gtfs_latest.zip"
+
+[[agencies.feeds]]
+id = "wta-vp"
+kind = "vehicle_positions"
+url = "https://bustracker.ridewta.com/gtfsrt/vehicles"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "wta-tu"
+kind = "trip_updates"
+url = "https://bustracker.ridewta.com/gtfsrt/trips"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "wta-alerts"
+kind = "alerts"
+url = "https://bustracker.ridewta.com/gtfsrt/alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "sbmtd"
+name = "Santa Barbara MTD"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://www.sbmtd.gov/google_transit/feed.zip"
+
+[[agencies.feeds]]
+id = "sbmtd-vp"
+kind = "vehicle_positions"
+url = "https://bustracker.sbmtd.gov/gtfsrt/vehicles"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "sbmtd-tu"
+kind = "trip_updates"
+url = "https://bustracker.sbmtd.gov/gtfsrt/trips"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "sbmtd-alerts"
+kind = "alerts"
+url = "https://bustracker.sbmtd.gov/gtfsrt/alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "santa-cruz"
+name = "Santa Cruz METRO"
+canary = true
+
+[agencies.static_gtfs]
+url = "https://developer.scmetro.org/gtfs.zip"
+
+[[agencies.feeds]]
+id = "santa-cruz-vp"
+kind = "vehicle_positions"
+url = "https://rt.scmetro.org/gtfsrt/vehicles"
+interval_seconds = 30
+headers = { "User-Agent" = "Mozilla/5.0", "Accept-Encoding" = "identity" }
+
+[[agencies.feeds]]
+id = "santa-cruz-tu"
+kind = "trip_updates"
+url = "https://rt.scmetro.org/gtfsrt/trips"
+interval_seconds = 30
+headers = { "User-Agent" = "Mozilla/5.0", "Accept-Encoding" = "identity" }
+
+[[agencies.feeds]]
+id = "santa-cruz-alerts"
+kind = "alerts"
+url = "https://rt.scmetro.org/gtfsrt/alerts"
+interval_seconds = 30
+headers = { "User-Agent" = "Mozilla/5.0", "Accept-Encoding" = "identity" }
+
+[[agencies]]
+id = "sacrt"
+name = "Sacramento RT"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://apps.sacrt.com/GTFS/SRTD/google_transit.zip"
+
+[[agencies.feeds]]
+id = "sacrt-vp"
+kind = "vehicle_positions"
+url = "https://bustime.sacrt.com/gtfsrt/vehicles"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "sacrt-tu"
+kind = "trip_updates"
+url = "https://bustime.sacrt.com/gtfsrt/trips"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "sacrt-alerts"
+kind = "alerts"
+url = "https://bustime.sacrt.com/gtfsrt/alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "rta"
+name = "Riverside Transit Agency"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://www.riversidetransit.com/google_transit.zip"
+
+[[agencies.feeds]]
+id = "rta-vp"
+kind = "vehicle_positions"
+url = "https://rtabus.com/gtfsrt/vehicles"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "rta-tu"
+kind = "trip_updates"
+url = "https://rtabus.com/gtfsrt/trips"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "rta-alerts"
+kind = "alerts"
+url = "https://rtabus.com/gtfsrt/alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "gtrans"
+name = "Gardena GTrans"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://ridegtrans.com/gtfs.zip"
+
+[[agencies.feeds]]
+id = "gtrans-vp"
+kind = "vehicle_positions"
+url = "https://mygtbus.ridegtrans.com/gtfsrt/vehicles"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "gtrans-tu"
+kind = "trip_updates"
+url = "https://mygtbus.ridegtrans.com/gtfsrt/trips"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "gtrans-alerts"
+kind = "alerts"
+url = "https://mygtbus.ridegtrans.com/gtfsrt/alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "indygo"
+name = "IndyGo"
+canary = true
+
+[agencies.static_gtfs]
+url = "https://realtime.indygo.net/InfoPoint/gtfs-zip.ashx"
+
+[[agencies.feeds]]
+id = "indygo-vp"
+kind = "vehicle_positions"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=IndyGo&FeedType=VehiclePositions"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "indygo-tu"
+kind = "trip_updates"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=IndyGo&FeedType=TripUpdates"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "indygo-alerts"
+kind = "alerts"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=IndyGo&FeedType=Alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "akron-metro"
+name = "Akron METRO"
+canary = false
+
+[agencies.static_gtfs]
+url = "http://realtimemetro.availtec.com/infopoint/gtfs-zip.ashx"
+
+[[agencies.feeds]]
+id = "akron-metro-vp"
+kind = "vehicle_positions"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=AkronMETRO&FeedType=VehiclePositions"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "akron-metro-tu"
+kind = "trip_updates"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=AkronMETRO&FeedType=TripUpdates"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "akron-metro-alerts"
+kind = "alerts"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=AkronMETRO&FeedType=Alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "kmetro"
+name = "KMetro"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://trackmybus.kmetro.org/infopoint/gtfs-zip.ashx"
+
+[[agencies.feeds]]
+id = "kmetro-vp"
+kind = "vehicle_positions"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=KMetro&FeedType=VehiclePositions"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "kmetro-tu"
+kind = "trip_updates"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=KMetro&FeedType=TripUpdates"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "kmetro-alerts"
+kind = "alerts"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=KMetro&FeedType=Alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "lextran"
+name = "Lextran"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://mystop.lextran.com/InfoPoint/gtfs-zip.ashx"
+
+[[agencies.feeds]]
+id = "lextran-vp"
+kind = "vehicle_positions"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=LexTran&FeedType=VehiclePositions"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "lextran-tu"
+kind = "trip_updates"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=LexTran&FeedType=TripUpdates"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "lextran-alerts"
+kind = "alerts"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=LexTran&FeedType=Alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "gopasco"
+name = "GoPasco"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://gopasco.rideralerts.com/InfoPoint/gtfs-zip.ashx"
+
+[[agencies.feeds]]
+id = "gopasco-vp"
+kind = "vehicle_positions"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=GoPasco&FeedType=VehiclePositions"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "gopasco-tu"
+kind = "trip_updates"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=GoPasco&FeedType=TripUpdates"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "gopasco-alerts"
+kind = "alerts"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=GoPasco&FeedType=Alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "sportran"
+name = "SporTran"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://sportran.rideralerts.com/InfoPoint/gtfs-zip.ashx"
+
+[[agencies.feeds]]
+id = "sportran-vp"
+kind = "vehicle_positions"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=SporTran&FeedType=VehiclePositions"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "sportran-tu"
+kind = "trip_updates"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=SporTran&FeedType=TripUpdates"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "sportran-alerts"
+kind = "alerts"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=SporTran&FeedType=Alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "the-wave"
+name = "The Wave, Mobile"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://realtimemobile.availtec.com/InfoPoint/gtfs-zip.ashx"
+
+[[agencies.feeds]]
+id = "the-wave-vp"
+kind = "vehicle_positions"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=TheWave&FeedType=VehiclePositions"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "the-wave-tu"
+kind = "trip_updates"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=TheWave&FeedType=TripUpdates"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "the-wave-alerts"
+kind = "alerts"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=TheWave&FeedType=Alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "camtran"
+name = "CamTran"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://live.camtranbus.com/InfoPoint/gtfs-zip.ashx"
+
+[[agencies.feeds]]
+id = "camtran-vp"
+kind = "vehicle_positions"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CAMTRAN&FeedType=VehiclePositions"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "camtran-tu"
+kind = "trip_updates"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CAMTRAN&FeedType=TripUpdates"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "camtran-alerts"
+kind = "alerts"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CAMTRAN&FeedType=Alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "cata-sc"
+name = "CATA, State College"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://realtime.catabus.com/InfoPoint/gtfs-zip.ashx"
+
+[[agencies.feeds]]
+id = "cata-sc-vp"
+kind = "vehicle_positions"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CATA-SC&FeedType=VehiclePositions"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "cata-sc-tu"
+kind = "trip_updates"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CATA-SC&FeedType=TripUpdates"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "cata-sc-alerts"
+kind = "alerts"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CATA-SC&FeedType=Alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "wcta-gb"
+name = "WCTA, Greensburg"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://wcta.rideralerts.com/InfoPoint/gtfs-zip.ashx"
+
+[[agencies.feeds]]
+id = "wcta-gb-vp"
+kind = "vehicle_positions"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=WCTA-GB&FeedType=VehiclePositions"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "wcta-gb-tu"
+kind = "trip_updates"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=WCTA-GB&FeedType=TripUpdates"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "wcta-gb-alerts"
+kind = "alerts"
+url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=WCTA-GB&FeedType=Alerts"
+interval_seconds = 30

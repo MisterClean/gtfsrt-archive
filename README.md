@@ -1,0 +1,123 @@
+# gtfsrt-archive
+
+A Rust collector and lossless historical archive for 22 transit agencies, with
+68 GTFS-Realtime endpoints polled every 30 seconds. Built for a single Railway
+container, a persistent volume, and a private Backblaze B2 bucket.
+
+The project is being prepared for open source. Source code is Apache-2.0;
+agency feeds remain subject to their publishers' terms. No payloads or secrets
+are checked into this repository. This is an independent implementation, not a
+fork of gtfsrt.io.
+
+## How it works
+
+```text
+68 configured endpoints (12 enabled in the initial canary)
+  → UTC-slot scheduler, bounded requests, explicit errors and missed slots
+  → fsynced Zstandard payloads + SQLite WAL journal
+  → four-observation Zstandard blocks, packed on five-minute maintenance passes
+  → private B2 objects, SHA-256 download verification, commit manifests last
+  → daily agency/date Parquet, sorted states, stop predictions, exact replay
+```
+
+Collection and maintenance run in separate processes. The maintenance process
+runs at lower OS priority. Railway uses one replica and a mounted `/data` volume;
+its filesystem lock also prevents overlapping collectors. No public domain is
+needed. `/health` exposes operational counts on Railway's internal health port.
+
+Do not wait a day before making a remote backup. Compress recent batches locally
+and upload every five minutes; compact yesterday's observations into Parquet.
+This separates polling reliability from file sizing. The initial raw codec is
+Zstandard level 3. Compression candidates are benchmarked rather than assuming
+the highest compression level is cheapest.
+
+## Run
+
+Use Rust 1.99 (deployment and CI pin 1.99.0). The lockfile is committed.
+
+```sh
+cargo test --locked
+cargo run --locked -- validate-config
+cargo run --release --locked -- --data-dir data --profile canary run
+```
+
+The default profile covers MBTA, IndyGo (MyAvail), Santa Cruz and RIPTA, including
+an empty alert feed and HTTP port 81. `--profile all` enables all 68 endpoints.
+Keep the canary for at least 24 hours and inspect the runbook's acceptance gates
+before expanding. Configuration is explicit in [config/feeds.toml](config/feeds.toml).
+Header authentication uses environment-variable references, never inline keys.
+
+A full supervisor is `run`; independent commands include `collect`, `worker`,
+`export`, `upload`, `static`, `compact --date YYYY-MM-DD`, `validate`,
+`reconstruct`, `restore`, `status`, `retention` and `cost`. See `--help`.
+
+## Storage credentials
+
+Set these **Railway service variables**, using a bucket-scoped B2 application key:
+
+```text
+ARCHIVE_S3_BUCKET
+ARCHIVE_S3_ENDPOINT
+ARCHIVE_S3_REGION
+AWS_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY
+```
+
+Use a private bucket, read/list/write access only, and separate deletion access
+from the collector. Never apply a blanket raw-prefix lifecycle rule. The service
+can collect locally without B2 credentials, but logs clearly report that it has
+no remote backup. Monitor volume capacity while resolving any upload failure.
+
+Every upload is read back and SHA-256 verified before it is marked uploaded.
+Existing conflicting objects are rejected. Run only one uploader per archive
+prefix: the B2 workflow does not rely on unsupported S3 conditional writes.
+Readers select committed manifests, not wildcard unions of every generation.
+
+## Data, fidelity and queries
+
+[Schema documentation](docs/schemas.md) defines the versioned analytical tables,
+nullability, state identity, membership and reconstruction. Observation timestamps
+and publisher timestamps are separate. Empty feeds, repeated observations,
+entity ordering, disappearances, deletion flags and prediction revisions survive.
+
+Typed rows are deduplicated by complete entity state within bounded batches;
+capture membership connects every observation to its states. Trip keys include
+service date and start time when supplied. Full snapshot bytes preserve unknown
+fields, extensions and exact serialization. Deduplication references never reach
+into a batch with an earlier retention deadline.
+
+Daily partitions are organized by schema version, table, agency and UTC scheduled
+date. Tables are sharded around 128 MiB when large. Small daily files are retained
+initially; weekly compaction is a later measured optimization, not a prerequisite
+for correctness. Load only files referenced by the latest committed cumulative
+manifest for each agency/date. See [schema docs](docs/schemas.md) for details.
+
+## Benchmark and operational gates
+
+```sh
+cargo build --release --locked
+./target/release/gtfsrt-archive benchmark /path/to/evidence/payloads bench-output
+./target/release/gtfsrt-archive cost --memory-gb 0.2 --cpu 0.05 --disk-gb 10 --egress-gb 55 --b2-gb 250
+```
+
+The supplied evidence contains four responses per endpoint, **not** a representative
+week. [Benchmark results](docs/benchmark.md) distinguish measured results from
+extrapolations. [Costs](docs/costs.md) shows current provider rates and scenarios.
+The 24-hour canary, seven-day all-feed measurements and production deletion gate
+require actual elapsed collection time and cannot be replaced by unit tests.
+
+Raw deletion is currently **disabled**. `retention` explains the evidence required
+before enabling it. Never remove unuploaded local data to free disk. Follow
+[runbooks](docs/runbooks.md) for outage recovery and rollout.
+
+## Development
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+Official GTFS-Realtime protocol definitions are vendored with their source commit,
+checksum and license in [proto/](proto/). Bindings are generated at build time by
+the pure Rust protobuf compiler; no system `protoc` is required.

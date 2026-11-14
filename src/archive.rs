@@ -1,0 +1,572 @@
+//! Daily Parquet generations and exact replay of valid observations.
+
+mod benchmark;
+mod encode;
+mod schema;
+mod verify;
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{journal::Journal, model::SCHEMA_VERSION};
+
+use encode::{INPUT_BATCH_BYTES, INPUT_BATCH_ROWS, Input, Layout};
+use schema::{ColumnEncoding, Shard, Table, Tables};
+
+pub use benchmark::benchmark;
+pub use verify::{reconstruct, validate};
+
+const COMPRESSION_LEVEL: i32 = 3;
+const PAGE_ROWS: usize = 512;
+const FORMAT_ID: &[u8] = b"gtfsrt-archive/parquet/v1/sorted-distinct-stops-zstd3-plain";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ArchiveFile {
+    pub table: String,
+    pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub rows: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ArchiveManifest {
+    pub schema_version: u32,
+    pub agency: String,
+    pub date: NaiveDate,
+    pub generation: String,
+    pub first_sequence: i64,
+    pub last_sequence: i64,
+    pub capture_count: u64,
+    pub valid_capture_count: u64,
+    pub files: Vec<ArchiveFile>,
+}
+
+struct Partition {
+    digest: Sha256,
+    first_sequence: i64,
+    last_sequence: i64,
+    captures: u64,
+    valid_captures: u64,
+}
+
+impl Partition {
+    fn new(sequence: i64, agency: &str, date: NaiveDate) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(FORMAT_ID);
+        digest.update(date.to_string());
+        digest.update(agency);
+        Self {
+            digest,
+            first_sequence: sequence,
+            last_sequence: sequence,
+            captures: 0,
+            valid_captures: 0,
+        }
+    }
+}
+
+/// Compact a UTC scheduled date at a fixed journal high-water mark.
+///
+/// When late captures arrive, a subsequent pass creates a cumulative generation.
+/// Readers select the generation with the greatest last sequence per agency/date.
+pub fn compact_day(journal: &Journal, outbox: &Path, date: NaiveDate) -> Result<Vec<PathBuf>> {
+    let (start, end) = day_bounds(date)?;
+    fs::create_dir_all(outbox)?;
+    let parent = outbox
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = parent.join(".compact-stage");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(parent.join(".compact.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock).context("another compactor holds the staging lock")?;
+    remove_stage(&stage)?;
+    fs::create_dir(&stage)?;
+
+    let result = compact_partitions(journal, outbox, &stage, date, start, end);
+    let cleanup = remove_stage(&stage);
+    fs2::FileExt::unlock(&lock)?;
+    let manifests = result?;
+    cleanup?;
+    Ok(manifests)
+}
+
+fn remove_stage(stage: &Path) -> Result<()> {
+    match fs::remove_dir_all(stage) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", stage.display())),
+    }
+}
+
+fn day_bounds(date: NaiveDate) -> Result<(i64, i64)> {
+    let start = date
+        .and_hms_opt(0, 0, 0)
+        .context("invalid UTC date")?
+        .and_utc()
+        .timestamp_millis();
+    let end = date
+        .succ_opt()
+        .and_then(|next| next.and_hms_opt(0, 0, 0))
+        .context("invalid next UTC date")?
+        .and_utc()
+        .timestamp_millis();
+    Ok((start, end))
+}
+
+fn compact_partitions(
+    journal: &Journal,
+    outbox: &Path,
+    stage: &Path,
+    date: NaiveDate,
+    start: i64,
+    end: i64,
+) -> Result<Vec<PathBuf>> {
+    let high_water = journal.latest_sequence()?;
+    let mut after = 0;
+    let mut partitions = BTreeMap::new();
+    loop {
+        let page = journal.captures_in_range_after(start, end, None, after, PAGE_ROWS)?;
+        if page.is_empty() {
+            break;
+        }
+        for (sequence, capture) in page {
+            after = sequence;
+            if sequence > high_water {
+                break;
+            }
+            ensure!(
+                valid_agency(&capture.agency_id),
+                "invalid agency identifier"
+            );
+            let partition = partitions
+                .entry(capture.agency_id.clone())
+                .or_insert_with(|| Partition::new(sequence, &capture.agency_id, date));
+            let bytes = serde_json::to_vec(&capture)?;
+            partition.digest.update(sequence.to_be_bytes());
+            partition.digest.update((bytes.len() as u64).to_be_bytes());
+            partition.digest.update(bytes);
+            partition.last_sequence = sequence;
+            partition.captures += 1;
+            partition.valid_captures += u64::from(capture.is_valid());
+        }
+        if after >= high_water {
+            break;
+        }
+    }
+
+    let mut manifests = Vec::new();
+    for (agency, partition) in partitions {
+        let mut manifest = ArchiveManifest {
+            schema_version: SCHEMA_VERSION,
+            agency,
+            date,
+            generation: hex::encode(partition.digest.finalize()),
+            first_sequence: partition.first_sequence,
+            last_sequence: partition.last_sequence,
+            capture_count: partition.captures,
+            valid_capture_count: partition.valid_captures,
+            files: Vec::new(),
+        };
+        let manifest_path = outbox.join(manifest_path(&manifest));
+        if manifest_path.exists() {
+            validate(&manifest_path)?;
+        } else {
+            let paths = table_paths(stage, &manifest);
+            let mut tables = Tables::open(&paths, COMPRESSION_LEVEL, ColumnEncoding::Plain)?;
+            write_partition(journal, &manifest, start, end, &mut tables)?;
+            manifest.files = collect_files(stage, tables.finish()?)?;
+            verify::validate_files(stage, &manifest)?;
+            for file in &manifest.files {
+                install_immutable(
+                    &stage.join(&file.path),
+                    &outbox.join(&file.path),
+                    &file.sha256,
+                )?;
+            }
+            let staged_manifest = stage.join("manifest.json");
+            let mut file = File::create(&staged_manifest)?;
+            serde_json::to_writer_pretty(&mut file, &manifest)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            let (_, hash) = hash_file(&staged_manifest)?;
+            install_immutable(&staged_manifest, &manifest_path, &hash)?;
+            fs::remove_file(staged_manifest)?;
+        }
+        manifests.push(manifest_path);
+    }
+    Ok(manifests)
+}
+
+fn write_partition(
+    journal: &Journal,
+    manifest: &ArchiveManifest,
+    start: i64,
+    end: i64,
+    tables: &mut Tables,
+) -> Result<()> {
+    let mut after = manifest.first_sequence - 1;
+    let mut batch = Vec::<Input>::with_capacity(INPUT_BATCH_ROWS);
+    let mut batch_bytes = 0;
+    let mut next_state = 1;
+    while after < manifest.last_sequence {
+        let page = journal.captures_in_range_after(
+            start,
+            end,
+            Some(&manifest.agency),
+            after,
+            PAGE_ROWS,
+        )?;
+        ensure!(
+            !page.is_empty(),
+            "journal partition changed during compaction"
+        );
+        for (sequence, capture) in page {
+            after = sequence;
+            if sequence > manifest.last_sequence {
+                break;
+            }
+            let payload = if capture.is_valid() {
+                let hash = capture
+                    .payload_sha256
+                    .as_deref()
+                    .context("valid capture has no hash")?;
+                Some(
+                    journal
+                        .read_payload(hash)
+                        .with_context(|| format!("read valid capture {}", capture.attempt_id))?,
+                )
+            } else {
+                None
+            };
+            let length = payload.as_ref().map_or(0, Vec::len);
+            if batch.len() == INPUT_BATCH_ROWS
+                || (!batch.is_empty() && batch_bytes + length > INPUT_BATCH_BYTES)
+            {
+                encode::write_inputs(tables, &batch, &mut next_state, Layout::PRODUCTION)?;
+                batch.clear();
+                batch_bytes = 0;
+            }
+            batch_bytes += length;
+            batch.push(Input {
+                sequence,
+                capture,
+                payload,
+            });
+        }
+    }
+    encode::write_inputs(tables, &batch, &mut next_state, Layout::PRODUCTION)
+}
+
+fn valid_agency(agency: &str) -> bool {
+    !agency.is_empty()
+        && agency
+            .as_bytes()
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn manifest_path(manifest: &ArchiveManifest) -> String {
+    format!(
+        "manifests/parquet/v{}/agency={}/date={}/{}.json",
+        manifest.schema_version, manifest.agency, manifest.date, manifest.generation
+    )
+}
+
+fn collect_files(root: &Path, shards: Vec<Shard>) -> Result<Vec<ArchiveFile>> {
+    shards
+        .into_iter()
+        .map(|Shard { table, path, rows }| {
+            let relative = path
+                .strip_prefix(root)?
+                .to_str()
+                .context("non-UTF8 archive path")?;
+            let (bytes, sha256) = hash_file(&path)?;
+            ensure!(
+                bytes <= 256 * 1024 * 1024,
+                "Parquet shard exceeds upload limit"
+            );
+            Ok(ArchiveFile {
+                table: table.name().into(),
+                path: relative.into(),
+                sha256,
+                bytes,
+                rows,
+            })
+        })
+        .collect()
+}
+
+fn table_base(manifest: &ArchiveManifest, table: Table) -> String {
+    format!(
+        "parquet/v{}/{}/agency={}/date={}/{}",
+        manifest.schema_version,
+        table.name(),
+        manifest.agency,
+        manifest.date,
+        manifest.generation
+    )
+}
+
+fn table_paths(root: &Path, manifest: &ArchiveManifest) -> BTreeMap<Table, PathBuf> {
+    Table::ALL
+        .iter()
+        .map(|&table| (table, root.join(table_base(manifest, table))))
+        .collect()
+}
+
+fn hash_file(path: &Path) -> Result<(u64, String)> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hash = Sha256::new();
+    let bytes = std::io::copy(&mut file, &mut hash)?;
+    Ok((bytes, hex::encode(hash.finalize())))
+}
+
+fn sync_directories(mut path: &Path) -> Result<()> {
+    while !path.as_os_str().is_empty() {
+        File::open(path)?.sync_all()?;
+        let Some(parent) = path.parent() else {
+            break;
+        };
+        path = parent;
+    }
+    Ok(())
+}
+
+fn install_immutable(source: &Path, destination: &Path, hash: &str) -> Result<()> {
+    let parent = destination
+        .parent()
+        .context("archive destination has no parent")?;
+    fs::create_dir_all(parent)?;
+    match fs::hard_link(source, destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            ensure!(
+                hash_file(destination)?.1 == hash,
+                "immutable archive file differs from rebuilt {}",
+                destination.display()
+            );
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("install {}", destination.display()));
+        }
+    }
+    sync_directories(parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use arrow_array::{Array, BooleanArray, StringArray, UInt64Array};
+    use protobuf::{Message, MessageField};
+
+    use crate::{
+        model::{Capture, sha256},
+        proto::gtfs_realtime::{FeedEntity, FeedHeader, FeedMessage, VehiclePosition},
+    };
+
+    fn fixture_feed(entity: Vec<FeedEntity>) -> Vec<u8> {
+        let message = FeedMessage {
+            header: MessageField::some(FeedHeader {
+                gtfs_realtime_version: Some("2.0".into()),
+                timestamp: Some(0),
+                ..Default::default()
+            }),
+            entity,
+            ..Default::default()
+        };
+        // An unknown varint before the header, encoded in more bytes than necessary.
+        let mut bytes = vec![0xa0, 0x06, 0x87, 0x00];
+        message.write_to_vec(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn capture(id: &str, time: i64, body: Option<&[u8]>) -> Capture {
+        let feed = body.map(|bytes| encode::parse_body(bytes).unwrap());
+        Capture {
+            attempt_id: id.into(),
+            agency_id: "test_agency".into(),
+            feed_id: "vehicles".into(),
+            config_version: "test".into(),
+            scheduled_at: time,
+            started_at: Some(time),
+            completed_at: time,
+            outcome: if feed.is_some() {
+                "response"
+            } else {
+                "timeout"
+            }
+            .into(),
+            http_status: feed.as_ref().map(|_| 200),
+            error_category: None,
+            validation_status: if feed.is_some() {
+                "valid"
+            } else {
+                "not_checked"
+            }
+            .into(),
+            feed_timestamp: feed.as_ref().and_then(|feed| feed.header.timestamp),
+            gtfs_rt_version: feed
+                .as_ref()
+                .and_then(|feed| feed.header.gtfs_realtime_version.clone()),
+            incrementality: None,
+            etag: None,
+            last_modified: None,
+            content_type: None,
+            content_encoding: None,
+            payload_length: body.map(|body| body.len() as u64),
+            payload_sha256: body.map(sha256),
+            entity_count: feed.map(|feed| feed.entity.len() as u64),
+            collector_version: "test".into(),
+            schema_version: SCHEMA_VERSION,
+        }
+    }
+
+    fn table_file(manifest: &ArchiveManifest, table: Table) -> &ArchiveFile {
+        manifest
+            .files
+            .iter()
+            .find(|file| file.table == table.name())
+            .unwrap()
+    }
+
+    #[test]
+    fn exact_replay_preserves_presence_disappearance_and_empty_observations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outbox = dir.path().join("outbox");
+        let mut journal = Journal::open(dir.path())?;
+        let date = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let (start, _) = day_bounds(date)?;
+        let mut first = FeedEntity {
+            id: Some("first".into()),
+            is_deleted: Some(false),
+            vehicle: MessageField::some(VehiclePosition {
+                timestamp: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        first.special_fields.mut_unknown_fields().add_varint(555, 2);
+        let second = FeedEntity {
+            id: Some("second".into()),
+            vehicle: MessageField::some(VehiclePosition::new()),
+            ..Default::default()
+        };
+        let full = fixture_feed(vec![first, second.clone()]);
+        let reduced = fixture_feed(vec![second]);
+        let empty = fixture_feed(Vec::new());
+
+        journal.commit(&capture("full", start, Some(&full)), Some(&full))?;
+        let mut unchanged = capture("unchanged", start + 30_000, Some(&full));
+        unchanged.http_status = Some(304);
+        journal.commit(&unchanged, None)?;
+        journal.commit(
+            &capture("reduced", start + 60_000, Some(&reduced)),
+            Some(&reduced),
+        )?;
+        journal.commit(
+            &capture("empty", start + 90_000, Some(&empty)),
+            Some(&empty),
+        )?;
+        journal.commit(&capture("failed", start + 120_000, None), None)?;
+
+        let paths = compact_day(&journal, &outbox, date)?;
+        let manifest = validate(&paths[0])?;
+        assert_eq!(manifest.capture_count, 5);
+        assert_eq!(manifest.valid_capture_count, 4);
+        assert_eq!(table_file(&manifest, Table::Membership).rows, 5);
+        assert_eq!(table_file(&manifest, Table::States).rows, 2);
+        assert_eq!(table_file(&manifest, Table::Bodies).rows, 3);
+        assert_eq!(reconstruct(&paths[0], "full")?, full);
+        assert_eq!(reconstruct(&paths[0], "unchanged")?, full);
+        assert_eq!(reconstruct(&paths[0], "reduced")?, reduced);
+        assert_eq!(reconstruct(&paths[0], "empty")?, empty);
+        assert!(reconstruct(&paths[0], "failed").is_err());
+
+        let states_path = outbox.join(&table_file(&manifest, Table::States).path);
+        let mut reader = schema::reader(&states_path, Table::States, 2)?;
+        let states = reader.next().unwrap()?;
+        let deletion = states
+            .column_by_name("is_deleted")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        assert_eq!(deletion.iter().collect::<Vec<_>>(), vec![Some(false), None]);
+
+        let vehicle_path = outbox.join(&table_file(&manifest, Table::Vehicles).path);
+        let mut reader = schema::reader(&vehicle_path, Table::Vehicles, 2)?;
+        let vehicles = reader.next().unwrap()?;
+        let ids = vehicles
+            .column_by_name("entity_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let timestamps = vehicles
+            .column_by_name("timestamp")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(
+            ids.iter().zip(timestamps.iter()).collect::<Vec<_>>(),
+            vec![(Some("first"), Some(0)), (Some("second"), None)]
+        );
+        assert_eq!(compact_day(&journal, &outbox, date)?, paths);
+        Ok(())
+    }
+
+    #[test]
+    fn retries_partial_publication_and_versions_late_captures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outbox = dir.path().join("outbox");
+        let mut journal = Journal::open(dir.path())?;
+        let date = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let (start, _) = day_bounds(date)?;
+        let empty = fixture_feed(Vec::new());
+        journal.commit(&capture("first", start, Some(&empty)), Some(&empty))?;
+        let published = compact_day(&journal, &outbox, date)?;
+        let expected = fs::read(&published[0])?;
+        let original = validate(&published[0])?;
+
+        // Simulate a crash after some of the immutable files were linked.
+        fs::remove_file(&published[0])?;
+        fs::remove_file(outbox.join(&original.files[0].path))?;
+        let stage = dir.path().join(".compact-stage");
+        fs::create_dir(&stage)?;
+        fs::write(stage.join("interrupted-data"), b"partial")?;
+
+        assert_eq!(compact_day(&journal, &outbox, date)?, published);
+        assert_eq!(fs::read(&published[0])?, expected);
+        assert!(!stage.exists());
+
+        journal.commit(&capture("late", start + 30_000, Some(&empty)), Some(&empty))?;
+        let superseding = compact_day(&journal, &outbox, date)?;
+        assert_ne!(superseding, published);
+        assert_eq!(validate(&published[0])?.capture_count, 1);
+        assert_eq!(validate(&superseding[0])?.capture_count, 2);
+        assert_eq!(reconstruct(&superseding[0], "late")?, empty);
+        assert_eq!(reconstruct(&superseding[0], "first")?, empty);
+
+        fs::write(outbox.join(&original.files[0].path), b"damaged")?;
+        assert!(validate(&published[0]).is_err());
+        assert_eq!(validate(&superseding[0])?.capture_count, 2);
+        Ok(())
+    }
+}

@@ -1,0 +1,7 @@
+.git
+target
+data
+fixtures
+bench-output
+.env*
+.DS_Store
