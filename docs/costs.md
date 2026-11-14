@@ -33,12 +33,21 @@ B2 storage before allowances = 0.00695 × average_stored_GB
 | Lean collector + brief compaction | 0.10 GB | 0.02 vCPU | 5 GB | 45 GB | $4.40 |
 | Working budget | 0.20 GB | 0.05 vCPU | 10 GB | 55 GB | $7.25 |
 | Conservative sustained load | 0.50 GB | 0.15 vCPU | 20 GB | 80 GB | $15.00 |
+| Retained-copy pilot allowance | 0.20 GB | 0.05 vCPU | 40 GB | 160 GB | $17.00 |
 
 Budget roughly **$5–15/month incremental Railway resource usage**, with $8–10 a
 reasonable initial working allowance, subject to the measurements. A standalone
 Hobby account pays at least $5; standalone Pro at least $20. An existing workspace
 with consumed included usage adds approximately the resource usage above. Other
 projects' bills are not included.
+
+For the initial all-feed pilot, allow **$10–20/month** until the measured
+Parquet output and local retention are known. The $17 scenario explicitly
+budgets extra working copies and more outbound Parquet traffic. The $5–15
+range is a smaller steady-state target, not an upper spending bound. The current
+Parquet layout retains exact snapshot bodies as well as typed rows and entity
+fallback; its four-snapshot total is larger than raw blocks alone. Do not assume
+Parquet will reduce total stored bytes merely because it improves query access.
 
 The deployed cap is 1 vCPU and 1 GB RAM, with a 10,000 MB volume. A cap does not
 prove the working-budget scenario. If CPU and RAM stayed at those ceilings for a

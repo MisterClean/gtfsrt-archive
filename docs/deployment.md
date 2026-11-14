@@ -39,6 +39,22 @@ The live container was using about 89 MB at one observed instant; that is not a
 monthly average or a daily compaction peak. See the [startup evidence](evidence/2026-11-14-canary-start.json)
 and [restart evidence](evidence/2026-11-14-canary-redeploy.json).
 
+The release `ef9bb87` passed all 36 Rust tests, formatting, Clippy, and GitHub CI.
+Deployment `2e9c2451-6009-4814-8d96-e77f6bd23ae7` became live at 23:33 UTC.
+The journal then contained 623 successful polls and one explicitly recorded
+offline slot from deployment (99.84% on-time starts across recorded slots).
+At 23:34 UTC, the live restore audit downloaded and decoded an empty RIPTA
+alert feed and a nonempty trip-update feed. No closed UTC day was available yet,
+so the audit correctly reported that live Parquet replay remained pending.
+See [live restore evidence](evidence/2026-11-14-canary-restore.json).
+
+The worker now logs disk/backlog/feed-failure warnings, stops compaction writes
+before consuming its 15% volume reserve, and removes abandoned compaction
+staging. At critical free space, the collector records `disk_pressure` gaps
+without starting new HTTP requests, preserving headroom for the journal and
+in-flight bodies. These guards make capacity exhaustion explicit; they do not
+replace local pruning or adequate volume capacity.
+
 The 24-hour canary cannot pass before 2026-11-15 23:07:52 UTC. The live data is
 still gathering; there is no seven-day report yet. The first short UTC day also
 provides a deployment compaction exercise before a complete service day is available.

@@ -1,0 +1,224 @@
+{
+  "deployment_id": "2e9c2451-6009-4814-8d96-e77f6bd23ae7",
+  "source_commit": "ef9bb87ca3a01236bf3035c42de1ec460ca77e22",
+  "status": "SUCCESS",
+  "health": {
+    "attempts_last_24h": 624,
+    "captures": 624,
+    "disk_free_bytes": 9655214080,
+    "disk_total_bytes": 9741467648,
+    "disk_used_fraction": 0.008854268280376498,
+    "empty_feeds_last_24h": 52,
+    "feeds": {
+      "indygo-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699215070,
+          "entity_count": 6,
+          "feed_timestamp": 1794699201,
+          "scheduled_at": 1794699215057,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "indygo-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699206101,
+          "entity_count": 216,
+          "feed_timestamp": 1794699203,
+          "scheduled_at": 1794699206084,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "indygo-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699226758,
+          "entity_count": 87,
+          "feed_timestamp": 1794699226,
+          "scheduled_at": 1794699226748,
+          "vehicle_timestamps": {
+            "count": 87,
+            "newest": 1794699225,
+            "oldest": 1794699200
+          }
+        },
+        "retry_at": null
+      },
+      "mbta-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699208891,
+          "entity_count": 118,
+          "feed_timestamp": 1794699151,
+          "scheduled_at": 1794699208875,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "mbta-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699231712,
+          "entity_count": 964,
+          "feed_timestamp": 1794699229,
+          "scheduled_at": 1794699231703,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "mbta-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699215189,
+          "entity_count": 478,
+          "feed_timestamp": 1794699214,
+          "scheduled_at": 1794699215179,
+          "vehicle_timestamps": {
+            "count": 478,
+            "newest": 1794699213,
+            "oldest": 1794697984
+          }
+        },
+        "retry_at": null
+      },
+      "ripta-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699216376,
+          "entity_count": 0,
+          "feed_timestamp": 1794699206,
+          "scheduled_at": 1794699216356,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "ripta-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699219965,
+          "entity_count": 112,
+          "feed_timestamp": 1794699206,
+          "scheduled_at": 1794699219940,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "ripta-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699217025,
+          "entity_count": 71,
+          "feed_timestamp": 1794699206,
+          "scheduled_at": 1794699217007,
+          "vehicle_timestamps": {
+            "count": 71,
+            "newest": 1794699190,
+            "oldest": 1794699131
+          }
+        },
+        "retry_at": null
+      },
+      "santa-cruz-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699228284,
+          "entity_count": 2,
+          "feed_timestamp": 1794699218,
+          "scheduled_at": 1794699228256,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "santa-cruz-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699202230,
+          "entity_count": 118,
+          "feed_timestamp": 1794699187,
+          "scheduled_at": 1794699201952,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "santa-cruz-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794699222866,
+          "entity_count": 51,
+          "feed_timestamp": 1794699218,
+          "scheduled_at": 1794699222803,
+          "vehicle_timestamps": {
+            "count": 51,
+            "newest": 1794699216,
+            "oldest": 1794699118
+          }
+        },
+        "retry_at": null
+      }
+    },
+    "gap_categories_last_24h": {
+      "offline": 1
+    },
+    "last_scheduled_at": 1794699231952,
+    "observed_payload_bytes_last_24h": 70519889,
+    "oldest_unuploaded_age_seconds": 253,
+    "on_time_fraction_all_recorded_slots": 0.9983974358974359,
+    "on_time_starts_last_24h": 623,
+    "outcomes_last_24h": {
+      "skipped": 1,
+      "success": 623
+    },
+    "raw_deletion_enabled": false,
+    "remote_configured": true,
+    "request_starts_last_24h": 623,
+    "starts_over_5s_late_last_24h": 0,
+    "timestamp": "2026-11-14T23:33:53.868441926Z",
+    "upload_backlog_warning": false,
+    "uploaded_bytes_total": 43942867
+  },
+  "remote_restore": {
+    "schema_version": 1,
+    "date": "2026-11-14",
+    "completed_at": "2026-11-14T23:34:04.175755209Z",
+    "raw_manifest_key": "manifests/raw/v1/00000000000000000523-00000000000000000623-59097f2f043c2393b7295f7bcc8e5bd8df2e7b0ba724a8c5b435597981210996.json.zst",
+    "raw_manifest_sha256": "59097f2f043c2393b7295f7bcc8e5bd8df2e7b0ba724a8c5b435597981210996",
+    "raw_samples": [
+      {
+        "attempt_id": "11f9191b-06fd-41da-9206-cbfae7d09a45",
+        "feed_id": "ripta-alerts",
+        "pack_key": "raw/v1/feed=ripta-alerts/date=2026-11-14/5587d78b0f25deba7fdbd8dfde92936739a8192d5f103d1acce02695b89faa6a.gtfr.zst",
+        "pack_sha256": "5587d78b0f25deba7fdbd8dfde92936739a8192d5f103d1acce02695b89faa6a",
+        "payload_sha256": "e263fef0701b32a3fd1ddcb45caad3f1d2fc7fb72c1a4876afc504af4bec1b92",
+        "payload_bytes": 15,
+        "valid_capture": true,
+        "protobuf_valid": true,
+        "entity_count": 0
+      },
+      {
+        "attempt_id": "03bb70c3-28da-47d9-b311-f8a65137d4a7",
+        "feed_id": "ripta-tu",
+        "pack_key": "raw/v1/feed=ripta-tu/date=2026-11-14/e98dcefe4fe8a05d510580ec20aad90ac5425dce181ff47cc0941cfd45cf14a0.gtfr.zst",
+        "pack_sha256": "e98dcefe4fe8a05d510580ec20aad90ac5425dce181ff47cc0941cfd45cf14a0",
+        "payload_sha256": "fb63c8b99e8b7daea270efee7d6d4eb1f038bdb7d599bff6b5b56d1e96876dc5",
+        "payload_bytes": 98467,
+        "valid_capture": true,
+        "protobuf_valid": true,
+        "entity_count": 111
+      }
+    ],
+    "parquet": {
+      "status": "no_committed_manifest"
+    }
+  },
+  "validation": {
+    "unit_tests_passed": 36,
+    "format": "passed",
+    "clippy": "passed",
+    "ci_url": "https://github.com/MisterClean/gtfsrt-archive/actions/runs/43653617822",
+    "ci_status": "success"
+  },
+  "scope": "Live raw-object restore and protobuf decode succeeded. No daily Parquet generation was available at this point; its live restore and the 24-hour/seven-day rollout gates remain pending."
+}

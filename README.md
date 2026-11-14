@@ -98,7 +98,7 @@ manifest for each agency/date. See [schema docs](docs/schemas.md) for details.
 
 ```sh
 cargo build --release --locked
-./target/release/gtfsrt-archive benchmark /path/to/evidence/payloads bench-output
+./target/release/gtfsrt-archive benchmark /path/to/evidence bench-output
 ./target/release/gtfsrt-archive cost --memory-gb 0.2 --cpu 0.05 --disk-gb 10 --egress-gb 55 --b2-gb 250
 ```
 
