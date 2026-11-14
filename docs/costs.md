@@ -44,7 +44,12 @@ The deployed cap is 1 vCPU and 1 GB RAM, with a 10,000 MB volume. A cap does not
 prove the working-budget scenario. If CPU and RAM stayed at those ceilings for a
 whole month, they alone would cost about $30. Do not mistake a memory limit for
 measured memory usage. Volume requirements must be revisited before all-agency
-collection or after a prolonged upload outage.
+collection or after a prolonged upload outage. The initial release keeps all
+local copies; its 10 GB volume is sized for the canary, not indefinite collection.
+Short-sample canary estimates including spool, raw and Parquet copies are roughly
+3.3 GB/day. Review the first complete day before expansion. A 40 GB used-volume
+allowance instead of 10 GB adds $4.50/month to these scenarios while verified
+local pruning is being implemented.
 
 ## What the supplied short sample supports
 
@@ -73,8 +78,9 @@ The 200–400 GB/year Parquet estimate in the implementation specification is a
 planning hypothesis derived from MBTA. Replace it with all-feed weeklong results,
 especially because exact snapshot fallback bytes add storage to the typed tables.
 At year-end those volumes cost $1.39–$2.78/month in B2 before allowances. Permanent
-raw at the supplied sample rate adds about 371 GB/year, or $2.58/month at year-end;
-30-day raw would add only about 31 GB, or $0.21/month. Deletion is not enabled yet.
+raw with the chosen level 9 at the short-sample rate adds about 336 GB/year, or
+$2.34/month at year-end; 30-day raw would add about 28 GB, or $0.19/month.
+Deletion is not enabled yet.
 Storage grows during the year; a year-end monthly run rate is not the year's
 average bill. Static versions and manifests are extra.
 

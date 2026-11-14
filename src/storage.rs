@@ -1,4 +1,10 @@
 //! Single-writer S3-compatible upload with SHA-256 read-back verification.
+mod audit;
+
+pub use audit::{
+    ParquetRestore, RESTORE_AUDIT_STATE, RawRestoreSample, RestoreAudit, audit_remote_restore,
+};
+
 use crate::{journal::Journal, model::sha256, raw};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;

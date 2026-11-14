@@ -21,6 +21,8 @@ use parquet::{
     schema::types::ColumnPath,
 };
 
+use super::{DiskReserve, StageFile};
+
 const BATCH_ROWS: usize = 4_096;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
 const SHARD_BYTES: usize = 128 * 1024 * 1024;
@@ -365,7 +367,8 @@ struct TableWriter {
     table: Table,
     schema: SchemaRef,
     props: WriterProperties,
-    writer: Option<ArrowWriter<File>>,
+    reserve: Option<Arc<DiskReserve>>,
+    writer: Option<ArrowWriter<StageFile>>,
     shards: Vec<Shard>,
     columns: Vec<Column>,
     rows: u64,
@@ -374,7 +377,13 @@ struct TableWriter {
 }
 
 impl TableWriter {
-    fn open(path: &Path, table: Table, level: i32, encoding: ColumnEncoding) -> Result<Self> {
+    fn open(
+        path: &Path,
+        table: Table,
+        level: i32,
+        encoding: ColumnEncoding,
+        reserve: Option<&Arc<DiskReserve>>,
+    ) -> Result<Self> {
         let schema = table.schema();
         let properties = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(level)?));
@@ -389,6 +398,7 @@ impl TableWriter {
             table,
             schema,
             props,
+            reserve: reserve.cloned(),
             writer: None,
             shards: Vec::new(),
             columns,
@@ -414,9 +424,9 @@ impl TableWriter {
         Ok(())
     }
 
-    fn open_shard(&self) -> Result<ArrowWriter<File>> {
+    fn open_shard(&self) -> Result<ArrowWriter<StageFile>> {
         let path = shard_path(&self.base, self.shards.len());
-        let file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        let file = StageFile::create(&path, self.reserve.as_ref())?;
         Ok(ArrowWriter::try_new(
             file,
             Arc::clone(&self.schema),
@@ -480,11 +490,18 @@ impl Tables {
         paths: &BTreeMap<Table, PathBuf>,
         level: i32,
         encoding: ColumnEncoding,
+        reserve: Option<&Arc<DiskReserve>>,
     ) -> Result<Self> {
         let mut writers = BTreeMap::new();
         for (&table, path) in paths {
+            if let Some(reserve) = reserve {
+                reserve.check(reserve.allocation_block.saturating_mul(6))?;
+            }
             std::fs::create_dir_all(path.parent().context("table path has no parent")?)?;
-            writers.insert(table, TableWriter::open(path, table, level, encoding)?);
+            writers.insert(
+                table,
+                TableWriter::open(path, table, level, encoding, reserve)?,
+            );
         }
         Ok(Self(writers))
     }

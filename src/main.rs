@@ -68,6 +68,8 @@ enum Commands {
     },
     Status,
     Retention,
+    /// Download and decode committed remote samples once per UTC day.
+    RestoreAudit,
     Restore {
         key: String,
         sha256: String,
@@ -158,6 +160,12 @@ async fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&storage::retention_report(&cli.data_dir)?)?
         ),
+        Commands::RestoreAudit => {
+            let report =
+                storage::audit_remote_restore(&cli.data_dir, storage::require_store()?.as_ref())
+                    .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Commands::Restore {
             key,
             sha256,
@@ -279,7 +287,17 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
                 let dir=data.clone();
                 let result=tokio::task::spawn_blocking(move||maintenance(&dir)).await?;
                 if let Err(error)=result{tracing::error!(error=%format!("{error:#}"),"maintenance failed; retaining all local data");}
-                if let Some(store)=&store{match storage::upload_outbox(&data,Arc::clone(store)).await{Ok(count)=>tracing::info!(count,"upload verification complete"),Err(error)=>tracing::error!(error=%format!("{error:#}"),"upload failed; local copies retained")}}
+                if let Some(store) = &store {
+                    match storage::upload_outbox(&data, Arc::clone(store)).await {
+                        Ok(count) => tracing::info!(count, "upload verification complete"),
+                        Err(error) => tracing::error!(error=%format!("{error:#}"), "upload failed; local copies retained"),
+                    }
+                    match storage::audit_remote_restore(&data, store.as_ref()).await {
+                        Ok(Some(report)) => tracing::info!(report=%serde_json::to_string(&report)?, "remote restore audit passed"),
+                        Ok(None) => {},
+                        Err(error) => tracing::error!(error=%format!("{error:#}"), "remote restore audit failed; retention remains disabled"),
+                    }
+                }
             }
         }
     }
@@ -291,6 +309,10 @@ fn maintenance(data: &Path) -> Result<()> {
     let journal = Journal::open(data)?;
     // Bound each pass so a long outage cannot indefinitely starve upload work.
     for _ in 0..100 {
+        if !maintenance_has_space(data)? {
+            tracing::error!("disk pressure: new exports paused; existing outbox uploads continue");
+            break;
+        }
         if raw::export_page(&journal, &data.join("outbox"))? == 0 {
             break;
         }
@@ -322,9 +344,7 @@ fn maintenance(data: &Path) -> Result<()> {
             let watermark:i64=db.query_row("SELECT COALESCE(MAX(sequence),0) FROM captures WHERE scheduled_at>=?1 AND scheduled_at<?2",[start,end],|r|r.get(0))?;
             let state = format!("compacted:{date}");
             if journal.get_state(&state)?.as_deref() != Some(&watermark.to_string()) {
-                let free = fs2::available_space(data)?;
-                let total = fs2::total_space(data)?;
-                if total > 0 && free as f64 / (total as f64) < 0.15 {
+                if !maintenance_has_space(data)? {
                     tracing::error!("disk pressure: compaction paused to protect collection");
                     break;
                 }
@@ -336,6 +356,7 @@ fn maintenance(data: &Path) -> Result<()> {
         }
     }
     let report = health(data)?;
+    log_health_warnings(&report);
     let summary_path = data.join(format!(
         "outbox/validation/health/{}.json",
         now.format("%Y-%m-%dT%H-%M-%S%.3fZ")
@@ -343,6 +364,38 @@ fn maintenance(data: &Path) -> Result<()> {
     raw::durable_write(&summary_path, &serde_json::to_vec(&report)?)?;
     tracing::info!(summary=%report,"archive health");
     Ok(())
+}
+fn maintenance_has_space(data: &Path) -> Result<bool> {
+    let free = fs2::available_space(data)?;
+    let total = fs2::total_space(data)?;
+    Ok(total == 0 || free as f64 / total as f64 >= 0.15)
+}
+fn log_health_warnings(report: &serde_json::Value) {
+    let used = report["disk_used_fraction"].as_f64().unwrap_or(0.0);
+    if used >= 0.85 {
+        tracing::error!(
+            disk_used_fraction = used,
+            "urgent disk capacity alert; expand the volume before collection exhausts free space"
+        );
+    } else if used >= 0.70 {
+        tracing::warn!(
+            disk_used_fraction = used,
+            "disk capacity warning; review retained data and volume capacity"
+        );
+    }
+    if report["upload_backlog_warning"].as_bool() == Some(true) {
+        tracing::warn!(oldest_unuploaded_age_seconds=%report["oldest_unuploaded_age_seconds"], "upload backlog exceeds fifteen minutes");
+    }
+    if let Some(feeds) = report["feeds"].as_object() {
+        for (feed, progress) in feeds {
+            if progress["consecutive_failures"]
+                .as_u64()
+                .is_some_and(|count| count >= 3)
+            {
+                tracing::warn!(feed, consecutive_failures=%progress["consecutive_failures"], "feed has at least three consecutive failures");
+            }
+        }
+    }
 }
 fn maintenance_lock(data: &Path) -> Result<std::fs::File> {
     fs::create_dir_all(data)?;
@@ -373,6 +426,22 @@ fn health(data: &Path) -> Result<serde_json::Value> {
         })?
         .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()?;
     let late:i64=db.query_row("SELECT COUNT(*) FROM captures WHERE scheduled_at>=?1 AND json_extract(record,'$.started_at')-scheduled_at>5000",[since],|r|r.get(0))?;
+    let (attempts, starts, on_time): (i64, i64, i64) = db.query_row(
+        "SELECT COUNT(*), COUNT(json_extract(record,'$.started_at')),
+            COALESCE(SUM(json_extract(record,'$.started_at') - scheduled_at BETWEEN 0 AND 5000), 0)
+         FROM captures WHERE scheduled_at >= ?1",
+        [since],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let mut gap_query = db.prepare(
+        "SELECT json_extract(record,'$.error_category'), COUNT(*) FROM captures
+         WHERE scheduled_at >= ?1 AND json_extract(record,'$.outcome') = 'skipped' GROUP BY 1",
+    )?;
+    let gap_categories = gap_query
+        .query_map([since], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
     let empty:i64=db.query_row("SELECT COUNT(*) FROM captures WHERE scheduled_at>=?1 AND json_extract(record,'$.validation_status')='valid' AND json_extract(record,'$.entity_count')=0",[since],|r|r.get(0))?;
     let payload_bytes:i64=db.query_row("SELECT COALESCE(SUM(json_extract(record,'$.payload_length')),0) FROM captures WHERE scheduled_at>=?1",[since],|r|r.get(0))?;
     let mut progress =
@@ -401,7 +470,7 @@ fn health(data: &Path) -> Result<serde_json::Value> {
     let free = fs2::available_space(data)?;
     let total = fs2::total_space(data)?;
     Ok(
-        serde_json::json!({"timestamp":Utc::now(),"captures":count,"last_scheduled_at":last,"outcomes_last_24h":outcomes,"starts_over_5s_late_last_24h":late,"empty_feeds_last_24h":empty,"observed_payload_bytes_last_24h":payload_bytes,"uploaded_bytes_total":uploaded_bytes,"oldest_unuploaded_age_seconds":backlog_age,"upload_backlog_warning":backlog_age.is_some_and(|age|age>900),"feeds":feeds,"disk_free_bytes":free,"disk_total_bytes":total,"disk_used_fraction":if total>0{1.0-free as f64/total as f64}else{0.0},"remote_configured":std::env::var_os("ARCHIVE_S3_BUCKET").is_some(),"raw_deletion_enabled":false}),
+        serde_json::json!({"timestamp":Utc::now(),"captures":count,"last_scheduled_at":last,"outcomes_last_24h":outcomes,"starts_over_5s_late_last_24h":late,"attempts_last_24h":attempts,"request_starts_last_24h":starts,"on_time_starts_last_24h":on_time,"on_time_fraction_all_recorded_slots":if attempts>0{Some(on_time as f64/attempts as f64)}else{None},"gap_categories_last_24h":gap_categories,"empty_feeds_last_24h":empty,"observed_payload_bytes_last_24h":payload_bytes,"uploaded_bytes_total":uploaded_bytes,"oldest_unuploaded_age_seconds":backlog_age,"upload_backlog_warning":backlog_age.is_some_and(|age|age>900),"feeds":feeds,"disk_free_bytes":free,"disk_total_bytes":total,"disk_used_fraction":if total>0{1.0-free as f64/total as f64}else{0.0},"remote_configured":std::env::var_os("ARCHIVE_S3_BUCKET").is_some(),"raw_deletion_enabled":false}),
     )
 }
 async fn serve_health(data: PathBuf, shutdown: CancellationToken) -> Result<()> {
@@ -418,5 +487,46 @@ async fn serve_health(data: PathBuf, shutdown: CancellationToken) -> Result<()> 
                 let _=stream.write_all(response.as_bytes()).await;
             });}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipped_slots_remain_in_the_on_time_denominator() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let _journal = Journal::open(data.path())?;
+        let db = rusqlite::Connection::open(data.path().join("archive.sqlite"))?;
+        let now = Utc::now().timestamp_millis();
+        for (index, (outcome, offset, category)) in [
+            ("success", Some(100), None),
+            ("skipped", None, Some("scheduler_delay")),
+            ("failed", Some(6_000), Some("http_status")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let scheduled_at = now - 90_000 + index as i64 * 30_000;
+            let record = serde_json::json!({
+                "outcome": outcome,
+                "started_at": offset.map(|delay| scheduled_at + delay),
+                "error_category": category,
+            });
+            db.execute(
+                "INSERT INTO captures (attempt_id, agency_id, feed_id, scheduled_at, record)
+                 VALUES (?1, 'test-agency', 'test-feed', ?2, ?3)",
+                rusqlite::params![index.to_string(), scheduled_at, record.to_string()],
+            )?;
+        }
+        let report = health(data.path())?;
+        assert_eq!(report["attempts_last_24h"], 3);
+        assert_eq!(report["request_starts_last_24h"], 2);
+        assert_eq!(report["on_time_starts_last_24h"], 1);
+        assert_eq!(report["starts_over_5s_late_last_24h"], 1);
+        assert_eq!(report["gap_categories_last_24h"]["scheduler_delay"], 1);
+        assert_eq!(report["on_time_fraction_all_recorded_slots"], 1.0 / 3.0);
+        Ok(())
     }
 }

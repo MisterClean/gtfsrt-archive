@@ -53,6 +53,14 @@ impl Journal {
         Ok(Self { db, spool })
     }
 
+    pub(crate) fn spool_capacity(&self) -> Result<u64> {
+        fs2::total_space(&self.spool).context("query local spool capacity")
+    }
+
+    pub(crate) fn spool_available(&self) -> Result<u64> {
+        fs2::available_space(&self.spool).context("query available local spool space")
+    }
+
     /// Delete unfinished staging files after acquiring the exclusive collector lock.
     /// A fully published orphan remains available for reuse by its content hash.
     pub(crate) fn recover_spool(&self) -> Result<()> {

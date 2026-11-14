@@ -200,27 +200,46 @@ fn publish_pack(
 }
 
 /// Decodes a raw block and verifies each body hash. Never trusts embedded lengths.
-pub fn decode(mut bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
+pub fn decode(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut result = BTreeMap::new();
-    while !bytes.is_empty() {
+    visit_blocks(bytes, |hash, body| {
+        if let Some(previous) = result.insert(hash.to_owned(), body.to_vec()) {
+            ensure!(previous == body, "hash collision");
+        }
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+/// Verifies each record and visits its body while retaining at most one decompressed block.
+pub(crate) fn visit_blocks(
+    mut reader: impl Read,
+    mut visit: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut header = [0; 24];
+    while reader.read(&mut header[..1])? != 0 {
+        reader.read_exact(&mut header[1..])?;
+        ensure!(&header[..8] == MAGIC, "invalid raw format");
+        let plain_size = u64::from_le_bytes(header[8..16].try_into()?);
+        let compressed_size = u64::from_le_bytes(header[16..24].try_into()?);
         ensure!(
-            bytes.len() >= 24 && &bytes[..8] == MAGIC,
-            "invalid raw format"
-        );
-        let plain_size = u64::from_le_bytes(bytes[8..16].try_into()?);
-        let compressed_size = u64::from_le_bytes(bytes[16..24].try_into()?);
-        ensure!(
-            plain_size <= MAX_BLOCK as u64 && compressed_size <= (bytes.len() - 24) as u64,
+            plain_size <= MAX_BLOCK as u64
+                && compressed_size <= zstd::zstd_safe::compress_bound(MAX_BLOCK) as u64,
             "invalid raw block lengths"
         );
-        let end = 24 + usize::try_from(compressed_size)?;
         let mut decoded = Vec::new();
-        zstd::stream::read::Decoder::new(&bytes[24..end])?
-            .take(MAX_BLOCK as u64 + 1)
+        let mut decoder = zstd::stream::read::Decoder::new(reader.by_ref().take(compressed_size))?;
+        decoder.window_log_max(27)?;
+        decoder
+            .by_ref()
+            .take(plain_size + 1)
             .read_to_end(&mut decoded)?;
+        let compressed = decoder.finish();
         ensure!(
-            decoded.len() as u64 == plain_size,
-            "raw decoded size mismatch"
+            decoded.len() as u64 == plain_size
+                && compressed.buffer().is_empty()
+                && compressed.get_ref().limit() == 0,
+            "raw block length mismatch"
         );
         let mut remaining = decoded.as_slice();
         while !remaining.is_empty() {
@@ -231,14 +250,11 @@ pub fn decode(mut bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
             ensure!(length <= remaining.len(), "truncated body");
             let body = &remaining[..length];
             ensure!(sha256(body) == hash, "raw payload checksum mismatch");
-            if let Some(previous) = result.insert(hash, body.to_vec()) {
-                ensure!(previous == body, "hash collision");
-            }
+            visit(&hash, body)?;
             remaining = &remaining[length..];
         }
-        bytes = &bytes[end..];
     }
-    Ok(result)
+    Ok(())
 }
 
 pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {

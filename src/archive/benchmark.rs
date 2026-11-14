@@ -398,7 +398,7 @@ fn write_fixture_partition(
             .count() as u64,
         files: Vec::new(),
     };
-    let mut tables = Tables::open(&table_paths(root, &manifest), level, encoding)?;
+    let mut tables = Tables::open(&table_paths(root, &manifest), level, encoding, None)?;
     let mut start = 0;
     let mut batch_bytes = 0;
     let mut next_state = 1;

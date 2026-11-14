@@ -8,8 +8,9 @@ mod verify;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -28,6 +29,74 @@ pub use verify::{reconstruct, validate};
 const COMPRESSION_LEVEL: i32 = 3;
 const PAGE_ROWS: usize = 512;
 const FORMAT_ID: &[u8] = b"gtfsrt-archive/parquet/v1/sorted-distinct-stops-zstd3-plain";
+
+struct DiskReserve {
+    available: Box<dyn Fn() -> io::Result<u64> + Send + Sync>,
+    minimum: u64,
+    allocation_block: u64,
+}
+
+impl DiskReserve {
+    fn for_path(path: &Path) -> Result<Self> {
+        let stats = fs2::statvfs(path).context("read compaction volume capacity")?;
+        let path = path.to_owned();
+        Ok(Self {
+            available: Box::new(move || fs2::available_space(&path)),
+            minimum: (u128::from(stats.total_space()) * 15).div_ceil(100) as u64,
+            allocation_block: stats.allocation_granularity(),
+        })
+    }
+
+    fn check(&self, pending_bytes: u64) -> io::Result<()> {
+        let free = (self.available)()?;
+        // Account for a partly used filesystem block and file metadata.
+        let needed = self
+            .minimum
+            .saturating_add(self.allocation_block)
+            .saturating_add(pending_bytes);
+        if free < needed {
+            return Err(io::Error::new(
+                ErrorKind::StorageFull,
+                format!(
+                    "disk pressure: compaction paused to protect the 15% volume reserve \
+                     ({free} bytes available, {needed} required)"
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct StageFile {
+    file: File,
+    reserve: Option<Arc<DiskReserve>>,
+}
+
+impl StageFile {
+    fn create(path: &Path, reserve: Option<&Arc<DiskReserve>>) -> Result<Self> {
+        if let Some(reserve) = reserve {
+            reserve.check(0)?;
+        }
+        let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
+        Ok(Self {
+            file,
+            reserve: reserve.cloned(),
+        })
+    }
+}
+
+impl Write for StageFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(reserve) = &self.reserve {
+            reserve.check(bytes.len() as u64)?;
+        }
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ArchiveFile {
@@ -80,8 +149,17 @@ impl Partition {
 /// When late captures arrive, a subsequent pass creates a cumulative generation.
 /// Readers select the generation with the greatest last sequence per agency/date.
 pub fn compact_day(journal: &Journal, outbox: &Path, date: NaiveDate) -> Result<Vec<PathBuf>> {
-    let (start, end) = day_bounds(date)?;
     fs::create_dir_all(outbox)?;
+    let reserve = Arc::new(DiskReserve::for_path(outbox)?);
+    compact_day_with_reserve(journal, outbox, date, &reserve)
+}
+
+fn compact_day_with_reserve(
+    journal: &Journal,
+    outbox: &Path,
+    date: NaiveDate,
+    reserve: &Arc<DiskReserve>,
+) -> Result<Vec<PathBuf>> {
     let parent = outbox
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -95,9 +173,10 @@ pub fn compact_day(journal: &Journal, outbox: &Path, date: NaiveDate) -> Result<
         .open(parent.join(".compact.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("another compactor holds the staging lock")?;
     remove_stage(&stage)?;
+    reserve.check(0)?;
     fs::create_dir(&stage)?;
 
-    let result = compact_partitions(journal, outbox, &stage, date, start, end);
+    let result = compact_partitions(journal, outbox, &stage, date, reserve);
     let cleanup = remove_stage(&stage);
     fs2::FileExt::unlock(&lock)?;
     let manifests = result?;
@@ -133,9 +212,9 @@ fn compact_partitions(
     outbox: &Path,
     stage: &Path,
     date: NaiveDate,
-    start: i64,
-    end: i64,
+    reserve: &Arc<DiskReserve>,
 ) -> Result<Vec<PathBuf>> {
+    let (start, end) = day_bounds(date)?;
     let high_water = journal.latest_sequence()?;
     let mut after = 0;
     let mut partitions = BTreeMap::new();
@@ -187,10 +266,26 @@ fn compact_partitions(
             validate(&manifest_path)?;
         } else {
             let paths = table_paths(stage, &manifest);
-            let mut tables = Tables::open(&paths, COMPRESSION_LEVEL, ColumnEncoding::Plain)?;
+            let mut tables = Tables::open(
+                &paths,
+                COMPRESSION_LEVEL,
+                ColumnEncoding::Plain,
+                Some(reserve),
+            )?;
             write_partition(journal, &manifest, start, end, &mut tables)?;
             manifest.files = collect_files(stage, tables.finish()?)?;
             verify::validate_files(stage, &manifest)?;
+            let staged_manifest = stage.join("manifest.json");
+            let mut bytes = serde_json::to_vec_pretty(&manifest)?;
+            bytes.push(b'\n');
+            let mut file = StageFile::create(&staged_manifest, Some(reserve))?;
+            file.write_all(&bytes)?;
+            file.file.sync_all()?;
+            let hash = crate::model::sha256(&bytes);
+            // Hard links reuse the data blocks. Budget a block for each potential
+            // directory level and link before exposing any of this generation.
+            let publication_blocks = (manifest.files.len() as u64 + 1).saturating_mul(8);
+            reserve.check(publication_blocks.saturating_mul(reserve.allocation_block))?;
             for file in &manifest.files {
                 install_immutable(
                     &stage.join(&file.path),
@@ -198,12 +293,6 @@ fn compact_partitions(
                     &file.sha256,
                 )?;
             }
-            let staged_manifest = stage.join("manifest.json");
-            let mut file = File::create(&staged_manifest)?;
-            serde_json::to_writer_pretty(&mut file, &manifest)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            let (_, hash) = hash_file(&staged_manifest)?;
             install_immutable(&staged_manifest, &manifest_path, &hash)?;
             fs::remove_file(staged_manifest)?;
         }
@@ -369,6 +458,21 @@ fn install_immutable(source: &Path, destination: &Path, hash: &str) -> Result<()
 }
 
 #[cfg(test)]
+pub(crate) fn compact_test_day(
+    journal: &Journal,
+    outbox: &Path,
+    date: NaiveDate,
+) -> Result<Vec<PathBuf>> {
+    fs::create_dir_all(outbox)?;
+    let reserve = Arc::new(DiskReserve {
+        available: Box::new(|| Ok(1_000_000_000)),
+        minimum: 150_000_000,
+        allocation_block: 4_096,
+    });
+    compact_day_with_reserve(journal, outbox, date, &reserve)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -485,7 +589,7 @@ mod tests {
         )?;
         journal.commit(&capture("failed", start + 120_000, None), None)?;
 
-        let paths = compact_day(&journal, &outbox, date)?;
+        let paths = compact_test_day(&journal, &outbox, date)?;
         let manifest = validate(&paths[0])?;
         assert_eq!(manifest.capture_count, 5);
         assert_eq!(manifest.valid_capture_count, 4);
@@ -528,7 +632,56 @@ mod tests {
             ids.iter().zip(timestamps.iter()).collect::<Vec<_>>(),
             vec![(Some("first"), Some(0)), (Some("second"), None)]
         );
-        assert_eq!(compact_day(&journal, &outbox, date)?, paths);
+        assert_eq!(compact_test_day(&journal, &outbox, date)?, paths);
+        Ok(())
+    }
+
+    #[test]
+    fn disk_pressure_discards_unpublished_stage_and_preserves_committed_generation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outbox = dir.path().join("outbox");
+        let stage = dir.path().join(".compact-stage");
+        let mut journal = Journal::open(dir.path())?;
+        let date = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let (start, _) = day_bounds(date)?;
+        let empty = fixture_feed(Vec::new());
+        journal.commit(&capture("first", start, Some(&empty)), Some(&empty))?;
+        let published = compact_test_day(&journal, &outbox, date)?;
+        let published_files = crate::raw::list_files(&outbox)?;
+        journal.commit(&capture("late", start + 30_000, Some(&empty)), Some(&empty))?;
+
+        let stage_to_measure = stage.clone();
+        let minimum = 150_000_000;
+        let allocation_block = 4_096;
+        let reserve = Arc::new(DiskReserve {
+            available: Box::new(move || {
+                let staged = crate::raw::list_files(&stage_to_measure).map_err(io::Error::other)?;
+                for path in staged {
+                    if path.metadata()?.len() > 0 {
+                        // At least one write landed. There is room for metadata
+                        // but no room for the next data write above the floor.
+                        return Ok(minimum + allocation_block);
+                    }
+                }
+                Ok(1_000_000_000)
+            }),
+            minimum,
+            allocation_block,
+        });
+
+        for _ in 0..2 {
+            let error = compact_day_with_reserve(&journal, &outbox, date, &reserve).unwrap_err();
+            assert!(format!("{error:#}").contains("15% volume reserve"));
+            assert!(!stage.exists());
+            assert_eq!(crate::raw::list_files(&outbox)?, published_files);
+        }
+        assert_eq!(reconstruct(&published[0], "first")?, empty);
+        assert_eq!(journal.read_payload(&sha256(&empty))?, empty);
+
+        let retried = compact_test_day(&journal, &outbox, date)?;
+        assert_ne!(retried, published);
+        assert_eq!(validate(&retried[0])?.capture_count, 2);
+        assert_eq!(reconstruct(&retried[0], "late")?, empty);
         Ok(())
     }
 
@@ -541,7 +694,7 @@ mod tests {
         let (start, _) = day_bounds(date)?;
         let empty = fixture_feed(Vec::new());
         journal.commit(&capture("first", start, Some(&empty)), Some(&empty))?;
-        let published = compact_day(&journal, &outbox, date)?;
+        let published = compact_test_day(&journal, &outbox, date)?;
         let expected = fs::read(&published[0])?;
         let original = validate(&published[0])?;
 
@@ -552,12 +705,12 @@ mod tests {
         fs::create_dir(&stage)?;
         fs::write(stage.join("interrupted-data"), b"partial")?;
 
-        assert_eq!(compact_day(&journal, &outbox, date)?, published);
+        assert_eq!(compact_test_day(&journal, &outbox, date)?, published);
         assert_eq!(fs::read(&published[0])?, expected);
         assert!(!stage.exists());
 
         journal.commit(&capture("late", start + 30_000, Some(&empty)), Some(&empty))?;
-        let superseding = compact_day(&journal, &outbox, date)?;
+        let superseding = compact_test_day(&journal, &outbox, date)?;
         assert_ne!(superseding, published);
         assert_eq!(validate(&published[0])?.capture_count, 1);
         assert_eq!(validate(&superseding[0])?.capture_count, 2);

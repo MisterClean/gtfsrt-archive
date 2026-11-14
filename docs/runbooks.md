@@ -89,6 +89,24 @@ coverage and resolve historical schedule candidates as described in
 
 ## Restore and verify a sample
 
+The maintenance worker performs one remote sample audit per UTC date when a
+verified raw manifest is available. Run `gtfsrt-archive restore-audit` to
+request the same check outside the maintenance loop. The audit reads the
+actual bucket objects and confirms compressed and payload SHA-256 checksums,
+lengths, and protobuf semantics. It includes valid empty and nonempty
+examples and a quarantine example when present in the sampled manifest.
+When a usable committed Parquet generation exists, it downloads the required
+shards and reconstructs a source capture byte for byte. A report without a
+Parquet sample states that explicitly. Newly committed generations receive
+consideration at the next UTC day's audit.
+
+Successful reports go to `outbox/validation/restore/YYYY-MM-DD.json` and
+are included in the next upload pass. Missing or damaged objects and
+insufficient scratch space leave verification incomplete. The audit keeps
+the 15% volume reserve and cleans up temporary downloads. These audits check
+sampled objects. Use the following procedure to verify a particular
+generation or a larger range of retained data.
+
 1. Choose a known committed Parquet generation. Use its manifest key and the
    SHA-256 from the upload receipt or a separately retained integrity record.
 2. Run `gtfsrt-archive restore KEY SHA256 RESTORE_DIR/KEY` for the manifest,

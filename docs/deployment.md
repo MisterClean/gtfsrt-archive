@@ -30,6 +30,19 @@ were validated offline. There are synthetic regression tests for interrupted
 writes/publication and storage dependency failures; this is not evidence of a
 seven-day live soak test.
 
+Collection began at 2026-11-14 23:07:52 UTC. The first five-minute window had
+120 successful captures, including ten valid empty feeds, with no starts more
+than five seconds late. A redeploy preserved the journal and verified upload
+receipts; by 23:24 UTC the service had 402 successful captures and no reported
+poll failures. Each uploaded object was downloaded again for SHA-256 verification.
+The live container was using about 89 MB at one observed instant; that is not a
+monthly average or a daily compaction peak. See the [startup evidence](evidence/2026-11-14-canary-start.json)
+and [restart evidence](evidence/2026-11-14-canary-redeploy.json).
+
+The 24-hour canary cannot pass before 2026-11-15 23:07:52 UTC. The live data is
+still gathering; there is no seven-day report yet. The first short UTC day also
+provides a deployment compaction exercise before a complete service day is available.
+
 Still time-dependent or deliberately disabled:
 
 1. At least 24 hours of canary data and live restoration evidence before expansion.

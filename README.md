@@ -49,7 +49,7 @@ Header authentication uses environment-variable references, never inline keys.
 
 A full supervisor is `run`; independent commands include `collect`, `worker`,
 `export`, `upload`, `static`, `compact --date YYYY-MM-DD`, `validate`,
-`reconstruct`, `restore`, `status`, `retention` and `cost`. See `--help`.
+`reconstruct`, `restore`, `restore-audit`, `status`, `retention` and `cost`. See `--help`.
 
 ## Storage credentials
 
@@ -69,6 +69,8 @@ can collect locally without B2 credentials, but logs clearly report that it has
 no remote backup. Monitor volume capacity while resolving any upload failure.
 
 Every upload is read back and SHA-256 verified before it is marked uploaded.
+The worker also downloads and decodes committed samples daily, recording the
+restore audit under `validation/restore/`.
 Existing conflicting objects are rejected. Run only one uploader per archive
 prefix: the B2 workflow does not rely on unsupported S3 conditional writes.
 Readers select committed manifests, not wildcard unions of every generation.

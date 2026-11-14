@@ -30,6 +30,7 @@ const MAX_START_DELAY_MS: i64 = 5_000;
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
 const RATE_LIMIT_BACKOFF_MS: i64 = 60_000;
 const GAP_BATCH_SIZE: usize = 512;
+const MIN_JOURNAL_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 
 type SharedJournal = Arc<CollectorJournal>;
 
@@ -98,6 +99,11 @@ pub async fn collect(
         });
     }
 
+    let max_in_flight = endpoints
+        .len()
+        .min(config.collector.max_concurrent_requests);
+    let spool_capacity = with_journal(&journal, |journal| journal.spool_capacity()).await?;
+    let minimum_free_bytes = minimum_spool_space(spool_capacity, max_response_bytes, max_in_flight);
     let mut tasks = JoinSet::new();
     for endpoint in endpoints {
         let runtime = Runtime {
@@ -107,6 +113,7 @@ pub async fn collect(
             journal: Arc::clone(&journal),
             cancellation: cancellation.clone(),
             max_response_bytes,
+            minimum_free_bytes,
         };
         tasks.spawn(async move {
             let result = run_endpoint(&endpoint, &runtime).await;
@@ -127,6 +134,14 @@ pub async fn collect(
         }
     }
     failure.map_or(Ok(()), Err)
+}
+
+fn minimum_spool_space(capacity: u64, max_response_bytes: usize, max_in_flight: usize) -> u64 {
+    let journal_reserve = (capacity / 100).max(MIN_JOURNAL_RESERVE_BYTES);
+    // Reserve room for every outstanding response, including incompressible payloads.
+    let max_blob =
+        (zstd::zstd_safe::compress_bound(max_response_bytes) as u64).saturating_add(4096);
+    journal_reserve.saturating_add(max_blob.saturating_mul(max_in_flight as u64))
 }
 
 fn client(config: &CollectorConfig) -> Result<Client> {
@@ -164,6 +179,7 @@ struct Runtime {
     journal: SharedJournal,
     cancellation: CancellationToken,
     max_response_bytes: usize,
+    minimum_free_bytes: u64,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -301,8 +317,7 @@ impl Endpoint {
 
     fn gap(&self, slot: i64, category: &str) -> Capture {
         let mut capture = self.pending_capture(slot);
-        capture.outcome = "skipped".to_owned();
-        capture.error_category = Some(category.to_owned());
+        mark_gap(&mut capture, category);
         capture
     }
 
@@ -315,6 +330,12 @@ impl Endpoint {
     fn max_delay_ms(&self) -> i64 {
         MAX_START_DELAY_MS.min(self.interval_ms - 1)
     }
+}
+
+fn mark_gap(capture: &mut Capture, category: &str) {
+    capture.completed_at = now_ms();
+    capture.outcome = "skipped".to_owned();
+    capture.error_category = Some(category.to_owned());
 }
 
 async fn run_endpoint(endpoint: &Endpoint, runtime: &Runtime) -> Result<()> {
@@ -413,10 +434,14 @@ async fn poll_slot(
 ) -> Result<()> {
     let mut capture = endpoint.pending_capture(slot);
     let reservation = capture.clone();
-    with_journal(&runtime.journal, move |journal| {
-        journal.reserve_attempt(&reservation)
+    let minimum_free_bytes = runtime.minimum_free_bytes;
+    let reserved = with_journal(&runtime.journal, move |journal| {
+        reserve_slot(journal, reservation, minimum_free_bytes)
     })
     .await?;
+    if !reserved {
+        return Ok(());
+    }
     let category = if runtime.cancellation.is_cancelled() {
         Some("shutdown")
     } else if now_ms() > deadline_ms {
@@ -426,9 +451,7 @@ async fn poll_slot(
     };
     if let Some(category) = category {
         drop(host);
-        capture.completed_at = now_ms();
-        capture.outcome = "skipped".to_owned();
-        capture.error_category = Some(category.to_owned());
+        mark_gap(&mut capture, category);
         return with_journal(&runtime.journal, move |journal| {
             journal.commit(&capture, None)
         })
@@ -456,6 +479,20 @@ async fn poll_slot(
         journal.commit_with_state(&capture, payload.as_deref(), Some((&key, &state)))
     })
     .await
+}
+
+fn reserve_slot(
+    journal: &mut Journal,
+    mut capture: Capture,
+    minimum_free_bytes: u64,
+) -> Result<bool> {
+    if journal.spool_available()? < minimum_free_bytes {
+        mark_gap(&mut capture, "disk_pressure");
+        journal.commit(&capture, None)?;
+        return Ok(false);
+    }
+    journal.reserve_attempt(&capture)?;
+    Ok(true)
 }
 
 fn next_slot(endpoint: &Endpoint, slot: i64) -> Result<i64> {
@@ -896,6 +933,44 @@ mod tests {
             gap.error_category.as_deref() == Some("offline") && gap.started_at.is_none()
         }));
         assert_eq!(next, 122_500);
+    }
+
+    #[test]
+    fn low_spool_space_records_gap_without_reserving_an_http_attempt() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut journal = Journal::open(data.path())?;
+        let endpoint = endpoint();
+        let skipped = endpoint.pending_capture(2_500);
+        assert!(!reserve_slot(&mut journal, skipped, u64::MAX)?);
+        let gap = &journal.captures_after(0, 1)?[0].1;
+        assert_eq!(gap.scheduled_at, 2_500);
+        assert_eq!(gap.outcome, "skipped");
+        assert_eq!(gap.error_category.as_deref(), Some("disk_pressure"));
+        assert_eq!(gap.started_at, None);
+        journal.recover_pending(3_000)?;
+        assert_eq!(journal.latest_sequence()?, 1);
+
+        let next = endpoint.pending_capture(32_500);
+        assert!(reserve_slot(&mut journal, next.clone(), 0)?);
+        journal.recover_pending(33_000)?;
+        let resumed = &journal.captures_after(1, 1)?[0].1;
+        assert_eq!(resumed.attempt_id, next.attempt_id);
+        assert_eq!(resumed.error_category.as_deref(), Some("interrupted"));
+        Ok(())
+    }
+
+    #[test]
+    fn spool_reserve_includes_journal_headroom_and_all_inflight_bodies() {
+        assert_eq!(
+            minimum_spool_space(1_000_000_000, 0, 0),
+            MIN_JOURNAL_RESERVE_BYTES
+        );
+        assert_eq!(minimum_spool_space(10_000_000_000, 0, 0), 100_000_000);
+        let payload_limit = 16 * 1024 * 1024;
+        assert!(
+            minimum_spool_space(10_000_000_000, payload_limit, 12)
+                > 100_000_000 + 12 * payload_limit as u64
+        );
     }
 
     #[test]

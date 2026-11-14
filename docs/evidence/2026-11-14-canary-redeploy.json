@@ -1,0 +1,192 @@
+{
+  "deployment_id": "c23b3c74-68f7-4ee3-8a53-dffd126c7777",
+  "source_commit": "6078cdb",
+  "status": "SUCCESS",
+  "health": {
+    "captures": 402,
+    "disk_free_bytes": 9661816832,
+    "disk_total_bytes": 9741467648,
+    "disk_used_fraction": 0.008176469796761343,
+    "empty_feeds_last_24h": 34,
+    "feeds": {
+      "indygo-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698675070,
+          "entity_count": 6,
+          "feed_timestamp": 1794698661,
+          "scheduled_at": 1794698675057,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "indygo-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698666100,
+          "entity_count": 213,
+          "feed_timestamp": 1794698665,
+          "scheduled_at": 1794698666084,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "indygo-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698656761,
+          "entity_count": 86,
+          "feed_timestamp": 1794698656,
+          "scheduled_at": 1794698656748,
+          "vehicle_timestamps": {
+            "count": 86,
+            "newest": 1794698655,
+            "oldest": 1794698623
+          }
+        },
+        "retry_at": null
+      },
+      "mbta-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698668887,
+          "entity_count": 117,
+          "feed_timestamp": 1794698611,
+          "scheduled_at": 1794698668875,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "mbta-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698661790,
+          "entity_count": 965,
+          "feed_timestamp": 1794698659,
+          "scheduled_at": 1794698661703,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "mbta-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698675190,
+          "entity_count": 478,
+          "feed_timestamp": 1794698674,
+          "scheduled_at": 1794698675179,
+          "vehicle_timestamps": {
+            "count": 478,
+            "newest": 1794698673,
+            "oldest": 1794697984
+          }
+        },
+        "retry_at": null
+      },
+      "ripta-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698676373,
+          "entity_count": 0,
+          "feed_timestamp": 1794698655,
+          "scheduled_at": 1794698676356,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "ripta-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698649960,
+          "entity_count": 108,
+          "feed_timestamp": 1794698632,
+          "scheduled_at": 1794698649940,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "ripta-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698677024,
+          "entity_count": 71,
+          "feed_timestamp": 1794698655,
+          "scheduled_at": 1794698677007,
+          "vehicle_timestamps": {
+            "count": 71,
+            "newest": 1794698641,
+            "oldest": 1794698583
+          }
+        },
+        "retry_at": null
+      },
+      "santa-cruz-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698658460,
+          "entity_count": 2,
+          "feed_timestamp": 1794698646,
+          "scheduled_at": 1794698658256,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "santa-cruz-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698662147,
+          "entity_count": 120,
+          "feed_timestamp": 1794698646,
+          "scheduled_at": 1794698661952,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "santa-cruz-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794698653080,
+          "entity_count": 51,
+          "feed_timestamp": 1794698646,
+          "scheduled_at": 1794698652803,
+          "vehicle_timestamps": {
+            "count": 51,
+            "newest": 1794698645,
+            "oldest": 1794698392
+          }
+        },
+        "retry_at": null
+      }
+    },
+    "last_scheduled_at": 1794698677007,
+    "observed_payload_bytes_last_24h": 45480460,
+    "oldest_unuploaded_age_seconds": 299,
+    "outcomes_last_24h": {
+      "success": 402
+    },
+    "raw_deletion_enabled": false,
+    "remote_configured": true,
+    "starts_over_5s_late_last_24h": 0,
+    "timestamp": "2026-11-14T23:24:39.053988253Z",
+    "upload_backlog_warning": false,
+    "uploaded_bytes_total": 40943081
+  },
+  "uploads": [
+    {
+      "time": "2026-11-14T23:14:59.217455593Z",
+      "message": "upload verification complete",
+      "count": 18
+    },
+    {
+      "time": "2026-11-14T23:19:47.926250489Z",
+      "message": "upload verification complete",
+      "count": 16
+    },
+    {
+      "time": "2026-11-14T23:24:48.679656976Z",
+      "message": "upload verification complete",
+      "count": 14
+    }
+  ],
+  "scope": "Journal and upload receipts persisted across redeployment, followed by fresh successful polls. Initial smoke test, not a full-day reliability or cost measurement."
+}
