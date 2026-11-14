@@ -64,10 +64,9 @@ Still time-dependent or deliberately disabled:
 1. At least 24 hours of canary data and live restoration evidence before expansion.
 2. At least seven days of all 68 feeds before a measured full-workload cost report.
 3. Raw deletion: no deletion command is enabled until coverage/restore sign-off.
-4. Local journal/spool pruning: copies are retained initially. Review volume growth
-   before expansion; the sample suggests several GB/day for all feeds. A 10 GB
-   canary volume is not a promise of seven-day all-feed capacity. Either implement
-   and verify pruning/rehydration or expand the volume for the observation window.
+4. Local cache eviction and exact rehydration are implemented and tested. Verify
+   the first closed-day cleanup and peak compaction space before expansion;
+   a 10 GB canary volume is not a promise of all-feed capacity.
 5. Weekly merging, cold remote query benchmarking, per-variant peak memory, and
    production key privilege reduction remain follow-up optimization/hardening.
 

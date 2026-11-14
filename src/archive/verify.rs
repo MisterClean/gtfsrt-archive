@@ -6,15 +6,17 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use arrow_array::{
-    Array, BooleanArray, Int32Array, Int64Array, LargeBinaryArray, RecordBatch, StringArray,
-    UInt32Array, UInt64Array,
+    Array, ArrowPrimitiveType, BooleanArray, LargeBinaryArray, PrimitiveArray, RecordBatch,
+    StringArray, UInt32Array,
+    types::{Int32Type, Int64Type, UInt16Type, UInt32Type, UInt64Type},
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 use protobuf::Message;
 
 use crate::{
-    model::{SCHEMA_VERSION, sha256},
-    proto::gtfs_realtime::{Alert, FeedEntity},
+    journal::{EvictedPartition, Journal},
+    model::{Capture, SCHEMA_VERSION, sha256},
+    proto::gtfs_realtime::{Alert, FeedEntity, FeedMessage},
 };
 
 use super::{
@@ -86,19 +88,63 @@ impl Rows {
             .with_context(|| format!("missing or incorrectly typed column {name}"))
     }
 
-    fn int(&self, name: &str) -> Result<Option<i64>> {
-        let c = self.column::<Int64Array>(name)?;
+    fn number<T: ArrowPrimitiveType>(&self, name: &str) -> Result<Option<T::Native>> {
+        let c = self.column::<PrimitiveArray<T>>(name)?;
         Ok(c.is_valid(self.row).then(|| c.value(self.row)))
     }
 
+    fn int(&self, name: &str) -> Result<Option<i64>> {
+        self.number::<Int64Type>(name)
+    }
+
     fn unsigned(&self, name: &str) -> Result<Option<u64>> {
-        let c = self.column::<UInt64Array>(name)?;
-        Ok(c.is_valid(self.row).then(|| c.value(self.row)))
+        self.number::<UInt64Type>(name)
     }
 
     fn text(&self, name: &str) -> Result<Option<&str>> {
         let c = self.column::<StringArray>(name)?;
         Ok(c.is_valid(self.row).then(|| c.value(self.row)))
+    }
+
+    fn required_text(&self, name: &str) -> Result<String> {
+        Ok(self
+            .text(name)?
+            .with_context(|| format!("missing {name}"))?
+            .to_owned())
+    }
+
+    fn capture(&self) -> Result<Capture> {
+        Ok(Capture {
+            attempt_id: self.required_text("attempt_id")?,
+            agency_id: self.required_text("agency_id")?,
+            feed_id: self.required_text("feed_id")?,
+            config_version: self.required_text("config_version")?,
+            scheduled_at: self
+                .int("scheduled_at")?
+                .context("missing scheduled time")?,
+            started_at: self.int("started_at")?,
+            completed_at: self
+                .int("completed_at")?
+                .context("missing completion time")?,
+            outcome: self.required_text("outcome")?,
+            http_status: self.number::<UInt16Type>("http_status")?,
+            error_category: self.text("error_category")?.map(str::to_owned),
+            validation_status: self.required_text("validation_status")?,
+            feed_timestamp: self.unsigned("feed_timestamp")?,
+            gtfs_rt_version: self.text("gtfs_rt_version")?.map(str::to_owned),
+            incrementality: self.number::<Int32Type>("incrementality")?,
+            etag: self.text("etag")?.map(str::to_owned),
+            last_modified: self.text("last_modified")?.map(str::to_owned),
+            content_type: self.text("content_type")?.map(str::to_owned),
+            content_encoding: self.text("content_encoding")?.map(str::to_owned),
+            payload_length: self.unsigned("payload_length")?,
+            payload_sha256: self.text("payload_sha256")?.map(str::to_owned),
+            entity_count: self.unsigned("entity_count")?,
+            collector_version: self.required_text("collector_version")?,
+            schema_version: self
+                .number::<UInt32Type>("schema_version")?
+                .context("missing capture schema version")?,
+        })
     }
 
     fn bytes(&self, name: &str) -> Result<&[u8]> {
@@ -178,6 +224,240 @@ fn check_hash(root: &Path, file: &ArchiveFile) -> Result<()> {
     Ok(())
 }
 
+struct Snapshot<'a> {
+    sequence: i64,
+    batch_id: i64,
+    capture: Capture,
+    payload: Option<&'a [u8]>,
+    feed: Option<FeedMessage>,
+}
+
+struct Snapshots<'a> {
+    manifest: &'a ArchiveManifest,
+    scheduled_range: std::ops::Range<i64>,
+    captures: Rows,
+    bodies: Rows,
+    body_cache: HashMap<i64, Vec<u8>>,
+    batch_id: i64,
+    batch_rows: usize,
+    batch_bytes: usize,
+    last_sequence: i64,
+    valid: u64,
+}
+
+impl<'a> Snapshots<'a> {
+    fn open(
+        root: &Path,
+        manifest: &'a ArchiveManifest,
+        files: &BTreeMap<Table, Vec<&ArchiveFile>>,
+    ) -> Result<Self> {
+        let (start, end) = day_bounds(manifest.date)?;
+        Ok(Self {
+            manifest,
+            scheduled_range: start..end,
+            captures: Rows::open(root, &files[&Table::Captures], Table::Captures),
+            bodies: Rows::open(root, &files[&Table::Bodies], Table::Bodies),
+            body_cache: HashMap::new(),
+            batch_id: 0,
+            batch_rows: 0,
+            batch_bytes: 0,
+            last_sequence: 0,
+            valid: 0,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<Snapshot<'_>>> {
+        if !self.captures.next()? {
+            ensure!(!self.bodies.next()?, "unreferenced body rows");
+            ensure!(
+                self.last_sequence == self.manifest.last_sequence
+                    && self.captures.count == self.manifest.capture_count
+                    && self.valid == self.manifest.valid_capture_count,
+                "capture coverage differs from manifest"
+            );
+            return Ok(None);
+        }
+        let capture = self.captures.capture()?;
+        let sequence = self
+            .captures
+            .int("sequence")?
+            .context("missing capture sequence")?;
+        ensure!(
+            sequence > self.last_sequence && sequence <= self.manifest.last_sequence,
+            "capture sequence outside manifest order or range"
+        );
+        ensure!(
+            self.scheduled_range.contains(&capture.scheduled_at)
+                && capture.agency_id == self.manifest.agency,
+            "capture outside archive partition"
+        );
+        if self.last_sequence == 0 {
+            ensure!(
+                sequence == self.manifest.first_sequence,
+                "first capture sequence mismatch"
+            );
+        }
+        self.last_sequence = sequence;
+        let batch_id = self.captures.int("batch_id")?.context("missing batch ID")?;
+        if batch_id != self.batch_id {
+            ensure!(batch_id == sequence, "invalid new batch ID");
+            self.batch_id = batch_id;
+            self.batch_rows = 0;
+            self.batch_bytes = 0;
+            self.body_cache.clear();
+        }
+        self.batch_rows += 1;
+        ensure!(
+            self.batch_rows <= INPUT_BATCH_ROWS,
+            "archive batch exceeds row limit"
+        );
+
+        let mut snapshot = Snapshot {
+            sequence,
+            batch_id,
+            capture,
+            payload: None,
+            feed: None,
+        };
+        let body_id = self.captures.int("body_id")?;
+        ensure!(
+            body_id.is_some() == snapshot.capture.is_valid(),
+            "body availability differs from validation status for sequence {sequence}"
+        );
+        let Some(body_id) = body_id else {
+            return Ok(Some(snapshot));
+        };
+        self.valid += 1;
+        if body_id == sequence {
+            ensure!(self.bodies.next()?, "missing body {body_id}");
+            ensure!(
+                self.bodies.int("body_id")? == Some(body_id),
+                "out-of-order body {body_id}"
+            );
+            let body = self.bodies.bytes("payload")?;
+            ensure!(
+                self.batch_rows == 1
+                    || self.batch_bytes.saturating_add(body.len()) <= INPUT_BATCH_BYTES,
+                "archive batch exceeds byte limit"
+            );
+            self.body_cache.insert(body_id, body.to_vec());
+        }
+        let payload = self
+            .body_cache
+            .get(&body_id)
+            .with_context(|| format!("invalid body reference {body_id}"))?;
+        self.batch_bytes += payload.len();
+        ensure!(
+            self.batch_rows == 1 || self.batch_bytes <= INPUT_BATCH_BYTES,
+            "archive batch exceeds byte limit"
+        );
+        let hash = verify_payload(&self.captures, payload)?;
+        let feed = parse_body(payload).with_context(|| format!("parse archived body {hash}"))?;
+        let capture = &snapshot.capture;
+        ensure!(
+            capture.entity_count == Some(feed.entity.len() as u64)
+                && capture.feed_timestamp == feed.header.timestamp
+                && capture.gtfs_rt_version.as_deref()
+                    == feed.header.gtfs_realtime_version.as_deref()
+                && self.captures.text("feed_version")? == feed.header.feed_version.as_deref()
+                && capture.incrementality == feed.header.incrementality.map(|v| v.value()),
+            "capture metadata differs from replay at sequence {sequence}"
+        );
+        snapshot.payload = Some(payload);
+        snapshot.feed = Some(feed);
+        Ok(Some(snapshot))
+    }
+
+    fn check_row_counts(&self, files: &BTreeMap<Table, Vec<&ArchiveFile>>) -> Result<()> {
+        for (table, count) in [
+            (Table::Captures, self.captures.count),
+            (Table::Bodies, self.bodies.count),
+        ] {
+            let expected = files[&table].iter().map(|file| file.rows).sum::<u64>();
+            ensure!(expected == count, "{} row count mismatch", table.name());
+        }
+        Ok(())
+    }
+}
+
+/// Rehydrate local journal rows and valid payloads from a trusted committed generation.
+///
+/// The caller holds the maintenance lock across restore and compaction. Missing or
+/// corrupt dependencies leave the partition marked evicted, including after a retryable
+/// partial restore. Only the capture and snapshot-body shards need to be materialized.
+pub fn rehydrate_partition(
+    journal: &mut Journal,
+    partition: &EvictedPartition,
+    manifest: &Path,
+) -> Result<()> {
+    let (_, actual_hash) = hash_file(manifest)?;
+    ensure!(
+        actual_hash == partition.manifest_sha256,
+        "rehydration manifest checksum mismatch"
+    );
+    let (root, manifest) = read_manifest(manifest)?;
+    ensure!(
+        manifest.agency == partition.agency
+            && manifest.date == partition.date
+            && manifest.last_sequence == partition.last_sequence
+            && manifest.capture_count == partition.capture_count
+            && manifest_path(&manifest) == partition.manifest_key,
+        "rehydration manifest does not match evicted partition"
+    );
+    let files = file_index(&manifest)?;
+    for file in files[&Table::Captures].iter().chain(&files[&Table::Bodies]) {
+        check_hash(root, file)?;
+    }
+    let mut snapshots = Snapshots::open(root, &manifest, &files)?;
+    while let Some(snapshot) = snapshots.next()? {
+        journal.rehydrate_capture(
+            partition,
+            snapshot.sequence,
+            &snapshot.capture,
+            snapshot.payload,
+        )?;
+    }
+    snapshots.check_row_counts(&files)?;
+    journal.finish_rehydrating(partition)
+}
+
+pub(super) fn validate_local_or_uploaded(
+    journal: &Journal,
+    path: &Path,
+    expected: &ArchiveManifest,
+) -> Result<()> {
+    let (root, manifest) = read_manifest(path)?;
+    file_index(&manifest)?;
+    ensure!(
+        manifest.agency == expected.agency
+            && manifest.date == expected.date
+            && manifest.generation == expected.generation
+            && manifest.first_sequence == expected.first_sequence
+            && manifest.last_sequence == expected.last_sequence
+            && manifest.capture_count == expected.capture_count
+            && manifest.valid_capture_count == expected.valid_capture_count,
+        "existing archive coverage differs from current journal"
+    );
+    if manifest
+        .files
+        .iter()
+        .all(|file| root.join(&file.path).is_file())
+    {
+        return validate_files(root, &manifest);
+    }
+    let (bytes, hash) = hash_file(path)?;
+    let key = manifest_path(&manifest);
+    ensure!(
+        crate::storage::parquet_generation_uploaded(
+            journal,
+            (&key, bytes, &hash),
+            &manifest.files
+        )?,
+        "archive generation has missing local shards without verified upload receipts"
+    );
+    Ok(())
+}
+
 /// Verify file integrity, schemas, attempt counts, exact payload hashes and ordered membership.
 pub fn validate(manifest_path: &Path) -> Result<ArchiveManifest> {
     let (root, manifest) = read_manifest(manifest_path)?;
@@ -198,98 +478,22 @@ pub(super) fn validate_with_stops(
     for file in &manifest.files {
         check_hash(root, file)?;
     }
-    let (start, end) = day_bounds(manifest.date)?;
-    let mut captures = Rows::open(root, &files[&Table::Captures], Table::Captures);
-    let mut bodies = Rows::open(root, &files[&Table::Bodies], Table::Bodies);
+    let mut snapshots = Snapshots::open(root, manifest, &files)?;
     let mut membership = Rows::open(root, &files[&Table::Membership], Table::Membership);
     let mut states = Rows::open(root, &files[&Table::States], Table::States);
-    let mut body_cache = HashMap::<i64, Vec<u8>>::new();
     let mut state_cache = HashMap::<u64, Vec<u8>>::new();
     let mut expected_typed_rows = BTreeMap::new();
     let mut current_batch = 0;
-    let mut batch_rows = 0;
-    let mut batch_bytes = 0;
-    let mut last_sequence = 0;
-    let mut valid = 0;
 
-    while captures.next()? {
-        let sequence = captures
-            .int("sequence")?
-            .context("missing capture sequence")?;
-        let batch_id = captures.int("batch_id")?.context("missing batch ID")?;
-        let scheduled = captures
-            .int("scheduled_at")?
-            .context("missing scheduled time")?;
-        ensure!(
-            sequence > last_sequence,
-            "capture sequences are out of order"
-        );
-        ensure!(
-            (start..end).contains(&scheduled)
-                && captures.text("agency_id")? == Some(&manifest.agency),
-            "capture outside archive partition"
-        );
-        if last_sequence == 0 {
-            ensure!(
-                sequence == manifest.first_sequence,
-                "first capture sequence mismatch"
-            );
-        }
-        last_sequence = sequence;
-        if batch_id != current_batch {
-            ensure!(batch_id == sequence, "invalid new batch ID");
-            current_batch = batch_id;
-            batch_rows = 0;
-            batch_bytes = 0;
-            body_cache.clear();
+    while let Some(snapshot) = snapshots.next()? {
+        let sequence = snapshot.sequence;
+        if snapshot.batch_id != current_batch {
+            current_batch = snapshot.batch_id;
             state_cache.clear();
         }
-        batch_rows += 1;
-        ensure!(
-            batch_rows <= INPUT_BATCH_ROWS,
-            "archive batch exceeds row limit"
-        );
-
-        let body_id = captures.int("body_id")?;
-        ensure!(
-            body_id.is_some() == (captures.text("validation_status")? == Some("valid")),
-            "body availability differs from validation status for sequence {sequence}"
-        );
-        let Some(body_id) = body_id else {
+        let Some(feed) = snapshot.feed else {
             continue;
         };
-        valid += 1;
-        if body_id == sequence {
-            ensure!(bodies.next()?, "missing body {body_id}");
-            ensure!(
-                bodies.int("body_id")? == Some(body_id),
-                "out-of-order body {body_id}"
-            );
-            body_cache.insert(body_id, bodies.bytes("payload")?.to_vec());
-        }
-        let payload = body_cache
-            .get(&body_id)
-            .with_context(|| format!("invalid body reference {body_id}"))?;
-        batch_bytes += payload.len();
-        ensure!(
-            batch_rows == 1 || batch_bytes <= INPUT_BATCH_BYTES,
-            "archive batch exceeds byte limit"
-        );
-        let hash = verify_payload(&captures, payload)?;
-        let feed = parse_body(payload).with_context(|| format!("parse archived body {hash}"))?;
-        let incrementality = captures.column::<Int32Array>("incrementality")?;
-        let stored_incrementality = incrementality
-            .is_valid(captures.row)
-            .then(|| incrementality.value(captures.row));
-        ensure!(
-            captures.unsigned("entity_count")? == Some(feed.entity.len() as u64)
-                && captures.unsigned("feed_timestamp")? == feed.header.timestamp
-                && captures.text("gtfs_rt_version")?
-                    == feed.header.gtfs_realtime_version.as_deref()
-                && captures.text("feed_version")? == feed.header.feed_version.as_deref()
-                && stored_incrementality == feed.header.incrementality.map(|v| v.value()),
-            "capture metadata differs from replay at sequence {sequence}"
-        );
 
         for (ordinal, entity) in feed.entity.iter().enumerate() {
             ensure!(
@@ -332,18 +536,11 @@ pub(super) fn validate_with_stops(
         }
     }
     ensure!(
-        !bodies.next()? && !membership.next()? && !states.next()?,
-        "unreferenced body, membership, or state rows"
+        !membership.next()? && !states.next()?,
+        "unreferenced membership or state rows"
     );
-    ensure!(
-        last_sequence == manifest.last_sequence
-            && captures.count == manifest.capture_count
-            && valid == manifest.valid_capture_count,
-        "capture coverage differs from manifest"
-    );
+    snapshots.check_row_counts(&files)?;
     for (table, count) in [
-        (Table::Captures, captures.count),
-        (Table::Bodies, bodies.count),
         (Table::Membership, membership.count),
         (Table::States, states.count),
     ] {
@@ -431,6 +628,21 @@ fn verify_payload(captures: &Rows, payload: &[u8]) -> Result<String> {
         "archived payload differs from capture metadata"
     );
     Ok(hash)
+}
+
+pub(crate) fn sample_capture(manifest_path: &Path) -> Result<Option<Capture>> {
+    let (root, manifest) = read_manifest(manifest_path)?;
+    let files = file_index(&manifest)?;
+    for file in &files[&Table::Captures] {
+        check_hash(root, file)?;
+    }
+    let mut captures = Rows::open(root, &files[&Table::Captures], Table::Captures);
+    while captures.next()? {
+        if captures.text("validation_status")? == Some("valid") {
+            return Ok(Some(captures.capture()?));
+        }
+    }
+    Ok(None)
 }
 
 /// Read the exact decoded HTTP response body for a valid attempt in a committed generation.

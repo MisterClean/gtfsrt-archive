@@ -49,7 +49,8 @@ Header authentication uses environment-variable references, never inline keys.
 
 A full supervisor is `run`; independent commands include `collect`, `worker`,
 `export`, `upload`, `static`, `compact --date YYYY-MM-DD`, `validate`,
-`reconstruct`, `restore`, `restore-audit`, `status`, `retention` and `cost`. See `--help`.
+`reconstruct`, `restore`, `restore-audit`, `cache-prune`, `rehydrate --date YYYY-MM-DD`,
+`status`, `retention` and `cost`. See `--help`.
 
 ## Storage credentials
 
@@ -74,6 +75,12 @@ restore audit under `validation/restore/`.
 Existing conflicting objects are rejected. Run only one uploader per archive
 prefix: the B2 workflow does not rely on unsupported S3 conditional writes.
 Readers select committed manifests, not wildcard unions of every generation.
+
+Once a closed UTC day's Parquet and raw objects are committed and restore checks
+pass, the worker evicts verified local copies and old capture rows. It retains
+the current day's working data, compact health rollups, manifests and schedules.
+Late historical captures trigger exact rehydration from B2 before recompaction.
+Raw exports and uploads continue while a background daily compaction runs.
 
 ## Data, fidelity and queries
 

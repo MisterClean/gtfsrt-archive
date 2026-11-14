@@ -74,6 +74,7 @@ struct AuditWork {
     reserve_bytes: u64,
     raw_receipts: Vec<UploadReceipt>,
     parquet_receipts: Vec<UploadReceipt>,
+    raw_report: Option<RestoreAudit>,
     _lock: File,
 }
 
@@ -109,7 +110,7 @@ pub async fn audit_remote_restore(
     .await
 }
 
-async fn audit_for_day(
+pub(super) async fn audit_for_day(
     data_dir: &Path,
     destination: &UploadDestination,
     date: NaiveDate,
@@ -117,7 +118,7 @@ async fn audit_for_day(
 ) -> Result<Option<RestoreAudit>> {
     let data = data_dir.to_path_buf();
     let fingerprint = destination.fingerprint.clone();
-    let Some(work) =
+    let Some(mut work) =
         tokio::task::spawn_blocking(move || prepare(data, date, &fingerprint, disk_reserve))
             .await??
     else {
@@ -125,22 +126,41 @@ async fn audit_for_day(
     };
 
     let store = destination.store.as_ref();
-    let Some((manifest, raw_samples)) = restore_raw_samples(&work, store).await? else {
-        return Ok(None);
+    let upgrading = work.raw_report.is_some();
+    let (raw_manifest_key, raw_manifest_sha256, raw_samples) = match work.raw_report.take() {
+        Some(report) => (
+            report.raw_manifest_key,
+            report.raw_manifest_sha256,
+            report.raw_samples,
+        ),
+        None => {
+            let Some((manifest, samples)) = restore_raw_samples(&work, store).await? else {
+                return Ok(None);
+            };
+            (manifest.key.clone(), manifest.sha256.clone(), samples)
+        }
     };
     let parquet = restore_parquet_sample(&work, store).await?;
+    if upgrading && !matches!(parquet, ParquetRestore::Verified { .. }) {
+        return Ok(None);
+    }
     let report = RestoreAudit {
         schema_version: 1,
         date,
         completed_at: Utc::now(),
-        raw_manifest_key: manifest.key.clone(),
-        raw_manifest_sha256: manifest.sha256.clone(),
+        raw_manifest_key,
+        raw_manifest_sha256,
         raw_samples,
         parquet,
     };
     let report = tokio::task::spawn_blocking(move || -> Result<_> {
         let serialized = serde_json::to_string(&report)?;
-        raw::durable_write(&report_path(&work.data_dir, date), serialized.as_bytes())?;
+        let path = if upgrading {
+            parquet_report_path(&work.data_dir, date)
+        } else {
+            report_path(&work.data_dir, date)
+        };
+        raw::durable_write(&path, serialized.as_bytes())?;
         Journal::open(&work.data_dir)?.set_state(RESTORE_AUDIT_STATE, &serialized)?;
         Ok(report)
     })
@@ -170,32 +190,51 @@ fn prepare(
         bound == fingerprint,
         "restore audit destination differs from journal binding"
     );
-    if let Some(previous) = journal.get_state(RESTORE_AUDIT_STATE)? {
-        let previous: RestoreAudit = serde_json::from_str(&previous)?;
-        if previous.date >= date {
+    let mut raw_report = None;
+    if let Some(value) = journal.get_state(RESTORE_AUDIT_STATE)? {
+        let previous: RestoreAudit = serde_json::from_str(&value)?;
+        if previous.date > date {
             return Ok(None);
+        }
+        if previous.date == date {
+            if matches!(previous.parquet, ParquetRestore::Verified { .. }) {
+                return Ok(None);
+            }
+            raw_report = Some(previous);
         }
     }
     // A crash after the immutable report write can leave only the cursor behind.
-    match fs::read(report_path(&data_dir, date)) {
-        Ok(bytes) => {
-            let report: RestoreAudit = serde_json::from_slice(&bytes)?;
-            ensure!(
-                report.date == date && report.raw_samples.iter().any(|sample| sample.valid_capture),
-                "invalid committed restore audit report"
-            );
-            journal.set_state(RESTORE_AUDIT_STATE, std::str::from_utf8(&bytes)?)?;
-            return Ok(None);
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let db = open_readonly(&data_dir)?;
-    let raw_receipts = recent_receipts(&db, RAW_MANIFEST_RECEIPTS)?;
-    if raw_receipts.is_empty() {
+    if let Some((report, serialized)) = read_report(&parquet_report_path(&data_dir, date), date)? {
+        ensure!(
+            matches!(report.parquet, ParquetRestore::Verified { .. }),
+            "invalid supplemental restore audit report"
+        );
+        journal.set_state(RESTORE_AUDIT_STATE, &serialized)?;
         return Ok(None);
     }
+    if raw_report.is_none()
+        && let Some((report, serialized)) = read_report(&report_path(&data_dir, date), date)?
+    {
+        journal.set_state(RESTORE_AUDIT_STATE, &serialized)?;
+        if matches!(report.parquet, ParquetRestore::Verified { .. }) {
+            return Ok(None);
+        }
+        raw_report = Some(report);
+    }
+    let db = open_readonly(&data_dir)?;
     let parquet_receipts = recent_receipts(&db, PARQUET_MANIFEST_RECEIPTS)?;
+    let raw_receipts = if raw_report.is_some() {
+        if parquet_receipts.is_empty() {
+            return Ok(None);
+        }
+        Vec::new()
+    } else {
+        let receipts = recent_receipts(&db, RAW_MANIFEST_RECEIPTS)?;
+        if receipts.is_empty() {
+            return Ok(None);
+        }
+        receipts
+    };
 
     let scratch = data_dir.join(".restore-audit");
     match fs::remove_dir_all(&scratch) {
@@ -211,12 +250,35 @@ fn prepare(
         reserve_bytes,
         raw_receipts,
         parquet_receipts,
+        raw_report,
         _lock: lock,
     }))
 }
 
 fn report_path(data_dir: &Path, date: NaiveDate) -> PathBuf {
     data_dir.join(format!("outbox/validation/restore/{date}.json"))
+}
+
+fn parquet_report_path(data_dir: &Path, date: NaiveDate) -> PathBuf {
+    data_dir.join(format!("outbox/validation/restore/{date}-parquet.json"))
+}
+
+fn read_report(path: &Path, date: NaiveDate) -> Result<Option<(RestoreAudit, String)>> {
+    let serialized = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let report: RestoreAudit = serde_json::from_str(&serialized)?;
+    ensure!(
+        report.date == date
+            && report
+                .raw_samples
+                .iter()
+                .any(|sample| sample.valid_capture && sample.protobuf_valid),
+        "invalid committed restore audit report"
+    );
+    Ok(Some((report, serialized)))
 }
 
 fn open_readonly(data_dir: &Path) -> Result<Connection> {
@@ -517,8 +579,18 @@ async fn restore_parquet_sample(
             tokio::fs::remove_file(path).await?;
             continue;
         }
-        let capture = parquet_capture(&work.data_dir, &manifest)?
-            .context("no source journal capture for committed Parquet generation")?;
+        let capture = parquet_capture(&work.data_dir, &manifest)?;
+        if capture.is_none() {
+            let evicted = Journal::open(&work.data_dir)?.evicted_partitions(manifest.date)?;
+            ensure!(
+                evicted
+                    .iter()
+                    .any(|partition| partition.agency == manifest.agency
+                        && partition.manifest_key == manifest_receipt.key
+                        && partition.manifest_sha256 == manifest_receipt.sha256),
+                "no source journal capture or eviction marker for committed Parquet generation"
+            );
+        }
         let files: Vec<_> = manifest
             .files
             .iter()
@@ -537,9 +609,13 @@ async fn restore_parquet_sample(
             let verified = dependency_receipt(work, &file.path, &file.sha256, file.bytes)?;
             fetch_verified(store, work, &verified, 256 * 1024 * 1024).await?;
         }
-        let (payload_hash, payload_bytes) = tokio::task::spawn_blocking({
-            let capture = capture.clone();
-            move || -> Result<_> {
+        let (attempt_id, payload_hash, payload_bytes) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let capture = match capture {
+                    Some(capture) => capture,
+                    None => archive::sample_capture(&path)?
+                        .context("evicted Parquet manifest has no valid capture")?,
+                };
                 let restored = archive::reconstruct(&path, &capture.attempt_id)?;
                 let hash = sha256(&restored);
                 let bytes = restored.len() as u64;
@@ -549,14 +625,13 @@ async fn restore_parquet_sample(
                     "restored Parquet payload differs from source capture"
                 );
                 verify_feed(&capture, &restored)?;
-                Ok((hash, bytes))
-            }
-        })
-        .await??;
+                Ok((capture.attempt_id, hash, bytes))
+            })
+            .await??;
         return Ok(ParquetRestore::Verified {
             manifest_key: manifest_receipt.key.clone(),
             manifest_sha256: manifest_receipt.sha256.clone(),
-            attempt_id: capture.attempt_id,
+            attempt_id,
             payload_sha256: payload_hash,
             payload_bytes,
             verified_shards: files.len(),

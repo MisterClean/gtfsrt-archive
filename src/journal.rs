@@ -1,35 +1,87 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use chrono::{NaiveDate, Utc};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::model::{Capture, sha256};
 
+const JOURNAL_SCHEMA_VERSION: i64 = 1;
+const MAX_GC_BATCH: usize = 128;
+const MAX_GC_QUEUE: i64 = 100_000;
+const MINUTE_MS: i64 = 60_000;
+const HEALTH_GROUPS: &str = "
+    json_extract(record, '$.outcome') AS outcome,
+    COALESCE(CASE WHEN json_extract(record, '$.outcome') = 'skipped'
+                  THEN json_extract(record, '$.error_category') END, '') AS gap";
+const HEALTH_COUNTS: &str = "
+    COUNT(*) AS attempts,
+    COUNT(json_extract(record, '$.started_at')) AS starts,
+    COUNT(CASE WHEN json_extract(record, '$.started_at') - scheduled_at <= 5000 THEN 1 END) AS on_time,
+    COUNT(CASE WHEN json_extract(record, '$.started_at') - scheduled_at > 5000 THEN 1 END) AS late,
+    COUNT(CASE WHEN json_extract(record, '$.validation_status') = 'valid'
+                AND json_extract(record, '$.entity_count') = 0 THEN 1 END) AS empty,
+    COALESCE(SUM(json_extract(record, '$.payload_length')), 0) AS payload_bytes";
+const LIVE_HEALTH_ROWS: &str = "
+    NOT EXISTS (
+        SELECT 1 FROM evicted_partitions AS marker
+        WHERE marker.agency = c.agency_id AND c.sequence <= marker.last_sequence
+          AND c.scheduled_at >= marker.start_at AND c.scheduled_at < marker.end_at
+    )";
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EvictedPartition {
+    pub agency: String,
+    pub date: NaiveDate,
+    pub manifest_key: String,
+    pub manifest_sha256: String,
+    pub last_sequence: i64,
+    pub capture_count: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct CaptureHealth {
+    pub total_captures: u64,
+    pub last_scheduled_at: Option<i64>,
+    pub attempts: u64,
+    pub request_starts: u64,
+    pub on_time_starts: u64,
+    pub late_starts: u64,
+    pub empty_feeds: u64,
+    pub observed_payload_bytes: u64,
+    pub outcomes: BTreeMap<String, u64>,
+    pub gap_categories: BTreeMap<String, u64>,
+}
+
 pub struct Journal {
     db: Connection,
     spool: PathBuf,
+    #[cfg(test)]
+    allow_test_restore_space: bool,
 }
 
-impl Journal {
-    pub fn open(data_dir: &Path) -> Result<Self> {
-        create_directory(data_dir)?;
-        let spool = data_dir.join("payloads");
-        create_directory(&spool)?;
-        let db =
-            Connection::open(data_dir.join("archive.sqlite")).context("open archive journal")?;
-        db.busy_timeout(Duration::from_secs(10))?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        if mode != "wal" {
-            db.pragma_update(None, "journal_mode", "WAL")?;
-        }
-        db.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE IF NOT EXISTS captures (
+fn initialize_schema(db: &mut Connection) -> Result<()> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version == JOURNAL_SCHEMA_VERSION {
+        return Ok(());
+    }
+    let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        version == 0 || version == JOURNAL_SCHEMA_VERSION,
+        "unsupported journal schema version {version}"
+    );
+    if version == 0 {
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS captures (
                  sequence INTEGER PRIMARY KEY,
                  attempt_id TEXT NOT NULL UNIQUE,
                  agency_id TEXT NOT NULL,
@@ -47,10 +99,105 @@ impl Journal {
                  record TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             COMMIT;",
+             CREATE INDEX captures_payload_hash ON captures(json_extract(record, '$.payload_sha256'))
+                 WHERE json_extract(record, '$.payload_sha256') IS NOT NULL;
+             CREATE TABLE capture_sequence (
+                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                 high_water INTEGER NOT NULL CHECK(high_water >= 0)
+             );
+             INSERT INTO capture_sequence
+                 SELECT 1, MAX(COALESCE((SELECT MAX(sequence) FROM captures), 0),
+                               COALESCE((SELECT MAX(CAST(value AS INTEGER)) FROM state
+                                         WHERE key IN ('raw_export_sequence', 'raw_uploaded_sequence')), 0));
+             CREATE TABLE feed_schedule_watermarks (
+                 feed_id TEXT PRIMARY KEY,
+                 scheduled_at INTEGER NOT NULL
+             );
+             INSERT INTO feed_schedule_watermarks
+                 SELECT feed_id, MAX(scheduled_at) FROM captures GROUP BY feed_id;
+             CREATE TRIGGER captures_update_watermarks AFTER INSERT ON captures BEGIN
+                 UPDATE capture_sequence SET high_water = MAX(high_water, NEW.sequence)
+                     WHERE singleton = 1;
+                 INSERT INTO feed_schedule_watermarks(feed_id, scheduled_at)
+                     VALUES (NEW.feed_id, NEW.scheduled_at)
+                     ON CONFLICT(feed_id) DO UPDATE
+                         SET scheduled_at = MAX(scheduled_at, excluded.scheduled_at);
+             END;
+             CREATE TABLE evicted_partitions (
+                 date TEXT NOT NULL,
+                 agency TEXT NOT NULL,
+                 start_at INTEGER NOT NULL,
+                 end_at INTEGER NOT NULL,
+                 last_sequence INTEGER NOT NULL,
+                 capture_count INTEGER NOT NULL,
+                 record TEXT NOT NULL,
+                 PRIMARY KEY (date, agency)
+             );
+             CREATE INDEX evicted_agency ON evicted_partitions(agency, start_at);
+             CREATE TABLE evicted_health (
+                 date TEXT NOT NULL,
+                 agency TEXT NOT NULL,
+                 minute_at INTEGER NOT NULL,
+                 outcome TEXT NOT NULL,
+                 gap TEXT NOT NULL,
+                 attempts INTEGER NOT NULL,
+                 starts INTEGER NOT NULL,
+                 on_time INTEGER NOT NULL,
+                 late INTEGER NOT NULL,
+                 empty INTEGER NOT NULL,
+                 payload_bytes INTEGER NOT NULL,
+                 PRIMARY KEY (date, agency, minute_at, outcome, gap)
+             );
+             CREATE INDEX health_minute ON evicted_health(minute_at);
+             CREATE TABLE payload_gc (hash TEXT NOT NULL UNIQUE);",
         )?;
+        transaction.pragma_update(None, "user_version", JOURNAL_SCHEMA_VERSION)?;
+    }
+    transaction
+        .commit()
+        .context("initialize archive journal schema")
+}
+
+impl Journal {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        create_directory(data_dir)?;
+        let spool = data_dir.join("payloads");
+        create_directory(&spool)?;
+        let mut db =
+            Connection::open(data_dir.join("archive.sqlite")).context("open archive journal")?;
+        db.busy_timeout(Duration::from_secs(10))?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if mode != "wal" {
+            db.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        initialize_schema(&mut db)?;
         sync_directory(data_dir)?;
-        Ok(Self { db, spool })
+        Ok(Self {
+            db,
+            spool,
+            #[cfg(test)]
+            allow_test_restore_space: false,
+        })
+    }
+
+    pub fn open_readonly(data_dir: &Path) -> Result<Self> {
+        let db = Connection::open_with_flags(
+            data_dir.join("archive.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .context("open read-only archive journal")?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(
+            version == JOURNAL_SCHEMA_VERSION,
+            "archive journal schema is not ready"
+        );
+        Ok(Self {
+            db,
+            spool: data_dir.join("payloads"),
+            #[cfg(test)]
+            allow_test_restore_space: false,
+        })
     }
 
     pub(crate) fn spool_capacity(&self) -> Result<u64> {
@@ -64,6 +211,7 @@ impl Journal {
     /// Delete unfinished staging files after acquiring the exclusive collector lock.
     /// A fully published orphan remains available for reuse by its content hash.
     pub(crate) fn recover_spool(&self) -> Result<()> {
+        let _lock = self.exclusive_cache_lock()?;
         let staging = self.spool.join(".staging");
         create_directory(&staging)?;
         let mut removed = 0;
@@ -129,14 +277,14 @@ impl Journal {
         payload: Option<&[u8]>,
         state: Option<(&str, &str)>,
     ) -> Result<()> {
+        let _lock = capture
+            .payload_sha256
+            .as_ref()
+            .map(|_| self.shared_cache_lock())
+            .transpose()?;
         match (&capture.payload_sha256, capture.payload_length, payload) {
             (Some(hash), Some(length), Some(payload)) => {
-                ensure!(
-                    payload.len() as u64 == length,
-                    "capture payload length mismatch"
-                );
-                ensure!(sha256(payload) == *hash, "capture payload hash mismatch");
-                self.store_payload(hash, payload)?;
+                self.store_verified_payload(hash, length, payload)?;
             }
             (Some(hash), Some(length), None) => {
                 let body = self.read_payload(hash)?;
@@ -160,6 +308,37 @@ impl Journal {
         transaction
             .commit()
             .context("commit capture to archive journal")
+    }
+
+    fn open_cache_lock(&self) -> Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.spool.join(".cache.lock"))
+            .context("open local cache lock")
+    }
+
+    fn shared_cache_lock(&self) -> Result<File> {
+        let lock = self.open_cache_lock()?;
+        fs2::FileExt::lock_shared(&lock).context("lock local cache for payload publication")?;
+        Ok(lock)
+    }
+
+    fn exclusive_cache_lock(&self) -> Result<File> {
+        let lock = self.open_cache_lock()?;
+        fs2::FileExt::lock_exclusive(&lock).context("lock local cache for cleanup")?;
+        Ok(lock)
+    }
+
+    fn store_verified_payload(&self, hash: &str, length: u64, payload: &[u8]) -> Result<()> {
+        ensure!(
+            payload.len() as u64 == length,
+            "capture payload length mismatch"
+        );
+        ensure!(sha256(payload) == hash, "capture payload hash mismatch");
+        self.store_payload(hash, payload)
     }
 
     pub(crate) fn commit_gaps(&mut self, captures: &[Capture]) -> Result<()> {
@@ -219,14 +398,7 @@ impl Journal {
     }
 
     fn payload_path(&self, hash: &str) -> Result<PathBuf> {
-        ensure!(
-            hash.len() == 64
-                && hash
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "invalid payload hash"
-        );
-        Ok(self.spool.join(&hash[..2]).join(format!("{hash}.zst")))
+        payload_path(&self.spool, hash)
     }
 
     pub fn read_payload(&self, hash: &str) -> Result<Vec<u8>> {
@@ -292,18 +464,21 @@ impl Journal {
 
     pub fn latest_sequence(&self) -> Result<i64> {
         Ok(self.db.query_row(
-            "SELECT COALESCE(MAX(sequence), 0) FROM captures",
+            "SELECT high_water FROM capture_sequence WHERE singleton = 1",
             [],
             |row| row.get(0),
         )?)
     }
 
     pub fn last_scheduled(&self, feed_id: &str) -> Result<Option<i64>> {
-        Ok(self.db.query_row(
-            "SELECT MAX(scheduled_at) FROM captures WHERE feed_id = ?1",
-            [feed_id],
-            |row| row.get(0),
-        )?)
+        Ok(self
+            .db
+            .query_row(
+                "SELECT scheduled_at FROM feed_schedule_watermarks WHERE feed_id = ?1",
+                [feed_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn get_state(&self, key: &str) -> Result<Option<String>> {
@@ -318,13 +493,477 @@ impl Journal {
     pub fn set_state(&self, key: &str, value: &str) -> Result<()> {
         write_state(&self.db, key, value)
     }
+
+    pub fn evicted_partitions(&self, date: NaiveDate) -> Result<Vec<EvictedPartition>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT record FROM evicted_partitions WHERE date = ?1 ORDER BY agency")?;
+        let rows = statement.query_map([date.to_string()], |row| row.get::<_, String>(0))?;
+        rows.map(|row| decode_partition(&row?)).collect()
+    }
+
+    /// Explicit date requests restore every marked agency. Background work restores
+    /// marked dates only when a late row or an interrupted restore made them dirty.
+    pub fn evicted_partitions_needing_restore(
+        &self,
+        date: Option<NaiveDate>,
+    ) -> Result<Vec<EvictedPartition>> {
+        if let Some(date) = date {
+            return self.evicted_partitions(date);
+        }
+        let mut statement = self.db.prepare(
+            "WITH dirty_dates AS (
+                 SELECT DISTINCT marker.date
+                 FROM evicted_partitions AS marker
+                 WHERE EXISTS (
+                     SELECT 1 FROM captures AS c
+                     WHERE c.agency_id = marker.agency
+                       AND c.scheduled_at >= marker.start_at AND c.scheduled_at < marker.end_at
+                 ) OR EXISTS (
+                     SELECT 1 FROM captures AS c
+                     WHERE c.scheduled_at >= marker.start_at AND c.scheduled_at < marker.end_at
+                       AND c.sequence > COALESCE(
+                           (SELECT CAST(value AS INTEGER) FROM state
+                            WHERE key = 'compacted:' || marker.date),
+                           (SELECT MAX(last_sequence) FROM evicted_partitions
+                            WHERE date = marker.date)
+                       )
+                 )
+             )
+             SELECT record FROM evicted_partitions
+             WHERE date IN (SELECT date FROM dirty_dates) ORDER BY date, agency",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|row| decode_partition(&row?)).collect()
+    }
+
+    /// The caller must verify the named generation and its dependencies remotely.
+    /// Refuse stale proof rather than removing a late or unexported observation.
+    pub fn evict_partition(&mut self, partition: &EvictedPartition) -> Result<bool> {
+        let (start, end) = partition_bounds(partition.date)?;
+        ensure!(
+            partition.date < Utc::now().date_naive(),
+            "cannot evict an open UTC day"
+        );
+        ensure!(
+            !partition.agency.is_empty()
+                && !partition.manifest_key.is_empty()
+                && is_sha256(&partition.manifest_sha256)
+                && partition.last_sequence > 0
+                && partition.capture_count > 0,
+            "invalid eviction generation"
+        );
+        let date = partition.date.to_string();
+        let count =
+            i64::try_from(partition.capture_count).context("invalid eviction capture count")?;
+        let _lock = self.exclusive_cache_lock()?;
+        let transaction = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (actual_count, actual_last) =
+            partition_coverage(&transaction, &partition.agency, start, end, i64::MAX)?;
+        if let Some(existing) = partition_marker(&transaction, &date, &partition.agency)? {
+            return Ok(existing == *partition && actual_count == 0);
+        }
+        if actual_count != count || actual_last != Some(partition.last_sequence) {
+            return Ok(false);
+        }
+        for cursor in ["raw_export_sequence", "raw_uploaded_sequence"] {
+            if read_sequence(&transaction, cursor)? < partition.last_sequence {
+                return Ok(false);
+            }
+        }
+
+        transaction.execute(
+            "INSERT OR IGNORE INTO payload_gc(hash)
+             SELECT DISTINCT json_extract(record, '$.payload_sha256') FROM captures
+             WHERE agency_id = ?1 AND scheduled_at >= ?2 AND scheduled_at < ?3
+               AND json_extract(record, '$.payload_sha256') IS NOT NULL",
+            params![partition.agency, start, end],
+        )?;
+        // Roll back the queued hashes and defer eviction if GC still has work.
+        let queued: i64 =
+            transaction.query_row("SELECT COUNT(*) FROM payload_gc", [], |row| row.get(0))?;
+        if queued > MAX_GC_QUEUE {
+            return Ok(false);
+        }
+        transaction.execute(
+            "INSERT INTO evicted_partitions(date, agency, start_at, end_at, last_sequence, capture_count, record)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![date, partition.agency, start, end, partition.last_sequence, count, serde_json::to_string(partition)?],
+        )?;
+        write_health_rollups(&transaction, &date, &partition.agency, start, end)?;
+        let deleted = transaction.execute(
+            "DELETE FROM captures WHERE agency_id = ?1 AND scheduled_at >= ?2 AND scheduled_at < ?3",
+            params![partition.agency, start, end],
+        )?;
+        ensure!(
+            deleted as u64 == partition.capture_count,
+            "eviction coverage changed"
+        );
+        transaction
+            .commit()
+            .context("commit local partition eviction")?;
+        Ok(true)
+    }
+
+    /// Rehydrate an original sequence while retaining the eviction marker. Failed
+    /// capture bodies remain in their verified raw quarantine archive.
+    pub fn rehydrate_capture(
+        &mut self,
+        partition: &EvictedPartition,
+        sequence: i64,
+        capture: &Capture,
+        payload: Option<&[u8]>,
+    ) -> Result<()> {
+        let (start, end) = partition_bounds(partition.date)?;
+        ensure!(
+            capture.agency_id == partition.agency
+                && (start..end).contains(&capture.scheduled_at)
+                && sequence > 0
+                && sequence <= partition.last_sequence,
+            "rehydrated capture lies outside marked partition"
+        );
+        let _lock = self.shared_cache_lock()?;
+        let date = partition.date.to_string();
+        ensure!(
+            partition_marker(&self.db, &date, &partition.agency)?.as_ref() == Some(partition),
+            "eviction marker changed during restore"
+        );
+        let record = serde_json::to_string(capture)?;
+        let existing = self
+            .db
+            .query_row(
+                "SELECT sequence, record FROM captures WHERE sequence = ?1 OR attempt_id = ?2",
+                params![sequence, capture.attempt_id],
+                read_sequenced_capture,
+            )
+            .optional()?;
+        if let Some((stored_sequence, stored_record)) = existing.as_ref() {
+            ensure!(
+                *stored_sequence == sequence
+                    && serde_json::to_string(&decode_capture(stored_record)?)? == record,
+                "conflicting capture identity at sequence {sequence}"
+            );
+        }
+        if capture.is_valid() {
+            let hash = capture
+                .payload_sha256
+                .as_deref()
+                .context("restored capture has no body hash")?;
+            let length = capture
+                .payload_length
+                .context("restored capture has no body length")?;
+            let payload = payload.context("restored capture has no body")?;
+            if !self.payload_path(hash)?.try_exists()? {
+                self.check_restore_space(payload.len())?;
+            }
+            self.store_verified_payload(hash, length, payload)?;
+        } else {
+            ensure!(
+                payload.is_none(),
+                "failed capture body belongs to the raw archive"
+            );
+        }
+        if existing.is_none() {
+            self.db.execute(
+                "INSERT INTO captures(sequence, attempt_id, agency_id, feed_id, scheduled_at, record)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![sequence, capture.attempt_id, capture.agency_id, capture.feed_id, capture.scheduled_at, record],
+            ).context("restore historical capture sequence")?;
+        }
+        Ok(())
+    }
+
+    fn check_restore_space(&self, payload_bytes: usize) -> Result<()> {
+        #[cfg(test)]
+        if self.allow_test_restore_space {
+            return Ok(());
+        }
+        let stats = fs2::statvfs(&self.spool).context("read spool space for restore")?;
+        let reserve = (u128::from(stats.total_space()) * 15).div_ceil(100) as u64;
+        let needed = reserve
+            .saturating_add(zstd::zstd_safe::compress_bound(payload_bytes) as u64)
+            .saturating_add(stats.allocation_granularity());
+        ensure!(
+            stats.available_space() >= needed,
+            "disk pressure: spool restore would consume the 15% volume reserve"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_test_restore_space(&mut self) {
+        self.allow_test_restore_space = true;
+    }
+
+    pub fn finish_rehydrating(&mut self, partition: &EvictedPartition) -> Result<()> {
+        let (start, end) = partition_bounds(partition.date)?;
+        let date = partition.date.to_string();
+        let transaction = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            partition_marker(&transaction, &date, &partition.agency)?.as_ref() == Some(partition),
+            "eviction marker changed during restore"
+        );
+        let (count, last) = partition_coverage(
+            &transaction,
+            &partition.agency,
+            start,
+            end,
+            partition.last_sequence,
+        )?;
+        ensure!(
+            count as u64 == partition.capture_count && last == Some(partition.last_sequence),
+            "rehydrated capture coverage differs from marked generation"
+        );
+        transaction.execute(
+            "DELETE FROM evicted_health WHERE date = ?1 AND agency = ?2",
+            params![date, partition.agency],
+        )?;
+        transaction.execute(
+            "DELETE FROM evicted_partitions WHERE date = ?1 AND agency = ?2",
+            params![date, partition.agency],
+        )?;
+        transaction
+            .commit()
+            .context("mark archive partition materialized")
+    }
+
+    /// Unlink only queued payloads with no journal or conditional-cache references.
+    /// The exclusive lock spans both the reference check and filesystem changes.
+    pub fn collect_payload_garbage(&mut self, limit: usize) -> Result<usize> {
+        let mut remaining = limit;
+        let mut removed = 0;
+        while remaining > 0 {
+            let batch = remaining.min(MAX_GC_BATCH);
+            let (examined, deleted) = self.collect_payload_batch(batch)?;
+            removed += deleted;
+            if examined < batch {
+                break;
+            }
+            remaining -= examined;
+        }
+        Ok(removed)
+    }
+
+    fn collect_payload_batch(&mut self, limit: usize) -> Result<(usize, usize)> {
+        let limit = i64::try_from(limit)?;
+        let _lock = self.exclusive_cache_lock()?;
+        let transaction = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let hashes = {
+            let mut statement = transaction.prepare(
+                "SELECT queue.hash FROM payload_gc AS queue
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM state
+                     WHERE key GLOB 'collector.progress.*'
+                       AND json_extract(value, '$.snapshot.payload_sha256') = queue.hash
+                 )
+                 ORDER BY queue.rowid LIMIT ?1",
+            )?;
+            let hashes = statement.query_map([limit], |row| row.get::<_, String>(0))?;
+            hashes.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut affected_shards = BTreeSet::new();
+        let mut removed = 0;
+        let examined = hashes.len();
+        for hash in hashes {
+            let referenced: bool = transaction.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM captures WHERE json_extract(record, '$.payload_sha256') = ?1
+                 )",
+                [&hash],
+                |row| row.get(0),
+            )?;
+            if !referenced {
+                let path = payload_path(&self.spool, &hash)?;
+                match fs::remove_file(&path) {
+                    Ok(()) => removed += 1,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("remove evicted payload {hash}"));
+                    }
+                }
+                if let Some(shard) = path.parent().filter(|parent| parent.is_dir()) {
+                    affected_shards.insert(shard.to_owned());
+                }
+            }
+            transaction.execute("DELETE FROM payload_gc WHERE hash = ?1", [&hash])?;
+        }
+        for shard in affected_shards {
+            sync_directory(&shard)?;
+        }
+        transaction
+            .commit()
+            .context("finish local payload garbage collection")?;
+        Ok((examined, removed))
+    }
+
+    /// Exact combined rolling counts from current captures and evicted minute
+    /// buckets. A partial restore remains covered by its rollup until completion.
+    pub fn capture_health(&self, since_ms: i64) -> Result<CaptureHealth> {
+        ensure!(
+            since_ms.rem_euclid(MINUTE_MS) == 0,
+            "health cutoff must be UTC minute-aligned"
+        );
+        let transaction = self.db.unchecked_transaction()?;
+        let total_captures: i64 = transaction.query_row(
+            &format!(
+                "SELECT (SELECT COUNT(*) FROM captures AS c WHERE {LIVE_HEALTH_ROWS})
+                      + COALESCE((SELECT SUM(capture_count) FROM evicted_partitions), 0)"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        let last_scheduled_at = transaction.query_row(
+            "SELECT MAX(scheduled_at) FROM feed_schedule_watermarks",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut report = CaptureHealth {
+            total_captures: u64::try_from(total_captures)?,
+            last_scheduled_at,
+            ..CaptureHealth::default()
+        };
+        {
+            let mut statement = transaction.prepare(&format!(
+                "SELECT outcome, gap, SUM(attempts), SUM(starts), SUM(on_time),
+                        SUM(late), SUM(empty), SUM(payload_bytes)
+                 FROM (
+                     SELECT {HEALTH_GROUPS}, {HEALTH_COUNTS} FROM captures AS c
+                     WHERE scheduled_at >= ?1 AND {LIVE_HEALTH_ROWS}
+                     GROUP BY outcome, gap
+                     UNION ALL
+                     SELECT outcome, gap, attempts, starts, on_time, late, empty, payload_bytes
+                     FROM evicted_health WHERE minute_at >= ?1
+                 ) GROUP BY outcome, gap"
+            ))?;
+            let mut rows = statement.query([since_ms])?;
+            while let Some(row) = rows.next()? {
+                let outcome: String = row.get(0)?;
+                let gap: String = row.get(1)?;
+                let attempts = u64::try_from(row.get::<_, i64>(2)?)?;
+                report.attempts += attempts;
+                report.request_starts += u64::try_from(row.get::<_, i64>(3)?)?;
+                report.on_time_starts += u64::try_from(row.get::<_, i64>(4)?)?;
+                report.late_starts += u64::try_from(row.get::<_, i64>(5)?)?;
+                report.empty_feeds += u64::try_from(row.get::<_, i64>(6)?)?;
+                report.observed_payload_bytes += u64::try_from(row.get::<_, i64>(7)?)?;
+                *report.outcomes.entry(outcome).or_default() += attempts;
+                if !gap.is_empty() {
+                    *report.gap_categories.entry(gap).or_default() += attempts;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(report)
+    }
+}
+
+fn partition_bounds(date: NaiveDate) -> Result<(i64, i64)> {
+    let start = date.and_hms_opt(0, 0, 0).context("invalid archive date")?;
+    let end = date
+        .succ_opt()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .context("invalid archive end date")?;
+    Ok((
+        start.and_utc().timestamp_millis(),
+        end.and_utc().timestamp_millis(),
+    ))
+}
+
+fn partition_coverage(
+    db: &Connection,
+    agency: &str,
+    start: i64,
+    end: i64,
+    max_sequence: i64,
+) -> Result<(i64, Option<i64>)> {
+    Ok(db.query_row(
+        "SELECT COUNT(*), MAX(sequence) FROM captures
+         WHERE agency_id = ?1 AND scheduled_at >= ?2 AND scheduled_at < ?3 AND sequence <= ?4",
+        params![agency, start, end, max_sequence],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+fn partition_marker(db: &Connection, date: &str, agency: &str) -> Result<Option<EvictedPartition>> {
+    let record = db
+        .query_row(
+            "SELECT record FROM evicted_partitions WHERE date = ?1 AND agency = ?2",
+            [date, agency],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    record.as_deref().map(decode_partition).transpose()
+}
+
+fn decode_partition(record: &str) -> Result<EvictedPartition> {
+    serde_json::from_str(record).context("decode evicted partition marker")
+}
+
+fn read_sequence(db: &Connection, key: &str) -> Result<i64> {
+    let value = db
+        .query_row("SELECT value FROM state WHERE key = ?1", [key], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?;
+    let sequence = value
+        .map(|value| value.parse())
+        .transpose()
+        .with_context(|| format!("invalid {key} journal cursor"))?
+        .unwrap_or(0);
+    ensure!(sequence >= 0, "negative {key} journal cursor");
+    Ok(sequence)
+}
+
+fn write_health_rollups(
+    db: &Connection,
+    date: &str,
+    agency: &str,
+    start: i64,
+    end: i64,
+) -> Result<()> {
+    db.execute(
+        "DELETE FROM evicted_health WHERE date = ?1 AND agency = ?2",
+        params![date, agency],
+    )?;
+    db.execute(
+        &format!(
+            "INSERT INTO evicted_health (date, agency, minute_at, outcome, gap, attempts, starts,
+                                         on_time, late, empty, payload_bytes)
+             SELECT ?1, agency_id, scheduled_at - ((scheduled_at % {MINUTE_MS} + {MINUTE_MS}) % {MINUTE_MS}) AS minute_at,
+                    {HEALTH_GROUPS}, {HEALTH_COUNTS}
+             FROM captures WHERE agency_id = ?2 AND scheduled_at >= ?3 AND scheduled_at < ?4
+             GROUP BY minute_at, outcome, gap"
+        ),
+        params![date, agency, start, end],
+    )?;
+    Ok(())
+}
+
+fn is_sha256(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn payload_path(spool: &Path, hash: &str) -> Result<PathBuf> {
+    ensure!(is_sha256(hash), "invalid payload hash");
+    Ok(spool.join(&hash[..2]).join(format!("{hash}.zst")))
 }
 
 fn insert_capture(transaction: &Transaction<'_>, capture: &Capture) -> Result<()> {
     let record = serde_json::to_string(capture)?;
     transaction.execute(
-        "INSERT INTO captures (attempt_id, agency_id, feed_id, scheduled_at, record)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO captures (sequence, attempt_id, agency_id, feed_id, scheduled_at, record)
+         VALUES ((SELECT high_water + 1 FROM capture_sequence WHERE singleton = 1),
+                 ?1, ?2, ?3, ?4, ?5)",
         params![
             capture.attempt_id,
             capture.agency_id,
@@ -530,5 +1169,194 @@ mod tests {
         assert_eq!(recovered.completed_at, 2_000);
         assert_eq!(recovered.error_category.as_deref(), Some("interrupted"));
         assert_eq!(recovered.started_at, None);
+    }
+
+    #[test]
+    fn migration_preserves_legacy_sequence_and_feed_watermarks() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let legacy = Connection::open(data.path().join("archive.sqlite"))?;
+        legacy.execute_batch(
+            "CREATE TABLE captures (
+                 sequence INTEGER PRIMARY KEY,
+                 attempt_id TEXT NOT NULL UNIQUE,
+                 agency_id TEXT NOT NULL,
+                 feed_id TEXT NOT NULL,
+                 scheduled_at INTEGER NOT NULL,
+                 record TEXT NOT NULL
+             );",
+        )?;
+        let first = capture(31_000, None);
+        legacy.execute(
+            "INSERT INTO captures VALUES (7, ?1, ?2, ?3, ?4, ?5)",
+            params![
+                first.attempt_id,
+                first.agency_id,
+                first.feed_id,
+                first.scheduled_at,
+                serde_json::to_string(&first)?
+            ],
+        )?;
+        drop(legacy);
+
+        let mut journal = Journal::open(data.path())?;
+        assert_eq!(journal.latest_sequence()?, 7);
+        assert_eq!(journal.last_scheduled(&first.feed_id)?, Some(31_000));
+        journal.commit(&capture(1_000, None), None)?;
+        assert_eq!(journal.latest_sequence()?, 8);
+        assert_eq!(journal.last_scheduled(&first.feed_id)?, Some(31_000));
+        Ok(())
+    }
+
+    #[test]
+    fn eviction_rejects_missing_upload_proof_and_late_rows() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut journal = Journal::open(data.path())?;
+        let first = capture(1_000, None);
+        journal.commit(&first, None)?;
+        let marker = test_partition(1, 1);
+        journal.set_state("raw_uploaded_sequence", "1")?;
+        assert!(!journal.evict_partition(&marker)?);
+        journal.set_state("raw_export_sequence", "1")?;
+        journal.commit(&capture(31_000, None), None)?;
+        set_raw_cursors(&journal, 2)?;
+        assert!(!journal.evict_partition(&marker)?);
+        assert!(journal.evicted_partitions(marker.date)?.is_empty());
+        assert_eq!(journal.capture_health(0)?.total_captures, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn historical_restore_preserves_sequence_and_health_across_restarts() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let body = b"verified archive bytes";
+        let malformed = b"invalid bytes archived separately";
+        let first = capture(1_000, Some(body));
+        let mut gap = capture(31_000, None);
+        gap.outcome = "skipped".to_owned();
+        gap.error_category = Some("offline".to_owned());
+        gap.validation_status = "not_attempted".to_owned();
+        gap.started_at = None;
+        let mut invalid = capture(61_000, Some(malformed));
+        invalid.outcome = "failed".to_owned();
+        invalid.validation_status = "invalid".to_owned();
+        invalid.started_at = Some(67_000);
+        let marker = test_partition(3, 3);
+        let mut journal = Journal::open(data.path())?;
+        journal.commit(&first, Some(body))?;
+        journal.commit(&gap, None)?;
+        journal.commit(&invalid, Some(malformed))?;
+        set_raw_cursors(&journal, 3)?;
+        let health = journal.capture_health(0)?;
+        assert_eq!(health.total_captures, 3);
+        assert_eq!(health.request_starts, 2);
+        assert_eq!(health.on_time_starts, 1);
+        assert_eq!(health.late_starts, 1);
+        assert_eq!(health.empty_feeds, 1);
+        assert_eq!(health.gap_categories["offline"], 1);
+        assert_eq!(
+            health.observed_payload_bytes,
+            (body.len() + malformed.len()) as u64
+        );
+        let health = serde_json::to_value(health)?;
+        assert!(journal.evict_partition(&marker)?);
+        assert_eq!(journal.collect_payload_garbage(10)?, 2);
+        assert!(journal.captures_after(0, 10)?.is_empty());
+        assert!(journal.evicted_partitions_needing_restore(None)?.is_empty());
+        drop(journal);
+
+        let reader = Journal::open_readonly(data.path())?;
+        assert_eq!(serde_json::to_value(reader.capture_health(0)?)?, health);
+        assert_eq!(reader.capture_health(60_000)?.attempts, 1);
+        assert_eq!(reader.last_scheduled(&first.feed_id)?, Some(61_000));
+        assert_eq!(reader.latest_sequence()?, 3);
+        let mut reopened = Journal::open(data.path())?;
+        reopened.allow_test_restore_space();
+        reopened.rehydrate_capture(&marker, 1, &first, Some(body))?;
+        reopened.rehydrate_capture(&marker, 1, &first, Some(body))?;
+        let mut different = first.clone();
+        different.completed_at += 1;
+        assert!(
+            reopened
+                .rehydrate_capture(&marker, 1, &different, Some(body))
+                .is_err()
+        );
+        assert!(reopened.finish_rehydrating(&marker).is_err());
+        assert_eq!(
+            reopened
+                .evicted_partitions_needing_restore(None)?
+                .as_slice(),
+            std::slice::from_ref(&marker)
+        );
+        assert_eq!(serde_json::to_value(reader.capture_health(0)?)?, health);
+        reopened.rehydrate_capture(&marker, 2, &gap, None)?;
+        reopened.rehydrate_capture(&marker, 3, &invalid, None)?;
+        reopened.finish_rehydrating(&marker)?;
+        assert!(reopened.evicted_partitions(marker.date)?.is_empty());
+        assert_eq!(serde_json::to_value(reader.capture_health(0)?)?, health);
+        assert!(reopened.read_payload(&sha256(malformed)).is_err());
+        assert_eq!(reopened.read_payload(&sha256(body))?, body);
+        assert!(reopened.evict_partition(&marker)?);
+        assert_eq!(serde_json::to_value(reader.capture_health(0)?)?, health);
+
+        reopened.commit(&capture(86_401_000, None), None)?;
+        assert_eq!(reopened.latest_sequence()?, 4);
+        assert_eq!(reopened.captures_after(3, 1)?[0].0, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn payload_gc_respects_conditional_pins_and_the_publication_lock() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut writer = Journal::open(data.path())?;
+        let mut cleaner = Journal::open(data.path())?;
+        let payload = b"shared content across days";
+        let hash = sha256(payload);
+        writer.commit(&capture(1_000, Some(payload)), Some(payload))?;
+        set_raw_cursors(&writer, 1)?;
+        assert!(cleaner.evict_partition(&test_partition(1, 1))?);
+
+        let pin_key = "collector.progress.example-vehicles";
+        writer.set_state(
+            pin_key,
+            &serde_json::json!({"snapshot": {"payload_sha256": hash}}).to_string(),
+        )?;
+        assert_eq!(cleaner.collect_payload_garbage(1)?, 0);
+        assert_eq!(writer.read_payload(&hash)?, payload);
+        writer.set_state(pin_key, "{}")?;
+
+        let shared = writer.shared_cache_lock()?;
+        writer.store_payload(&hash, payload)?;
+        let cleaner_lock = cleaner.open_cache_lock()?;
+        assert_eq!(
+            fs2::FileExt::try_lock_exclusive(&cleaner_lock)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let transaction = writer.db.transaction()?;
+        insert_capture(&transaction, &capture(86_401_000, Some(payload)))?;
+        transaction.commit()?;
+        drop(shared);
+
+        assert_eq!(cleaner.collect_payload_garbage(1)?, 0);
+        assert_eq!(writer.read_payload(&hash)?, payload);
+        Ok(())
+    }
+
+    fn test_partition(last_sequence: i64, capture_count: u64) -> EvictedPartition {
+        EvictedPartition {
+            agency: "example".to_owned(),
+            date: NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(),
+            manifest_key: "manifests/parquet/example.json".to_owned(),
+            manifest_sha256: sha256(b"verified manifest"),
+            last_sequence,
+            capture_count,
+        }
+    }
+
+    fn set_raw_cursors(journal: &Journal, sequence: i64) -> Result<()> {
+        let sequence = sequence.to_string();
+        journal.set_state("raw_export_sequence", &sequence)?;
+        journal.set_state("raw_uploaded_sequence", &sequence)
     }
 }

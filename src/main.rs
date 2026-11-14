@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -68,6 +68,13 @@ enum Commands {
     },
     Status,
     Retention,
+    /// Remove verified local cache copies; never delete remote archive objects.
+    CachePrune,
+    /// Recover an evicted local UTC day from its committed remote archive.
+    Rehydrate {
+        #[arg(long)]
+        date: NaiveDate,
+    },
     /// Download and decode committed remote samples once per UTC day.
     RestoreAudit,
     Restore {
@@ -131,6 +138,9 @@ async fn main() -> Result<()> {
         }
         Commands::Compact { date } => {
             let _lock = maintenance_lock(&cli.data_dir)?;
+            if let Some(store) = storage::from_env()? {
+                storage::hydrate_for_compaction(&cli.data_dir, store.as_ref(), Some(*date)).await?;
+            }
             let paths = archive::compact_day(
                 &Journal::open(&cli.data_dir)?,
                 &cli.data_dir.join("outbox"),
@@ -160,6 +170,23 @@ async fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&storage::retention_report(&cli.data_dir)?)?
         ),
+        Commands::CachePrune => {
+            let _lock = maintenance_lock(&cli.data_dir)?;
+            let report =
+                storage::prune_local_cache(&cli.data_dir, storage::require_store()?.as_ref())
+                    .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Rehydrate { date } => {
+            let _lock = maintenance_lock(&cli.data_dir)?;
+            let count = storage::hydrate_for_compaction(
+                &cli.data_dir,
+                storage::require_store()?.as_ref(),
+                Some(*date),
+            )
+            .await?;
+            println!("{count} partitions restored");
+        }
         Commands::RestoreAudit => {
             let report =
                 storage::audit_remote_restore(&cli.data_dir, storage::require_store()?.as_ref())
@@ -279,10 +306,18 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
     });
     let mut interval = tokio::time::interval(Duration::from_secs(300));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut compactions = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _=shutdown.cancelled()=>break,
             result=&mut static_task=>{result??;bail!("static worker stopped unexpectedly");},
+            Some(result) = compactions.join_next(), if !compactions.is_empty() => {
+                match result? {
+                    Ok(true) => interval.reset_immediately(),
+                    Ok(false) => {},
+                    Err(error) => tracing::error!(error=%format!("{error:#}"), "compaction failed; previous generations retained"),
+                }
+            }
             _=interval.tick()=>{
                 let dir=data.clone();
                 let result=tokio::task::spawn_blocking(move||maintenance(&dir)).await?;
@@ -297,6 +332,20 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
                         Ok(None) => {},
                         Err(error) => tracing::error!(error=%format!("{error:#}"), "remote restore audit failed; retention remains disabled"),
                     }
+                    if compactions.is_empty() {
+                        match storage::prune_local_cache(&data, store.as_ref()).await {
+                            Ok(report) => tracing::info!(report=%serde_json::to_string(&report)?, "local cache maintenance complete"),
+                            Err(error) => tracing::error!(error=%format!("{error:#}"), "local cache cleanup failed; remote history retained"),
+                        }
+                        if let Err(error) = storage::hydrate_for_compaction(&data, store.as_ref(), None).await {
+                            tracing::error!(error=%format!("{error:#}"), "compaction recovery failed; continuing raw collection and uploads");
+                            continue;
+                        }
+                    }
+                }
+                if compactions.is_empty() {
+                    let dir = data.clone();
+                    compactions.spawn_blocking(move || compact_pending_days(&dir));
                 }
             }
         }
@@ -318,6 +367,23 @@ fn maintenance(data: &Path) -> Result<()> {
         }
     }
     let now = Utc::now();
+    let report = health(data)?;
+    log_health_warnings(&report);
+    let summary_path = data.join(format!(
+        "outbox/validation/health/{}.json",
+        now.format("%Y-%m-%dT%H-%M-%S%.3fZ")
+    ));
+    raw::durable_write(&summary_path, &serde_json::to_vec(&report)?)?;
+    tracing::info!(summary=%report,"archive health");
+    Ok(())
+}
+
+/// Runs independently of the five-minute export/upload loop. Cache eviction and
+/// rehydration wait until this job finishes, so its immutable inputs stay local.
+fn compact_pending_days(data: &Path) -> Result<bool> {
+    let journal = Journal::open(data)?;
+    let now = Utc::now();
+    let mut worked = false;
     let db = rusqlite::Connection::open(data.join("archive.sqlite"))?;
     let oldest: Option<i64> =
         db.query_row("SELECT MIN(scheduled_at) FROM captures", [], |r| r.get(0))?;
@@ -348,22 +414,16 @@ fn maintenance(data: &Path) -> Result<()> {
                     tracing::error!("disk pressure: compaction paused to protect collection");
                     break;
                 }
+                let started = Instant::now();
                 let manifests = archive::compact_day(&journal, &data.join("outbox"), date)?;
                 journal.set_state(&state, &watermark.to_string())?;
-                tracing::info!(%date,count=manifests.len(),"daily Parquet committed locally");
+                worked = true;
+                tracing::info!(%date,count=manifests.len(),elapsed_seconds=started.elapsed().as_secs_f64(),"daily Parquet committed locally");
             }
             date = next;
         }
     }
-    let report = health(data)?;
-    log_health_warnings(&report);
-    let summary_path = data.join(format!(
-        "outbox/validation/health/{}.json",
-        now.format("%Y-%m-%dT%H-%M-%S%.3fZ")
-    ));
-    raw::durable_write(&summary_path, &serde_json::to_vec(&report)?)?;
-    tracing::info!(summary=%report,"archive health");
-    Ok(())
+    Ok(worked)
 }
 fn maintenance_has_space(data: &Path) -> Result<bool> {
     let free = fs2::available_space(data)?;
@@ -410,40 +470,12 @@ fn maintenance_lock(data: &Path) -> Result<std::fs::File> {
     Ok(lock)
 }
 fn health(data: &Path) -> Result<serde_json::Value> {
+    let since = (Utc::now().timestamp_millis() - 86_400_000).div_euclid(60_000) * 60_000;
+    let stats = Journal::open_readonly(data)?.capture_health(since)?;
     let db = rusqlite::Connection::open_with_flags(
         data.join("archive.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    let (count, last): (i64, Option<i64>) =
-        db.query_row("SELECT COUNT(*),MAX(scheduled_at) FROM captures", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-    let since = Utc::now().timestamp_millis() - 86_400_000;
-    let mut query=db.prepare("SELECT json_extract(record,'$.outcome'), COUNT(*) FROM captures WHERE scheduled_at>=?1 GROUP BY 1")?;
-    let outcomes = query
-        .query_map([since], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?
-        .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()?;
-    let late:i64=db.query_row("SELECT COUNT(*) FROM captures WHERE scheduled_at>=?1 AND json_extract(record,'$.started_at')-scheduled_at>5000",[since],|r|r.get(0))?;
-    let (attempts, starts, on_time): (i64, i64, i64) = db.query_row(
-        "SELECT COUNT(*), COUNT(json_extract(record,'$.started_at')),
-            COALESCE(SUM(json_extract(record,'$.started_at') - scheduled_at BETWEEN 0 AND 5000), 0)
-         FROM captures WHERE scheduled_at >= ?1",
-        [since],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    let mut gap_query = db.prepare(
-        "SELECT json_extract(record,'$.error_category'), COUNT(*) FROM captures
-         WHERE scheduled_at >= ?1 AND json_extract(record,'$.outcome') = 'skipped' GROUP BY 1",
-    )?;
-    let gap_categories = gap_query
-        .query_map([since], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?
-        .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
-    let empty:i64=db.query_row("SELECT COUNT(*) FROM captures WHERE scheduled_at>=?1 AND json_extract(record,'$.validation_status')='valid' AND json_extract(record,'$.entity_count')=0",[since],|r|r.get(0))?;
-    let payload_bytes:i64=db.query_row("SELECT COALESCE(SUM(json_extract(record,'$.payload_length')),0) FROM captures WHERE scheduled_at>=?1",[since],|r|r.get(0))?;
     let mut progress =
         db.prepare("SELECT key,value FROM state WHERE key LIKE 'collector.progress.%'")?;
     let mut feeds = std::collections::BTreeMap::new();
@@ -469,9 +501,34 @@ fn health(data: &Path) -> Result<serde_json::Value> {
     let uploaded_bytes:i64=db.query_row("SELECT COALESCE(SUM(json_extract(value,'$.bytes')),0) FROM state WHERE key LIKE 'uploaded:%'",[],|r|r.get(0))?;
     let free = fs2::available_space(data)?;
     let total = fs2::total_space(data)?;
-    Ok(
-        serde_json::json!({"timestamp":Utc::now(),"captures":count,"last_scheduled_at":last,"outcomes_last_24h":outcomes,"starts_over_5s_late_last_24h":late,"attempts_last_24h":attempts,"request_starts_last_24h":starts,"on_time_starts_last_24h":on_time,"on_time_fraction_all_recorded_slots":if attempts>0{Some(on_time as f64/attempts as f64)}else{None},"gap_categories_last_24h":gap_categories,"empty_feeds_last_24h":empty,"observed_payload_bytes_last_24h":payload_bytes,"uploaded_bytes_total":uploaded_bytes,"oldest_unuploaded_age_seconds":backlog_age,"upload_backlog_warning":backlog_age.is_some_and(|age|age>900),"feeds":feeds,"disk_free_bytes":free,"disk_total_bytes":total,"disk_used_fraction":if total>0{1.0-free as f64/total as f64}else{0.0},"remote_configured":std::env::var_os("ARCHIVE_S3_BUCKET").is_some(),"raw_deletion_enabled":false}),
-    )
+    Ok(serde_json::json!({
+        "timestamp": Utc::now(),
+        "metrics_window_start_ms": since,
+        "captures": stats.total_captures,
+        "last_scheduled_at": stats.last_scheduled_at,
+        "outcomes_last_24h": stats.outcomes,
+        "starts_over_5s_late_last_24h": stats.late_starts,
+        "attempts_last_24h": stats.attempts,
+        "request_starts_last_24h": stats.request_starts,
+        "on_time_starts_last_24h": stats.on_time_starts,
+        "on_time_fraction_all_recorded_slots": if stats.attempts > 0 {
+            Some(stats.on_time_starts as f64 / stats.attempts as f64)
+        } else {
+            None
+        },
+        "gap_categories_last_24h": stats.gap_categories,
+        "empty_feeds_last_24h": stats.empty_feeds,
+        "observed_payload_bytes_last_24h": stats.observed_payload_bytes,
+        "uploaded_bytes_total": uploaded_bytes,
+        "oldest_unuploaded_age_seconds": backlog_age,
+        "upload_backlog_warning": backlog_age.is_some_and(|age| age > 900),
+        "feeds": feeds,
+        "disk_free_bytes": free,
+        "disk_total_bytes": total,
+        "disk_used_fraction": if total > 0 { 1.0 - free as f64 / total as f64 } else { 0.0 },
+        "remote_configured": std::env::var_os("ARCHIVE_S3_BUCKET").is_some(),
+        "raw_deletion_enabled": false
+    }))
 }
 async fn serve_health(data: PathBuf, shutdown: CancellationToken) -> Result<()> {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());

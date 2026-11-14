@@ -122,9 +122,14 @@ generation or a larger range of retained data.
    present. Restore a static ZIP using the version SHA-256 and inspect its
    metadata. Record the result and date independently of the service volume.
 
-These restores retrieve archive artifacts. Recovery of a lost service volume
-requires a separate journal and spool backup or a verified journal rehydration
-procedure. Keep volume backups for that operational requirement.
+`gtfsrt-archive rehydrate --date YYYY-MM-DD` restores an evicted UTC day's capture
+rows and valid payloads from its committed remote generations, preserving original
+sequence IDs. `compact --date` performs this recovery automatically when B2 is
+configured. The worker also restores a closed date when late captures need a new
+cumulative generation. Missing or corrupt remote files leave the recovery marker
+in place and block publication of an incomplete generation. Recovery of an entirely
+lost service volume still needs its journal metadata backup, including the verified
+receipts and eviction markers; keep volume backups for that separate requirement.
 
 ## Decide when to expand or change retention
 
@@ -151,6 +156,18 @@ raw deletion policy is enabled, sign off on all of the following.
   approved objects. The collection service uses its own credentials.
 
 Static versions and committed historical archives have indefinite retention.
-The current implementation retains local copies after upload verification.
-Track disk use and provide sufficient volume capacity until local pruning has
-its own verified recovery procedure.
+The worker automatically evicts closed-day local rows and cache files after full
+committed coverage, matching upload receipts, raw/Parquet restore evidence and a
+fresh remote checksum check. `cache-prune` runs the same procedure manually while
+maintenance is stopped. It preserves remote objects, current-day working data,
+unuploaded data, manifests and static schedules. Payload garbage collection uses
+small exclusive-lock batches and protects conditional-request bodies.
+
+Capture sequence and per-feed schedule watermarks survive eviction. Minute
+rollups preserve health counts across cache removal and interrupted rehydration;
+the rolling report's cutoff is rounded down to a UTC minute and is included as
+`metrics_window_start_ms`. Cache pruning pauses while compaction is active, and
+five-minute raw export/upload continues independently of that compaction job.
+Volume capacity still needs to cover the current day, temporary compaction output,
+rehydration scratch space and the 15% collection reserve. Manifests, receipts,
+rollups and static versions remain local and grow more slowly than the payloads.

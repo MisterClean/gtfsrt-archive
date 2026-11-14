@@ -24,7 +24,8 @@ use encode::{INPUT_BATCH_BYTES, INPUT_BATCH_ROWS, Input, Layout};
 use schema::{ColumnEncoding, Shard, Table, Tables};
 
 pub use benchmark::benchmark;
-pub use verify::{reconstruct, validate};
+pub(crate) use verify::sample_capture;
+pub use verify::{reconstruct, rehydrate_partition, validate};
 
 const COMPRESSION_LEVEL: i32 = 3;
 const PAGE_ROWS: usize = 512;
@@ -173,6 +174,10 @@ fn compact_day_with_reserve(
         .open(parent.join(".compact.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("another compactor holds the staging lock")?;
     remove_stage(&stage)?;
+    ensure!(
+        journal.evicted_partitions(date)?.is_empty(),
+        "restore all evicted agency partitions before compacting {date}"
+    );
     reserve.check(0)?;
     fs::create_dir(&stage)?;
 
@@ -263,7 +268,7 @@ fn compact_partitions(
         };
         let manifest_path = outbox.join(manifest_path(&manifest));
         if manifest_path.exists() {
-            validate(&manifest_path)?;
+            verify::validate_local_or_uploaded(journal, &manifest_path, &manifest)?;
         } else {
             let paths = table_paths(stage, &manifest);
             let mut tables = Tables::open(
@@ -682,6 +687,166 @@ mod tests {
         assert_ne!(retried, published);
         assert_eq!(validate(&retried[0])?.capture_count, 2);
         assert_eq!(reconstruct(&retried[0], "late")?, empty);
+        Ok(())
+    }
+
+    #[test]
+    fn restores_evicted_captures_and_builds_a_cumulative_generation_for_late_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outbox = dir.path().join("outbox");
+        let restored = dir.path().join("restored");
+        let mut journal = Journal::open(dir.path())?;
+        journal.allow_test_restore_space();
+        let date = chrono::Utc::now().date_naive().pred_opt().unwrap();
+        let (start, end) = day_bounds(date)?;
+        let empty = fixture_feed(Vec::new());
+        let malformed = b"invalid protobuf";
+        let mut first = capture("first", start, Some(&empty));
+        first.etag = Some("sample-etag".into());
+        first.last_modified = Some("Sat, 14 Nov 2026 00:00:00 GMT".into());
+        first.content_type = Some("application/x-protobuf".into());
+        first.content_encoding = Some("gzip".into());
+        journal.commit(&first, Some(&empty))?;
+        let mut repeated = capture("repeat", start + 30_000, Some(&empty));
+        repeated.http_status = Some(304);
+        repeated.outcome = "unchanged".into();
+        journal.commit(&repeated, None)?;
+        let mut invalid = capture("invalid", start + 60_000, None);
+        invalid.outcome = "failed".into();
+        invalid.validation_status = "invalid".into();
+        invalid.error_category = Some("invalid_protobuf".into());
+        invalid.payload_length = Some(malformed.len() as u64);
+        invalid.payload_sha256 = Some(sha256(malformed));
+        journal.commit(&invalid, Some(malformed))?;
+
+        let source_rows = journal.captures_in_range_after(start, end, None, 0, 10)?;
+        let published = compact_test_day(&journal, &outbox, date)?;
+        let original = validate(&published[0])?;
+        let marker = crate::journal::EvictedPartition {
+            agency: original.agency.clone(),
+            date,
+            manifest_key: manifest_path(&original),
+            manifest_sha256: hash_file(&published[0])?.1,
+            last_sequence: original.last_sequence,
+            capture_count: original.capture_count,
+        };
+        let restored_manifest = restored.join(&marker.manifest_key);
+        fs::create_dir_all(restored_manifest.parent().unwrap())?;
+        fs::copy(&published[0], &restored_manifest)?;
+        for file in &original.files {
+            if matches!(file.table.as_str(), "captures" | "snapshot_bodies") {
+                let destination = restored.join(&file.path);
+                fs::create_dir_all(destination.parent().unwrap())?;
+                fs::copy(outbox.join(&file.path), destination)?;
+            }
+        }
+
+        let high_water = marker.last_sequence.to_string();
+        journal.set_state("raw_export_sequence", &high_water)?;
+        journal.set_state("raw_uploaded_sequence", &high_water)?;
+        assert!(journal.evict_partition(&marker)?);
+        journal.collect_payload_garbage(128)?;
+        assert!(journal.read_payload(&sha256(&empty)).is_err());
+        assert!(
+            journal
+                .captures_in_range_after(start, end, None, 0, 10)?
+                .is_empty()
+        );
+
+        let late = fixture_feed(vec![FeedEntity {
+            id: Some("new".into()),
+            ..Default::default()
+        }]);
+        journal.commit(&capture("late", start + 90_000, Some(&late)), Some(&late))?;
+        assert!(
+            compact_test_day(&journal, &outbox, date)
+                .unwrap_err()
+                .to_string()
+                .contains("restore all evicted")
+        );
+
+        // An interrupted attempt may have restored an earlier row even if a shard
+        // is missing or corrupt when maintenance retries.
+        journal.rehydrate_capture(&marker, source_rows[2].0, &invalid, None)?;
+        let body_file = table_file(&original, Table::Bodies);
+        let restored_body = restored.join(&body_file.path);
+        fs::remove_file(&restored_body)?;
+        assert!(rehydrate_partition(&mut journal, &marker, &restored_manifest).is_err());
+        assert_eq!(journal.evicted_partitions(date)?, vec![marker.clone()]);
+        fs::write(&restored_body, b"damaged")?;
+        let error = rehydrate_partition(&mut journal, &marker, &restored_manifest).unwrap_err();
+        assert!(error.to_string().contains("checksum mismatch"));
+        assert_eq!(journal.evicted_partitions(date)?, vec![marker.clone()]);
+        assert!(compact_test_day(&journal, &outbox, date).is_err());
+
+        fs::copy(outbox.join(&body_file.path), &restored_body)?;
+        rehydrate_partition(&mut journal, &marker, &restored_manifest)?;
+        assert!(journal.evicted_partitions(date)?.is_empty());
+        assert_eq!(journal.read_payload(&sha256(&empty))?, empty);
+        assert!(journal.read_payload(&sha256(malformed)).is_err());
+        let rows = journal.captures_in_range_after(start, end, None, 0, 10)?;
+        assert_eq!(
+            serde_json::to_value(&rows[..3])?,
+            serde_json::to_value(&source_rows)?
+        );
+        assert!(rows[3].0 > marker.last_sequence);
+
+        let cumulative = compact_test_day(&journal, &outbox, date)?;
+        assert_ne!(cumulative, published);
+        let replacement = validate(&cumulative[0])?;
+        assert_eq!(replacement.capture_count, 4);
+        assert_eq!(replacement.valid_capture_count, 3);
+        assert_eq!(replacement.last_sequence, rows[3].0);
+        assert_eq!(reconstruct(&cumulative[0], "repeat")?, empty);
+        assert_eq!(reconstruct(&cumulative[0], "late")?, late);
+        assert_eq!(validate(&published[0])?.capture_count, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn reuses_locally_pruned_generation_only_with_complete_upload_receipts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outbox = dir.path().join("outbox");
+        let mut journal = Journal::open(dir.path())?;
+        let date = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let (start, _) = day_bounds(date)?;
+        let body = fixture_feed(Vec::new());
+        journal.commit(&capture("first", start, Some(&body)), Some(&body))?;
+        let published = compact_test_day(&journal, &outbox, date)?;
+        let manifest = validate(&published[0])?;
+        let key = manifest_path(&manifest);
+        let (bytes, hash) = hash_file(&published[0])?;
+        let missing = outbox.join(&manifest.files[0].path);
+        fs::remove_file(&missing)?;
+
+        journal.set_state("upload_destination_sha256_v1", &sha256(b"test bucket"))?;
+        let persist = |key: &str, bytes: u64, hash: &str| -> Result<()> {
+            let receipt = crate::storage::UploadReceipt {
+                key: key.into(),
+                sha256: hash.into(),
+                bytes,
+                verified_at: 1,
+            };
+            journal.set_state(
+                &format!("uploaded:{key}"),
+                &serde_json::to_string(&receipt)?,
+            )
+        };
+        persist(&key, bytes, &hash)?;
+        for file in &manifest.files[1..] {
+            persist(&file.path, file.bytes, &file.sha256)?;
+        }
+        let error = compact_test_day(&journal, &outbox, date).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("without verified upload receipts")
+        );
+
+        let missing_file = &manifest.files[0];
+        persist(&missing_file.path, missing_file.bytes, &missing_file.sha256)?;
+        assert_eq!(compact_test_day(&journal, &outbox, date)?, published);
+        assert!(!missing.exists());
         Ok(())
     }
 

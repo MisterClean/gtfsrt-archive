@@ -1,9 +1,11 @@
 //! Single-writer S3-compatible upload with SHA-256 read-back verification.
 mod audit;
+mod cache;
 
 pub use audit::{
     ParquetRestore, RESTORE_AUDIT_STATE, RawRestoreSample, RestoreAudit, audit_remote_restore,
 };
+pub use cache::{CachePrune, hydrate_for_compaction, prune_local_cache};
 
 use crate::{journal::Journal, model::sha256, raw};
 use anyhow::{Context, Result, bail, ensure};
@@ -154,6 +156,52 @@ fn receipt(journal: &Journal, key: &str) -> Result<Option<UploadReceipt>> {
         .transpose()
 }
 
+pub(crate) fn parquet_generation_uploaded(
+    journal: &Journal,
+    manifest: (&str, u64, &str),
+    files: &[crate::archive::ArchiveFile],
+) -> Result<bool> {
+    if journal.get_state(DESTINATION_STATE)?.is_none() {
+        return Ok(false);
+    }
+    checks_match(
+        journal,
+        std::iter::once(manifest).chain(
+            files
+                .iter()
+                .map(|file| (file.path.as_str(), file.bytes, file.sha256.as_str())),
+        ),
+    )
+}
+
+fn checks_match<'a>(
+    journal: &Journal,
+    expected: impl Iterator<Item = (&'a str, u64, &'a str)>,
+) -> Result<bool> {
+    for (key, bytes, sha256) in expected {
+        let Some(verified) = receipt(journal, key)? else {
+            return Ok(false);
+        };
+        ensure!(
+            verified.key == key && verified.bytes == bytes && verified.sha256 == sha256,
+            "archive receipt conflicts with committed object {key}"
+        );
+    }
+    Ok(true)
+}
+
+fn lock_uploader(data: &Path) -> Result<std::fs::File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(data.join("uploader.lock"))?;
+    lock.try_lock_exclusive()
+        .context("another uploader is already running")?;
+    Ok(lock)
+}
+
 fn check_manifest_dependencies(
     journal: &Journal,
     bytes: &[u8],
@@ -224,14 +272,7 @@ pub async fn upload_outbox(data_dir: &Path, destination: Arc<UploadDestination>)
     let data = data_dir.to_path_buf();
     let fingerprint = destination.fingerprint.clone();
     let (lock, mut files) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(data.join("uploader.lock"))?;
-        lock.try_lock_exclusive()
-            .context("another uploader is already running")?;
+        let lock = lock_uploader(&data)?;
         bind_destination(&data, &fingerprint)?;
         Ok((lock, raw::list_files(&data.join("outbox"))?))
     })
