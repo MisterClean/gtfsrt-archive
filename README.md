@@ -27,8 +27,8 @@ needed. `/health` exposes operational counts on Railway's internal health port.
 
 Do not wait a day before making a remote backup. Compress recent batches locally
 and upload every five minutes; compact yesterday's observations into Parquet.
-This separates polling reliability from file sizing. The initial raw codec is
-Zstandard level 3. Compression candidates are benchmarked rather than assuming
+This separates polling reliability from file sizing. Raw upload blocks use
+Zstandard level 9; the latency-sensitive local spool uses level 3. Compression candidates are benchmarked rather than assuming
 the highest compression level is cheapest.
 
 ## Run

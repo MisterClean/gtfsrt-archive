@@ -4,9 +4,8 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY proto ./proto
 COPY src ./src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/app/target \
-    cargo build --release --locked && cp target/release/gtfsrt-archive /usr/local/bin/gtfsrt-archive
+# Keep the image portable: Railway cache mounts require a literal service ID.
+RUN cargo build --release --locked && cp target/release/gtfsrt-archive /usr/local/bin/gtfsrt-archive
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates coreutils \

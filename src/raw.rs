@@ -139,7 +139,7 @@ pub fn export_page(journal: &Journal, outbox: &Path) -> Result<usize> {
                 block.extend_from_slice(&body);
                 hashes.insert(hash, body);
             }
-            let compressed = zstd::stream::encode_all(block.as_slice(), 3)?;
+            let compressed = zstd::stream::encode_all(block.as_slice(), 9)?;
             if !object.is_empty() && object.len() + compressed.len() + 24 > 32 * 1024 * 1024 {
                 files.push(publish_pack(outbox, prefix, feed, &date, &object)?);
                 object.clear();

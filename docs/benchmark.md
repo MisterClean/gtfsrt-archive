@@ -34,8 +34,13 @@ configuration. These totals exclude capture manifests and the upload container.
 
 Aggregate decompression took 0.007–0.009 seconds per level. Level 9 saved
 9.4% of bytes versus level 3 and took about 4.5× the encoding time. Level 19
-saved 24.1% and took over 110× the encoding time. The initial raw archive uses
-level 3.
+saved 24.1% and took over 110× the encoding time. Raw upload blocks use level 9,
+while the local durable spool stays at level 3. Scaling this short fixture's
+extra 0.064 seconds per 68-feed batch to 30 days implies about $0.011 in extra
+Railway CPU, versus about $0.143 saved in upload egress. This makes level 9 the
+provisional total-cost choice; deployment CPU and a full service week must confirm
+it. Level 19's extra CPU nearly consumes its egress saving versus level 3 before
+storage savings, with substantially higher burst load. Parquet is tuned separately.
 
 ## Parquet
 

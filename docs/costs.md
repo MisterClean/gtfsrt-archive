@@ -63,6 +63,12 @@ At Railway's rate, the raw upload component would be about **$1.53/month** with
 four-snapshot blocks, versus **$14.39/month** uncompressed. Compressing before
 upload is a more consequential saving than shaving a few percent from B2 storage.
 
+The new Rust benchmark selects level 9 for upload blocks: approximately 27.65 GB
+per 30 days ($1.38 egress) in the same short-sample extrapolation. Extra CPU versus
+level 3 is about $0.011/month at the local measured speed, less than the $0.143
+egress saving. Durable local writes remain level 3. This is a provisional choice
+to verify on Railway during the canary, not a full-day measurement.
+
 The 200–400 GB/year Parquet estimate in the implementation specification is a
 planning hypothesis derived from MBTA. Replace it with all-feed weeklong results,
 especially because exact snapshot fallback bytes add storage to the typed tables.

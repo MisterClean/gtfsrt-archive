@@ -44,3 +44,8 @@ Still time-dependent or deliberately disabled:
 No public data endpoint or anonymous bucket access has been enabled. The code
 repository remains private as requested; review publisher redistribution terms
 before opening the archive to the public.
+
+Railway's GitHub integration does not currently have access to the new private
+repository. Deployment uses `railway up` from the committed checkout. Automatic
+deploys on push are not configured; connect the repository after granting the
+Railway GitHub app access to this repository if automatic deploys are desired.
