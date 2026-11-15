@@ -45,6 +45,39 @@ struct Source {
     hash: String,
 }
 
+/// Old local preparations used compact JSON while fixture exports used pretty
+/// JSON. Only an uncommitted local metadata replica may be normalized. Remote
+/// objects and existing checksum receipts are never rewritten by this repair.
+fn normalize_unuploaded_manifest(data: &Path, key: &str) -> Result<bool> {
+    let _lock = lock_uploader(data)?;
+    let path = data.join("outbox").join(key);
+    ensure!(
+        fs::metadata(&path)?.len() <= super::MAX_MANIFEST_BYTES,
+        "compatible manifest exceeds size limit"
+    );
+    let bytes = fs::read(&path)?;
+    let manifest: CompatManifest = serde_json::from_slice(&bytes)?;
+    let canonical = manifest.to_bytes()?;
+    if bytes == canonical {
+        return Ok(false);
+    }
+    if let Some(verified) = receipt(&Journal::open(data)?, key)? {
+        ensure!(
+            verified.sha256 == sha256(&bytes) && verified.bytes == bytes.len() as u64,
+            "cannot normalize a compatible manifest that differs from its committed upload receipt"
+        );
+        return Ok(false);
+    }
+    let parent = path
+        .parent()
+        .context("compatible manifest parent missing")?;
+    let temporary = parent.join(format!(".compat-manifest-{}.tmp", uuid::Uuid::new_v4()));
+    raw::durable_write(&temporary, &canonical)?;
+    fs::rename(&temporary, &path)?;
+    crate::journal::sync_directory(parent)?;
+    Ok(true)
+}
+
 struct SourceStage(PathBuf);
 
 impl SourceStage {
@@ -260,7 +293,10 @@ pub async fn prepare_compatibility(
         let state_key = format!("{JOB_PREFIX}{agency}:{date}");
         if let Some(value) = journal.get_state(&state_key)? {
             let job: ExportJob = serde_json::from_str(&value)?;
-            if job.signature == signature && data.join("outbox").join(job.manifest_key).is_file() {
+            if job.signature == signature && data.join("outbox").join(&job.manifest_key).is_file() {
+                if normalize_unuploaded_manifest(data, &job.manifest_key)? {
+                    return Ok(true);
+                }
                 return Ok(false);
             }
         }
@@ -278,7 +314,14 @@ pub async fn prepare_compatibility(
         }).await?;
         let manifest = exported?;
         let key = format!("manifests/compat/v1/agency={agency}/date={date}/{}.json", manifest.generation);
-        raw::durable_write(&data.join("outbox").join(&key), &serde_json::to_vec(&manifest)?)?;
+        let path = data.join("outbox").join(&key);
+        if path.is_file() {
+            let existing: CompatManifest = serde_json::from_slice(&fs::read(&path)?)?;
+            ensure!(existing == manifest, "existing compatible manifest has different semantic content");
+            normalize_unuploaded_manifest(data, &key)?;
+        } else {
+            raw::durable_write(&path, &manifest.to_bytes()?)?;
+        }
         journal.set_state(&state_key, &serde_json::to_string(&ExportJob { signature, manifest_key: key })?)?;
         tracing::info!(%agency, %date, files = manifest.files.len(), "compatible Parquet prepared");
         Ok(true)

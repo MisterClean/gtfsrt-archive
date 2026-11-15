@@ -172,7 +172,7 @@ fn live_compat_fixture_exports() -> Result<()> {
                 .parent()
                 .context("fixture manifest path parent")?,
         )?;
-        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+        fs::write(&manifest_path, manifest.to_bytes()?)?;
 
         let entry = json!({
             "successful_observations": successful_observations,

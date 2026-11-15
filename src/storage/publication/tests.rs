@@ -252,6 +252,77 @@ async fn requires_verified_immutable_receipts_then_publishes_query_files_idempot
 }
 
 #[tokio::test]
+async fn repairs_unuploaded_manifest_encoding_and_preserves_receipted_bytes() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.capture("position", 1_000, 1_001)?;
+    fixture.compact()?;
+    let (job, manifest) = fixture.prepare(fixture.day).await?;
+    fixture.prepare(fixture.day.succ_opt().unwrap()).await?;
+
+    let path = fixture.data().join("outbox").join(&job.manifest_key);
+    let pretty = serde_json::to_vec_pretty(&manifest)?;
+    let compact = serde_json::to_vec(&manifest)?;
+    assert_ne!(pretty, compact);
+    assert_eq!(fs::read(&path)?, pretty);
+
+    // The same immutable key may already have been written by an earlier
+    // publisher even though this journal has no local receipt for it.
+    let remote = ObjectPath::parse(&job.manifest_key)?;
+    fixture.store.put(&remote, pretty.clone().into()).await?;
+    assert!(receipt(&fixture.journal, &job.manifest_key)?.is_none());
+    fs::write(&path, &compact)?;
+    assert!(
+        prepare_compatibility(
+            fixture.data(),
+            &fixture.config,
+            Some(fixture.destination.as_ref()),
+        )
+        .await?
+    );
+    assert_eq!(fs::read(&path)?, pretty);
+
+    fixture.upload().await?;
+    assert_eq!(fixture.publish().await?, 2);
+    assert_eq!(fixture.committed(fixture.day).await?, manifest);
+    for file in &manifest.files {
+        let key = ObjectPath::parse(&file.canonical_key)?;
+        let hash_and_size = remote_hash(&fixture.store, &key).await?;
+        assert_eq!(hash_and_size, (file.sha256.clone(), file.bytes));
+    }
+    assert!(
+        !prepare_compatibility(
+            fixture.data(),
+            &fixture.config,
+            Some(fixture.destination.as_ref()),
+        )
+        .await?
+    );
+
+    let verified =
+        receipt(&fixture.journal, &job.manifest_key)?.context("manifest upload receipt missing")?;
+    assert_eq!(verified.sha256, sha256(&pretty));
+    fs::write(&path, &compact)?;
+    assert!(
+        prepare_compatibility(
+            fixture.data(),
+            &fixture.config,
+            Some(fixture.destination.as_ref()),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(fs::read(&path)?, compact);
+    let replayed = receipt(&fixture.journal, &job.manifest_key)?
+        .context("repair removed the original receipt")?;
+    assert_eq!(replayed.sha256, verified.sha256);
+    assert_eq!(
+        fixture.store.get(&remote).await?.bytes().await?.as_ref(),
+        pretty
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn empty_replacement_removes_the_stale_alias_and_preserves_the_immutable_generation()
 -> Result<()> {
     let mut fixture = Fixture::new()?;

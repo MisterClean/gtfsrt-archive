@@ -111,6 +111,13 @@ pub struct CompatManifest {
     pub files: Vec<CompatFile>,
 }
 
+impl CompatManifest {
+    /// Stable JSON encoding shared by production, fixture exports, and retries.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec_pretty(self)?)
+    }
+}
+
 /// Projects all successful snapshots fetched on `date` for `agency`.
 ///
 /// Supply at most one generation for each scheduled day; the caller selects
