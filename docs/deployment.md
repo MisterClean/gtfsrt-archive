@@ -137,10 +137,22 @@ No public data endpoint or anonymous bucket access has been enabled. The code
 repository remains private as requested; review publisher redistribution terms
 before opening the archive to the public.
 
-Railway's GitHub integration does not currently have access to the new private
-repository. Deployment uses `railway up` from the committed checkout. Automatic
-deploys on push are not configured; connect the repository after granting the
-Railway GitHub app access to this repository if automatic deploys are desired.
+Railway is connected to `MisterClean/gtfsrt-archive` on `main`. Pushes to that
+branch trigger production deployments with **Wait for CI** enabled. The existing
+GitHub Actions workflow checks formatting, Clippy, tests and feed configuration
+before Railway builds the root Dockerfile and replaces the collector. Pull
+requests run checks without changing the production source branch.
+
+The native GitHub integration handles deployment authorization; no Railway or
+B2 deployment credentials are stored in GitHub Actions. B2 credentials remain
+Railway service variables. Keep the Railway GitHub App's repository access and
+check-suite permissions enabled. A failed CI workflow skips deployment; inspect
+both the GitHub workflow conclusion and the matching Railway commit SHA when
+troubleshooting. See [Railway autodeploy behavior](https://docs.railway.com/deployments/github-autodeploys).
+
+For emergency manual deployments, use `railway up` from a committed checkout
+after running the same checks. Manual deployments do not demonstrate that the
+GitHub push trigger or its CI gate worked.
 
 Build/deploy settings are persisted on the Railway service. The repository does
 not rely on legacy `railway.toml`, which stops being read on 2026-12-01. The Dockerfile

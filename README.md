@@ -130,6 +130,10 @@ its implementation evidence and remaining rollout gates.
 
 ## Development
 
+GitHub Actions runs formatting, Clippy, tests and configuration validation.
+Railway follows `main` with **Wait for CI** enabled: a successful push builds
+the Dockerfile and deploys the collector. See [deployment details](docs/deployment.md).
+
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
