@@ -93,7 +93,7 @@ and 429 recovery, and stalled object-store PUT recovery.
 Deployment `b66fc230-df30-4594-a327-abf6b5f83873` brought `b45798f` live
 around 01:10 UTC on November 15. Its first startup exited with a SQLite database
 lock and the platform restarted it once. Collection and verified uploads
-resumed after the restart. Startup contention remains under follow-up.
+resumed after the restart. The startup recovery fix is recorded below.
 [Spool and restart evidence](evidence/2026-11-15-spool-monitoring.json)
 
 The first spool sample counted 48,607,232 allocated bytes across 1,556 files.
@@ -107,6 +107,20 @@ The archive uses a 14-day dry-run age for operational health objects. Railway
 stdout/stderr follows its plan policy of seven days on Hobby and 30 days on
 Pro. The service plan is unrecorded and an exact 14-day provider log expiry
 is unconfigured. [Retention runbook](runbooks.md#decide-when-to-expand-or-change-retention)
+
+Release `49d0ed2` passed 75 Linux tests and became live in deployment
+`8e84680d-bc9b-4dd0-81be-0d43ceee4df1` at 01:26 UTC. A controlled concurrent
+writer reproduced the SQLite code 5 failure during pending-attempt recovery.
+Recovery now obtains a write transaction before reading; WAL initialization
+separately verifies the selected mode and bounds contention retries. The
+production stderr did not identify the original call site, so the reproduced
+race is consistent with that incident rather than a recovered stack trace.
+Through 01:31 UTC the new container had one worker start and no logged errors.
+The next health sample showed 120 additional successful polls, two accounted
+deployment gaps, zero late starts and no remaining recovery ranges. There were
+3,423 successful polls across 3,434 recorded slots, and the worker verified
+17 objects in its next upload pass without a backlog warning.
+[Startup fix and CI evidence](evidence/2026-11-15-startup-recovery.json)
 
 Still time-dependent or deliberately disabled:
 
