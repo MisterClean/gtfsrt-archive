@@ -25,7 +25,7 @@ use crate::{
 };
 
 use super::{
-    ArchiveManifest, DiskReserve,
+    ArchiveLayout, ArchiveManifest, DiskReserve,
     benchmark::{PARQUET_TRIALS, ParquetTrial, projected_scan, projected_scan_with_size},
     collect_files,
     encode::{INPUT_BATCH_BYTES, INPUT_BATCH_ROWS, Input, write_inputs},
@@ -512,17 +512,17 @@ fn table_feed_type(table: &str) -> Option<&'static str> {
 fn parquet_trial(
     path: &Path,
     output: &Path,
-    manifest: &ArchiveManifest,
     config: ParquetTrial,
     reserve: Option<&Arc<DiskReserve>>,
 ) -> Result<(Measures, String)> {
     let mut trial_manifest = ArchiveManifest {
+        layout: ArchiveLayout::LegacyFull,
         files: Vec::new(),
         ..read_manifest_metadata(path)?
     };
     let mut summary = InputSummary::default();
     let mut tables = Tables::open(
-        &table_paths(output, manifest),
+        &table_paths(output, &trial_manifest),
         config.level,
         config.encoding,
         reserve,
@@ -920,7 +920,7 @@ fn run_trial(
     let scratch = Scratch::create(work, trial.id().as_str())?;
     let timer = Instant::now();
     let (mut measures, source_sha256) = match trial {
-        Trial::Parquet(config) => parquet_trial(path, &scratch.0, &source, config, reserve)?,
+        Trial::Parquet(config) => parquet_trial(path, &scratch.0, config, reserve)?,
         Trial::Raw(level) => raw_trial(path, &scratch.0, level, reserve)?,
     };
     measures.wall_seconds = timer.elapsed().as_secs_f64();

@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    ArchiveManifest, collect_files,
+    ArchiveLayout, ArchiveManifest, collect_files,
     encode::{INPUT_BATCH_BYTES, INPUT_BATCH_ROWS, Input, Layout, parse_body, write_inputs},
     schema::{ColumnEncoding, Table, Tables},
     table_paths,
@@ -397,6 +397,7 @@ fn write_fixture_partition(
         .date_naive();
     let mut manifest = ArchiveManifest {
         schema_version: SCHEMA_VERSION,
+        layout: ArchiveLayout::LegacyFull,
         agency: first.capture.agency_id.clone(),
         date,
         generation: sha256(format!("fixture-v1-{level}-{}", first.capture.agency_id).as_bytes()),

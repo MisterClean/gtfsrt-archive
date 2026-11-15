@@ -36,16 +36,17 @@ pub use verify::{
 
 const COMPRESSION_LEVEL: i32 = 3;
 const PAGE_ROWS: usize = 512;
-const FORMAT_ID: &[u8] = b"gtfsrt-archive/parquet/v1/sorted-distinct-stops-zstd3-plain";
+const LEGACY_FORMAT_ID: &[u8] = b"gtfsrt-archive/parquet/v1/sorted-distinct-stops-zstd3-plain";
+const REPLAY_FORMAT_ID: &[u8] = b"gtfsrt-archive/parquet/v1/replay-only-zstd3-plain";
 
-struct DiskReserve {
+pub(crate) struct DiskReserve {
     available: Box<dyn Fn() -> io::Result<u64> + Send + Sync>,
     minimum: u64,
     allocation_block: u64,
 }
 
 impl DiskReserve {
-    fn for_path(path: &Path) -> Result<Self> {
+    pub(crate) fn for_path(path: &Path) -> Result<Self> {
         let stats = fs2::statvfs(path).context("read compaction volume capacity")?;
         let path = path.to_owned();
         Ok(Self {
@@ -75,13 +76,13 @@ impl DiskReserve {
     }
 }
 
-struct StageFile {
+pub(crate) struct StageFile {
     file: File,
     reserve: Option<Arc<DiskReserve>>,
 }
 
 impl StageFile {
-    fn create(path: &Path, reserve: Option<&Arc<DiskReserve>>) -> Result<Self> {
+    pub(crate) fn create(path: &Path, reserve: Option<&Arc<DiskReserve>>) -> Result<Self> {
         if let Some(reserve) = reserve {
             reserve.check(0)?;
         }
@@ -118,6 +119,8 @@ pub struct ArchiveFile {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ArchiveManifest {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "ArchiveLayout::is_legacy_full")]
+    pub layout: ArchiveLayout,
     pub agency: String,
     pub date: NaiveDate,
     pub generation: String,
@@ -126,6 +129,34 @@ pub struct ArchiveManifest {
     pub capture_count: u64,
     pub valid_capture_count: u64,
     pub files: Vec<ArchiveFile>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveLayout {
+    #[default]
+    LegacyFull,
+    ReplayOnly,
+}
+
+impl ArchiveLayout {
+    fn is_legacy_full(&self) -> bool {
+        *self == Self::LegacyFull
+    }
+
+    fn tables(self) -> &'static [Table] {
+        match self {
+            Self::LegacyFull => Table::ALL,
+            Self::ReplayOnly => &[Table::Captures, Table::Bodies],
+        }
+    }
+
+    fn format_id(self) -> &'static [u8] {
+        match self {
+            Self::LegacyFull => LEGACY_FORMAT_ID,
+            Self::ReplayOnly => REPLAY_FORMAT_ID,
+        }
+    }
 }
 
 struct Partition {
@@ -137,9 +168,9 @@ struct Partition {
 }
 
 impl Partition {
-    fn new(sequence: i64, agency: &str, date: NaiveDate) -> Self {
+    fn new(sequence: i64, agency: &str, date: NaiveDate, layout: ArchiveLayout) -> Self {
         let mut digest = Sha256::new();
-        digest.update(FORMAT_ID);
+        digest.update(layout.format_id());
         digest.update(date.to_string());
         digest.update(agency);
         Self {
@@ -159,7 +190,7 @@ impl Partition {
 pub fn compact_day(journal: &Journal, outbox: &Path, date: NaiveDate) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(outbox)?;
     let reserve = Arc::new(DiskReserve::for_path(outbox)?);
-    compact_day_with_reserve(journal, outbox, date, &reserve)
+    compact_day_with_reserve(journal, outbox, date, &reserve, ArchiveLayout::ReplayOnly)
 }
 
 fn compact_day_with_reserve(
@@ -167,6 +198,7 @@ fn compact_day_with_reserve(
     outbox: &Path,
     date: NaiveDate,
     reserve: &Arc<DiskReserve>,
+    layout: ArchiveLayout,
 ) -> Result<Vec<PathBuf>> {
     let parent = outbox
         .parent()
@@ -188,7 +220,7 @@ fn compact_day_with_reserve(
     reserve.check(0)?;
     fs::create_dir(&stage)?;
 
-    let result = compact_partitions(journal, outbox, &stage, date, reserve);
+    let result = compact_partitions(journal, outbox, &stage, date, reserve, layout);
     let cleanup = remove_stage(&stage);
     fs2::FileExt::unlock(&lock)?;
     let manifests = result?;
@@ -225,6 +257,7 @@ fn compact_partitions(
     stage: &Path,
     date: NaiveDate,
     reserve: &Arc<DiskReserve>,
+    layout: ArchiveLayout,
 ) -> Result<Vec<PathBuf>> {
     let (start, end) = day_bounds(date)?;
     let high_water = journal.latest_sequence()?;
@@ -246,7 +279,7 @@ fn compact_partitions(
             );
             let partition = partitions
                 .entry(capture.agency_id.clone())
-                .or_insert_with(|| Partition::new(sequence, &capture.agency_id, date));
+                .or_insert_with(|| Partition::new(sequence, &capture.agency_id, date, layout));
             let bytes = serde_json::to_vec(&capture)?;
             partition.digest.update(sequence.to_be_bytes());
             partition.digest.update((bytes.len() as u64).to_be_bytes());
@@ -264,6 +297,7 @@ fn compact_partitions(
     for (agency, partition) in partitions {
         let mut manifest = ArchiveManifest {
             schema_version: SCHEMA_VERSION,
+            layout,
             agency,
             date,
             generation: hex::encode(partition.digest.finalize()),
@@ -324,6 +358,12 @@ fn write_partition(
     let mut batch = Vec::<Input>::with_capacity(INPUT_BATCH_ROWS);
     let mut batch_bytes = 0;
     let mut next_state = 1;
+    let mut write_batch = |tables: &mut Tables, inputs: &[Input]| match manifest.layout {
+        ArchiveLayout::ReplayOnly => encode::write_replay_inputs(tables, inputs),
+        ArchiveLayout::LegacyFull => {
+            encode::write_inputs(tables, inputs, &mut next_state, Layout::PRODUCTION)
+        }
+    };
     while after < manifest.last_sequence {
         let page = journal.captures_in_range_after(
             start,
@@ -358,7 +398,7 @@ fn write_partition(
             if batch.len() == INPUT_BATCH_ROWS
                 || (!batch.is_empty() && batch_bytes + length > INPUT_BATCH_BYTES)
             {
-                encode::write_inputs(tables, &batch, &mut next_state, Layout::PRODUCTION)?;
+                write_batch(tables, &batch)?;
                 batch.clear();
                 batch_bytes = 0;
             }
@@ -370,7 +410,7 @@ fn write_partition(
             });
         }
     }
-    encode::write_inputs(tables, &batch, &mut next_state, Layout::PRODUCTION)
+    write_batch(tables, &batch)
 }
 
 fn valid_agency(agency: &str) -> bool {
@@ -424,7 +464,9 @@ fn table_base(manifest: &ArchiveManifest, table: Table) -> String {
 }
 
 fn table_paths(root: &Path, manifest: &ArchiveManifest) -> BTreeMap<Table, PathBuf> {
-    Table::ALL
+    manifest
+        .layout
+        .tables()
         .iter()
         .map(|&table| (table, root.join(table_base(manifest, table))))
         .collect()
@@ -475,13 +517,23 @@ pub(crate) fn compact_test_day(
     outbox: &Path,
     date: NaiveDate,
 ) -> Result<Vec<PathBuf>> {
+    compact_test_day_with_layout(journal, outbox, date, ArchiveLayout::ReplayOnly)
+}
+
+#[cfg(test)]
+fn compact_test_day_with_layout(
+    journal: &Journal,
+    outbox: &Path,
+    date: NaiveDate,
+    layout: ArchiveLayout,
+) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(outbox)?;
     let reserve = Arc::new(DiskReserve {
         available: Box::new(|| Ok(1_000_000_000)),
         minimum: 150_000_000,
         allocation_block: 4_096,
     });
-    compact_day_with_reserve(journal, outbox, date, &reserve)
+    compact_day_with_reserve(journal, outbox, date, &reserve, layout)
 }
 
 #[cfg(test)]
@@ -590,31 +642,37 @@ mod tests {
         journal.commit(&capture("full", start, Some(&full)), Some(&full))?;
         let mut unchanged = capture("unchanged", start + 30_000, Some(&full));
         unchanged.http_status = Some(304);
+        unchanged.outcome = "unchanged".into();
         journal.commit(&unchanged, None)?;
+        journal.commit(&capture("repeat", start + 60_000, Some(&full)), Some(&full))?;
         journal.commit(
-            &capture("reduced", start + 60_000, Some(&reduced)),
+            &capture("reduced", start + 90_000, Some(&reduced)),
             Some(&reduced),
         )?;
         journal.commit(
-            &capture("empty", start + 90_000, Some(&empty)),
+            &capture("empty", start + 120_000, Some(&empty)),
             Some(&empty),
         )?;
-        journal.commit(&capture("failed", start + 120_000, None), None)?;
+        journal.commit(&capture("failed", start + 150_000, None), None)?;
 
-        let paths = compact_test_day(&journal, &outbox, date)?;
+        let legacy_outbox = dir.path().join("legacy");
+        let paths = compact_test_day_with_layout(
+            &journal,
+            &legacy_outbox,
+            date,
+            ArchiveLayout::LegacyFull,
+        )?;
         let manifest = validate(&paths[0])?;
-        assert_eq!(manifest.capture_count, 5);
-        assert_eq!(manifest.valid_capture_count, 4);
-        assert_eq!(table_file(&manifest, Table::Membership).rows, 5);
+        assert_eq!(manifest.layout, ArchiveLayout::LegacyFull);
+        let legacy_json: serde_json::Value = serde_json::from_slice(&fs::read(&paths[0])?)?;
+        assert!(legacy_json.get("layout").is_none());
+        assert_eq!(manifest.capture_count, 6);
+        assert_eq!(manifest.valid_capture_count, 5);
+        assert_eq!(table_file(&manifest, Table::Membership).rows, 7);
         assert_eq!(table_file(&manifest, Table::States).rows, 2);
         assert_eq!(table_file(&manifest, Table::Bodies).rows, 3);
-        assert_eq!(reconstruct(&paths[0], "full")?, full);
-        assert_eq!(reconstruct(&paths[0], "unchanged")?, full);
-        assert_eq!(reconstruct(&paths[0], "reduced")?, reduced);
-        assert_eq!(reconstruct(&paths[0], "empty")?, empty);
-        assert!(reconstruct(&paths[0], "failed").is_err());
 
-        let states_path = outbox.join(&table_file(&manifest, Table::States).path);
+        let states_path = legacy_outbox.join(&table_file(&manifest, Table::States).path);
         let mut reader = schema::reader(&states_path, Table::States, 2)?;
         let states = reader.next().unwrap()?;
         let deletion = states
@@ -625,7 +683,7 @@ mod tests {
             .unwrap();
         assert_eq!(deletion.iter().collect::<Vec<_>>(), vec![Some(false), None]);
 
-        let vehicle_path = outbox.join(&table_file(&manifest, Table::Vehicles).path);
+        let vehicle_path = legacy_outbox.join(&table_file(&manifest, Table::Vehicles).path);
         let mut reader = schema::reader(&vehicle_path, Table::Vehicles, 2)?;
         let vehicles = reader.next().unwrap()?;
         let ids = vehicles
@@ -644,7 +702,55 @@ mod tests {
             ids.iter().zip(timestamps.iter()).collect::<Vec<_>>(),
             vec![(Some("first"), Some(0)), (Some("second"), None)]
         );
-        assert_eq!(compact_test_day(&journal, &outbox, date)?, paths);
+        let replay_paths = compact_test_day(&journal, &outbox, date)?;
+        let replay = validate(&replay_paths[0])?;
+        assert_eq!(replay.layout, ArchiveLayout::ReplayOnly);
+        let replay_json: serde_json::Value = serde_json::from_slice(&fs::read(&replay_paths[0])?)?;
+        assert_eq!(replay_json["layout"], "replay_only");
+        assert_ne!(replay.generation, manifest.generation);
+        assert_eq!(replay.capture_count, 6);
+        assert_eq!(replay.valid_capture_count, 5);
+        assert_eq!(replay.files.len(), 2);
+        for table in [Table::Captures, Table::Bodies] {
+            assert_eq!(
+                table_file(&replay, table).sha256,
+                table_file(&manifest, table).sha256
+            );
+        }
+        for path in [&paths[0], &replay_paths[0]] {
+            for (attempt, expected) in [
+                ("full", &full),
+                ("unchanged", &full),
+                ("repeat", &full),
+                ("reduced", &reduced),
+                ("empty", &empty),
+            ] {
+                assert_eq!(&reconstruct(path, attempt)?, expected);
+            }
+            assert!(reconstruct(path, "failed").is_err());
+        }
+        assert_eq!(compact_test_day(&journal, &outbox, date)?, replay_paths);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_compaction_rejects_a_malformed_body_marked_valid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outbox = dir.path().join("outbox");
+        let mut journal = Journal::open(dir.path())?;
+        let date = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let (start, _) = day_bounds(date)?;
+        let empty = fixture_feed(Vec::new());
+        let malformed = b"invalid protobuf";
+        let mut record = capture("malformed", start, Some(&empty));
+        record.payload_length = Some(malformed.len() as u64);
+        record.payload_sha256 = Some(sha256(malformed));
+        journal.commit(&record, Some(malformed))?;
+
+        let error = compact_test_day(&journal, &outbox, date).unwrap_err();
+        assert!(format!("{error:#}").contains("parse valid capture malformed"));
+        assert!(crate::raw::list_files(&outbox)?.is_empty());
+        assert_eq!(journal.read_payload(&sha256(malformed))?, malformed);
         Ok(())
     }
 
@@ -682,7 +788,14 @@ mod tests {
         });
 
         for _ in 0..2 {
-            let error = compact_day_with_reserve(&journal, &outbox, date, &reserve).unwrap_err();
+            let error = compact_day_with_reserve(
+                &journal,
+                &outbox,
+                date,
+                &reserve,
+                ArchiveLayout::ReplayOnly,
+            )
+            .unwrap_err();
             assert!(format!("{error:#}").contains("15% volume reserve"));
             assert!(!stage.exists());
             assert_eq!(crate::raw::list_files(&outbox)?, published_files);

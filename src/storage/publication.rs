@@ -1,0 +1,621 @@
+//! Publish compatible query files after their immutable dependencies are verified.
+//!
+//! Canonical Parquet names are convenient aliases, not a multi-object transaction.
+//! Readers requiring a pinned generation use the agency/day commit's immutable paths.
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+use chrono::{NaiveDate, Utc};
+use futures_util::StreamExt;
+use object_store::{ObjectStoreExt, path::Path as ObjectPath};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+use crate::archive::{self, ArchiveManifest};
+use crate::compat::{self, CompatManifest};
+use crate::config::Config;
+use crate::journal::Journal;
+use crate::model::sha256;
+use crate::raw;
+
+use super::{UploadDestination, bind_destination, lock_uploader, receipt, remote_hash};
+
+const JOB_PREFIX: &str = "compat_export:";
+const PUBLISHED_PREFIX: &str = "compat_published:";
+const FORMAT: &str = "jarvus-projection-v1";
+const MAX_COPY_BYTES: u64 = 5_000_000_000;
+
+#[derive(Deserialize, Serialize)]
+struct ExportJob {
+    signature: String,
+    manifest_key: String,
+}
+
+struct Source {
+    path: PathBuf,
+    manifest: ArchiveManifest,
+    hash: String,
+}
+
+struct SourceStage(PathBuf);
+
+impl SourceStage {
+    fn new(data: &Path) -> Result<Self> {
+        let root = data.join(".compat-restore");
+        match fs::remove_dir_all(&root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        fs::create_dir_all(&root)?;
+        Ok(Self(root))
+    }
+
+    fn check_space(&self, bytes: u64) -> Result<()> {
+        #[cfg(not(test))]
+        let reserve = (u128::from(fs2::total_space(&self.0)?) * 15).div_ceil(100) as u64;
+        #[cfg(test)]
+        let reserve = 0_u64;
+        ensure!(
+            fs2::available_space(&self.0)? >= reserve.saturating_add(bytes),
+            "disk pressure: compatible restore preserves the 15% volume reserve"
+        );
+        Ok(())
+    }
+
+    async fn input(
+        &self,
+        data: &Path,
+        source: &Source,
+        destination: Option<&UploadDestination>,
+    ) -> Result<PathBuf> {
+        let outbox = data.join("outbox");
+        let target = self.0.join(source.path.strip_prefix(&outbox)?);
+        fs::create_dir_all(target.parent().context("source manifest parent missing")?)?;
+        fs::copy(&source.path, &target)?;
+        let journal = Journal::open(data)?;
+        for file in source
+            .manifest
+            .files
+            .iter()
+            .filter(|file| matches!(file.table.as_str(), "captures" | "snapshot_bodies"))
+        {
+            let path = self.0.join(&file.path);
+            fs::create_dir_all(path.parent().context("source shard parent missing")?)?;
+            let original = outbox.join(&file.path);
+            if original.is_file() {
+                fs::hard_link(original, path)?;
+                continue;
+            }
+            let destination =
+                destination.context("B2 is required to project an evicted source day")?;
+            let verified =
+                receipt(&journal, &file.path)?.context("source has no verified upload receipt")?;
+            ensure!(
+                verified.sha256 == file.sha256 && verified.bytes == file.bytes,
+                "source receipt mismatch"
+            );
+            self.check_space(file.bytes)?;
+            let object = destination
+                .store
+                .get(&ObjectPath::parse(&file.path)?)
+                .await?;
+            ensure!(object.meta.size == file.bytes, "source shard size mismatch");
+            let mut stream = object.into_stream();
+            let mut output = tokio::fs::File::create(path).await?;
+            let mut hash = Sha256::new();
+            let mut bytes = 0_u64;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                bytes = bytes
+                    .checked_add(chunk.len() as u64)
+                    .context("source length overflow")?;
+                ensure!(bytes <= file.bytes, "source shard exceeds committed size");
+                self.check_space(chunk.len() as u64)?;
+                output.write_all(&chunk).await?;
+                hash.update(&chunk);
+            }
+            output.sync_all().await?;
+            ensure!(
+                bytes == file.bytes && hex::encode(hash.finalize()) == file.sha256,
+                "source shard checksum mismatch"
+            );
+        }
+        Ok(target)
+    }
+}
+
+impl Drop for SourceStage {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            tracing::warn!(%error, "could not remove compatible restore staging");
+        }
+    }
+}
+
+fn state_rows(data: &Path, prefix: &str) -> Result<Vec<(String, String)>> {
+    let db = rusqlite::Connection::open_with_flags(
+        data.join("archive.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    let mut statement = db.prepare("SELECT key,value FROM state WHERE key LIKE ?1 ORDER BY key")?;
+    let rows = statement.query_map([format!("{prefix}%")], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn latest_sources(data: &Path) -> Result<BTreeMap<(String, NaiveDate), Source>> {
+    let mut result: BTreeMap<(String, NaiveDate), Source> = BTreeMap::new();
+    for path in raw::list_files(&data.join("outbox/manifests/parquet/v1"))? {
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let manifest = archive::read_manifest_metadata(&path)?;
+        let key = (manifest.agency.clone(), manifest.date);
+        if result
+            .get(&key)
+            .is_some_and(|old| old.manifest.last_sequence >= manifest.last_sequence)
+        {
+            continue;
+        }
+        let hash = sha256(&fs::read(&path)?);
+        result.insert(
+            key,
+            Source {
+                path,
+                manifest,
+                hash,
+            },
+        );
+    }
+    Ok(result)
+}
+
+fn config_signature(config: &Config, agency_id: Option<&str>) -> Result<String> {
+    let feeds: Vec<_> = config
+        .agencies
+        .iter()
+        .filter(|agency| agency_id.is_none_or(|id| agency.id == id))
+        .flat_map(|agency| {
+            agency.feeds.iter().map(move |feed| {
+                serde_json::json!({
+                    "agency": agency.id, "agency_name": agency.name,
+                    "id": feed.id, "url": feed.url, "kind": format!("{:?}", feed.kind),
+                    "interval": feed.interval_seconds, "schedule": agency.static_gtfs.url,
+                })
+            })
+        })
+        .collect();
+    Ok(sha256(&serde_json::to_vec(&(FORMAT, feeds))?))
+}
+
+/// Enable the retention gate before any maintenance can remove source material.
+pub fn enable_compatibility(data: &Path, config: &Config) -> Result<()> {
+    let journal = Journal::open(data)?;
+    if journal.get_state("compat_enabled")?.as_deref() != Some("1") {
+        journal.set_state("compat_enabled", "1")?;
+    }
+    // A feed ID identifies a stable source URL. Authentication belongs in headers.
+    // Reusing an ID for another URL would silently relabel historical captures.
+    for agency in &config.agencies {
+        for feed in &agency.feeds {
+            let key = format!("compat_source_identity:{}", feed.id);
+            let identity = serde_json::to_string(&(&feed.url, format!("{:?}", feed.kind)))?;
+            if let Some(previous) = journal.get_state(&key)? {
+                ensure!(
+                    previous == identity,
+                    "feed {} changed URL or type; assign a new feed ID to preserve historical provenance",
+                    feed.id
+                );
+            } else {
+                journal.set_state(&key, &identity)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Prepare at most one agency/fetch-day per pass, without blocking live collection.
+/// The caller must serialize this with compaction and local cache eviction.
+pub async fn prepare_compatibility(
+    data: &Path,
+    config: &Config,
+    destination: Option<&UploadDestination>,
+) -> Result<bool> {
+    enable_compatibility(data, config)?;
+    let sources = latest_sources(data)?;
+    let today = Utc::now().date_naive();
+    let mut targets = BTreeSet::new();
+    for (agency, date) in sources.keys() {
+        if *date < today {
+            targets.insert((agency.clone(), *date));
+        }
+        if let Some(next) = date.succ_opt().filter(|next| *next < today) {
+            targets.insert((agency.clone(), next));
+        }
+    }
+    let mut last_error = None;
+    for (agency, date) in targets {
+        let result: Result<bool> = async {
+        let journal = Journal::open(data)?;
+        let configuration = config_signature(config, Some(&agency))?;
+        let previous = date.pred_opt().context("fetch date underflow")?;
+        let inputs: Vec<_> = [previous, date]
+            .into_iter()
+            .filter_map(|day| sources.get(&(agency.clone(), day)))
+            .collect();
+        let signature = sha256(&serde_json::to_vec(&(
+            &configuration,
+            date,
+            inputs.iter().map(|input| &input.hash).collect::<Vec<_>>(),
+        ))?);
+        let state_key = format!("{JOB_PREFIX}{agency}:{date}");
+        if let Some(value) = journal.get_state(&state_key)? {
+            let job: ExportJob = serde_json::from_str(&value)?;
+            if job.signature == signature && data.join("outbox").join(job.manifest_key).is_file() {
+                return Ok(false);
+            }
+        }
+        let stage = SourceStage::new(data)?;
+        let mut paths = Vec::new();
+        for source in &inputs {
+            paths.push(stage.input(data, source, destination).await?);
+        }
+        let outbox = data.join("outbox");
+        let export_config = config.clone();
+        let export_agency = agency.clone();
+        let exported = tokio::task::spawn_blocking(move || {
+            let _stage = stage;
+            compat::export_manifests(&paths, &export_config, &outbox, date, &export_agency)
+        }).await?;
+        let manifest = exported?;
+        let key = format!("manifests/compat/v1/agency={agency}/date={date}/{}.json", manifest.generation);
+        raw::durable_write(&data.join("outbox").join(&key), &serde_json::to_vec(&manifest)?)?;
+        journal.set_state(&state_key, &serde_json::to_string(&ExportJob { signature, manifest_key: key })?)?;
+        tracing::info!(%agency, %date, files = manifest.files.len(), "compatible Parquet prepared");
+        Ok(true)
+        }.await;
+        match result {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%agency, %date, error=%format!("{error:#}"), "compatible export failed; retaining sources and continuing other agencies");
+                last_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = last_error {
+        return Err(error);
+    }
+    Ok(false)
+}
+
+async fn replace_bytes(destination: &UploadDestination, key: &str, bytes: Vec<u8>) -> Result<()> {
+    let expected = sha256(&bytes);
+    let size = bytes.len() as u64;
+    let path = ObjectPath::parse(key)?;
+    match remote_hash(destination.store.as_ref(), &path).await {
+        Ok((hash, len)) if hash == expected && len == size => return Ok(()),
+        Ok(_) => {}
+        Err(error)
+            if error
+                .downcast_ref::<object_store::Error>()
+                .is_some_and(|error| matches!(error, object_store::Error::NotFound { .. })) => {}
+        Err(error) => return Err(error),
+    }
+    destination.store.put(&path, bytes.into()).await?;
+    let (hash, len) = remote_hash(destination.store.as_ref(), &path).await?;
+    ensure!(
+        hash == expected && len == size,
+        "published object failed read-back verification: {key}"
+    );
+    Ok(())
+}
+
+async fn canonical_copy(destination: &UploadDestination, file: &compat::CompatFile) -> Result<()> {
+    ensure!(
+        file.bytes <= MAX_COPY_BYTES,
+        "compatible file exceeds single-copy limit; retain immutable generation and split the source feed"
+    );
+    ensure!(
+        file.path.starts_with("compat/v1/generations/")
+            && file.canonical_key.starts_with("compat/v1/"),
+        "invalid compatibility namespace"
+    );
+    let canonical = ObjectPath::parse(&file.canonical_key)?;
+    destination
+        .store
+        .copy(&ObjectPath::parse(&file.path)?, &canonical)
+        .await?;
+    let (hash, bytes) = remote_hash(destination.store.as_ref(), &canonical).await?;
+    ensure!(
+        hash == file.sha256 && bytes == file.bytes,
+        "canonical Parquet failed read-back verification"
+    );
+    Ok(())
+}
+
+fn inventory<'a>(
+    manifests: impl IntoIterator<Item = &'a CompatManifest>,
+) -> Result<Vec<serde_json::Value>> {
+    let mut entries: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for manifest in manifests {
+        for feed in &manifest.feeds {
+            let files: Vec<_> = manifest
+                .files
+                .iter()
+                .filter(|file| file.feed_id == feed.feed_id && file.table == feed.feed_type)
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            let entry = entries.entry(feed.url.clone()).or_insert_with(|| {
+                serde_json::json!({
+                    "url": feed.url, "base64url": feed.base64url,
+                    "agency_id": feed.agency_id, "agency_name": feed.agency_name,
+                    "system_id": feed.system_id, "system_name": feed.system_name,
+                    "feed_type": feed.feed_type, "date_min": manifest.date,
+                    "date_max": manifest.date, "total_records": 0_u64, "total_bytes": 0_u64,
+                })
+            });
+            let day = manifest.date.to_string();
+            for field in ["date_min", "date_max"] {
+                let old = entry[field].as_str().context("invalid inventory date")?;
+                if (field == "date_min" && day.as_str() < old)
+                    || (field == "date_max" && day.as_str() > old)
+                {
+                    entry[field] = day.clone().into();
+                }
+            }
+            for (field, amount) in [
+                (
+                    "total_records",
+                    files.iter().map(|file| file.rows).sum::<u64>(),
+                ),
+                (
+                    "total_bytes",
+                    files.iter().map(|file| file.bytes).sum::<u64>(),
+                ),
+            ] {
+                let total = entry[field]
+                    .as_u64()
+                    .context("invalid inventory count")?
+                    .checked_add(amount)
+                    .context("inventory count overflow")?;
+                entry[field] = total.into();
+            }
+        }
+    }
+    Ok(entries.into_values().collect())
+}
+
+/// Copy verified immutable files to familiar upstream names, then commit discovery.
+/// A failed publish retains all inputs and is safe to retry after a restart.
+pub async fn publish_compatibility(
+    data: &Path,
+    config: &Config,
+    destination: Arc<UploadDestination>,
+) -> Result<usize> {
+    let _lock = lock_uploader(data)?;
+    enable_compatibility(data, config)?;
+    bind_destination(data, &destination.fingerprint)?;
+    let journal = Journal::open(data)?;
+    let catalog_signature = config_signature(config, None)?;
+    if journal.get_state("compat_catalog_signature")?.as_deref() != Some(catalog_signature.as_str())
+    {
+        let path = data.join(".compat-feeds.parquet");
+        compat::write_feed_catalog(config, &path)?;
+        replace_bytes(&destination, "compat/v1/feeds.parquet", fs::read(&path)?).await?;
+        fs::remove_file(path)?;
+        journal.set_state("compat_catalog_signature", &catalog_signature)?;
+    }
+    let mut published = BTreeMap::new();
+    for (key, value) in state_rows(data, PUBLISHED_PREFIX)? {
+        published.insert(key, serde_json::from_str::<CompatManifest>(&value)?);
+    }
+    let mut count = 0;
+    let sources = latest_sources(data)?;
+    let mut last_error = None;
+    for (_, value) in state_rows(data, JOB_PREFIX)? {
+        let result: Result<bool> = async {
+            let job: ExportJob = serde_json::from_str(&value)?;
+            let path = data.join("outbox").join(&job.manifest_key);
+            let manifest: CompatManifest = serde_json::from_slice(&fs::read(&path)?)?;
+            let key = format!("{PUBLISHED_PREFIX}{}:{}", manifest.agency, manifest.date);
+            if published
+                .get(&key)
+                .is_some_and(|old| old.generation == manifest.generation)
+            {
+                return Ok(false);
+            }
+            let bytes = fs::read(&path)?;
+            if !super::checks_match(
+                &journal,
+                std::iter::once((
+                    job.manifest_key.as_str(),
+                    bytes.len() as u64,
+                    sha256(&bytes).as_str(),
+                )),
+            )? {
+                return Ok(false);
+            }
+            let ready = super::checks_match(
+                &journal,
+                manifest
+                    .files
+                    .iter()
+                    .map(|file| (file.path.as_str(), file.bytes, file.sha256.as_str())),
+            )?;
+            if !ready {
+                return Ok(false);
+            }
+            let previous_day = manifest.date.pred_opt().context("fetch date underflow")?;
+            let required: Vec<_> = [previous_day, manifest.date]
+                .into_iter()
+                .filter_map(|date| sources.get(&(manifest.agency.clone(), date)))
+                .map(|source| compat::CompatSource {
+                    date: source.manifest.date,
+                    generation: source.manifest.generation.clone(),
+                    last_sequence: source.manifest.last_sequence,
+                })
+                .collect();
+            if required.is_empty() || manifest.sources != required {
+                return Ok(false);
+            }
+            let mut source_ready = true;
+            for source in &manifest.sources {
+                let Some(current) = sources.get(&(manifest.agency.clone(), source.date)) else {
+                    source_ready = false;
+                    break;
+                };
+                if current.manifest.generation != source.generation
+                    || current.manifest.last_sequence != source.last_sequence
+                {
+                    source_ready = false;
+                    break;
+                }
+                let source_key = current
+                    .path
+                    .strip_prefix(data.join("outbox"))?
+                    .to_str()
+                    .context("invalid source path")?;
+                source_ready &= super::checks_match(
+                    &journal,
+                    std::iter::once((
+                        source_key,
+                        fs::metadata(&current.path)?.len(),
+                        current.hash.as_str(),
+                    )),
+                )?;
+            }
+            if !source_ready {
+                return Ok(false);
+            }
+            for file in &manifest.files {
+                canonical_copy(&destination, file).await?;
+            }
+            if let Some(old) = published.get(&key) {
+                for old_file in &old.files {
+                    if manifest
+                        .files
+                        .iter()
+                        .any(|file| file.canonical_key == old_file.canonical_key)
+                    {
+                        continue;
+                    }
+                    ensure!(
+                        old_file.canonical_key.starts_with(&format!(
+                            "compat/v1/{}/date={}/base64url=",
+                            old_file.table, old.date
+                        )) && old_file.canonical_key.ends_with("/data.parquet"),
+                        "invalid stale canonical alias"
+                    );
+                    // Only mutable query aliases are removed. All immutable source,
+                    // generation, and commit history remain available for replay.
+                    destination
+                        .store
+                        .delete(&ObjectPath::parse(&old_file.canonical_key)?)
+                        .await?;
+                }
+            }
+            let commit = format!(
+                "compat/v1/commits/agency={}/date={}/manifest.json",
+                manifest.agency, manifest.date
+            );
+            replace_bytes(&destination, &commit, bytes).await?;
+            let previous = published.insert(key.clone(), manifest);
+            let committed: Result<()> = async {
+                let inventory_bytes = serde_json::to_vec(&inventory(published.values())?)?;
+                replace_bytes(&destination, "compat/v1/inventory.json", inventory_bytes).await?;
+                let manifest = published
+                    .get(&key)
+                    .context("published generation missing")?;
+                journal.set_state(&key, &serde_json::to_string(manifest)?)?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = committed {
+                if let Some(previous) = previous {
+                    published.insert(key, previous);
+                } else {
+                    published.remove(&key);
+                }
+                return Err(error);
+            }
+            Ok(true)
+        }
+        .await;
+        match result {
+            Ok(true) => count += 1,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(error=%format!("{error:#}"), "compatible publication failed; continuing other agency days");
+                last_error = Some(error);
+            }
+        }
+    }
+    // A scheduled day's very last request can start on the next UTC day. Both
+    // fetch-day commits must include the exact source generation before eviction.
+    for source in sources.into_values() {
+        let next = source
+            .manifest
+            .date
+            .succ_opt()
+            .context("source date overflow")?;
+        let covered = [source.manifest.date, next].into_iter().all(|date| {
+            published
+                .get(&format!(
+                    "{PUBLISHED_PREFIX}{}:{date}",
+                    source.manifest.agency
+                ))
+                .is_some_and(|manifest| {
+                    manifest.sources.iter().any(|input| {
+                        input.date == source.manifest.date
+                            && input.generation == source.manifest.generation
+                            && input.last_sequence == source.manifest.last_sequence
+                    })
+                })
+        });
+        if covered {
+            let key = format!(
+                "compat_published_source:{}:{}",
+                source.manifest.agency, source.manifest.date
+            );
+            let value = source.manifest.last_sequence.to_string();
+            if journal.get_state(&key)?.as_deref() != Some(value.as_str()) {
+                journal.set_state(&key, &value)?;
+            }
+        }
+    }
+    // Export files are reproducible replicas. Keep commit metadata for discovery,
+    // but free local generations once both immutable and canonical copies verify.
+    for manifest in published.values() {
+        let cleanup_key = format!("compat_cleaned:{}:{}", manifest.agency, manifest.date);
+        if journal.get_state(&cleanup_key)?.as_deref() == Some(manifest.generation.as_str()) {
+            continue;
+        }
+        for file in &manifest.files {
+            let path = data.join("outbox").join(&file.path);
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        journal.set_state(&cleanup_key, &manifest.generation)?;
+    }
+    if count == 0
+        && let Some(error) = last_error
+    {
+        return Err(error);
+    }
+    Ok(count)
+}

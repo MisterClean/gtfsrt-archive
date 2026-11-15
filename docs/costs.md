@@ -112,3 +112,60 @@ at least seven days with all feeds. Break down by feed type and agency. Use
 Railway's actual usage report as the source of billing truth. Publish daily byte
 rates and the first invoice; do not claim the short fixture benchmark is a measured
 monthly bill. `gtfsrt-archive cost` makes assumptions explicit and reproducible.
+
+
+## Compatible query archive revision
+
+The November 14 partial-day production fixture contains 1,248 successful
+observations across four agencies and 3,729,803 compatible rows. It is a short
+canary sample, not a complete day or an all-feed monthly forecast.
+
+The Rust compatibility writer was measured in optimized builds with Zstd level
+9, dictionary encoding and unchanged row values. Moving from 4,096-row flushes
+to bounded 65,536-row / 8 MiB groups reduced output from 65,281,973 to 20,696,674
+bytes (68.3%), summed export time from 9.780 to 6.034 seconds, and measured test
+peak RSS from 182,140,928 to 131,710,976 bytes. The latter includes fixture
+verification and is not a full-day Railway worker peak. All 3,729,803 rows were
+compared between variants; an independent pinned-upstream oracle checked every
+column of 214,488 sampled rows across all 14 files.
+
+The original lossless output totals 52,329,171 bytes, of which `captures` and
+`snapshot_bodies` account for 20,110,574 bytes. New daily exports keep those replay
+tables and omit redundant normalized projections; the compatible tables supply
+query access. At the measured byte counts, replay plus compatible output is
+40,807,248 bytes, 22.0% below the original Parquet output. Existing historical
+normalized generations remain readable and are not rewritten just to save a
+small amount of storage.
+
+Canonical compatible files are server-side B2 copies of immutable generations,
+so their convenience adds B2 storage but does not duplicate Railway payload
+egress. For every 100 GB of compatible output, upload egress is approximately
+$5 and storing both copies costs $1.39/month before allowances. Immutable raw
+backup traffic, catalogs and retries are additional. At these prices, avoiding
+uncompressed and duplicate uploads matters more than eliminating the small
+immutable/canonical storage overhead.
+
+The local policy now retains seven complete days of compressed raw packs,
+while individually compressed spool files and derived replay Parquet are a
+shorter working cache. Exact midnight publication can hold a scheduled day
+until the following fetch-day commit exists. Using the existing fixture rates,
+seven-day packed sources plus two working days and one backlog day suggests
+roughly 42–51 GB of provisioned capacity with the disk reserve, before measured
+quarantine and compatible staging. Treat 60 GB as a provisional full-profile
+starting allocation, and resize based on actual daily growth. The current
+10 GB volume remains a four-agency canary allocation. It is not a safe promise
+for all 68 feeds with this retention policy.
+
+The bucket remains private. No blanket B2 lifecycle expiration was enabled:
+raw, replay and immutable generations remain recoverable. Future rules for
+noncurrent versions should target only mutable canonical/catalog prefixes,
+with no current-version expiry and no overlap with immutable generations.
+
+
+A separate three-run optimized replay-compaction comparison used the short
+all-feed probe (408 accounted attempts, only 86 valid before the host disk guard).
+It measured 2,965,917 bytes for the old normalized layout and 942,386 bytes for
+replay-only (68.2% lower), with median compaction 5.302 versus 1.095 seconds
+(79.4% lower). Capture/body shard hashes were identical in every paired run.
+This verifies the implementation saving on that fixture; it does not establish
+a sustained all-feed cost or throughput rate.

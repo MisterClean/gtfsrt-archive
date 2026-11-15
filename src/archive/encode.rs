@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use anyhow::{Context, Result, ensure};
 use protobuf::{Enum, EnumOrUnknown, Message};
@@ -142,20 +142,7 @@ pub(super) fn write_inputs(
     let mut states = Vec::new();
 
     for (input, feed) in inputs.iter().zip(&parsed) {
-        let body_id = if let Some(payload) = input.payload.as_deref() {
-            let body_id = match bodies.get(payload) {
-                Some(&existing) => existing,
-                None => {
-                    tables.push(Table::Bodies, [input.sequence.into(), payload.into()])?;
-                    bodies.insert(payload, input.sequence);
-                    input.sequence
-                }
-            };
-            Some(body_id)
-        } else {
-            None
-        };
-        write_capture(tables, input, first.sequence, body_id, feed.as_ref())?;
+        write_replay_capture(tables, input, first.sequence, &mut bodies, feed.as_ref())?;
 
         let Some(feed) = feed else {
             continue;
@@ -216,13 +203,37 @@ pub(super) fn write_inputs(
     Ok(())
 }
 
-fn write_capture(
+pub(super) fn write_replay_inputs(tables: &mut Tables, inputs: &[Input]) -> Result<()> {
+    let Some(first) = inputs.first() else {
+        return Ok(());
+    };
+    let mut bodies = HashMap::new();
+    for input in inputs {
+        let feed = input.parse()?;
+        write_replay_capture(tables, input, first.sequence, &mut bodies, feed.as_ref())?;
+    }
+    Ok(())
+}
+
+fn write_replay_capture<'a>(
     tables: &mut Tables,
-    input: &Input,
+    input: &'a Input,
     batch_id: i64,
-    body_id: Option<i64>,
+    bodies: &mut HashMap<&'a [u8], i64>,
     feed: Option<&FeedMessage>,
 ) -> Result<()> {
+    let body_id = if let Some(payload) = input.payload.as_deref() {
+        let id = match bodies.entry(payload) {
+            Entry::Occupied(existing) => *existing.get(),
+            Entry::Vacant(entry) => {
+                tables.push(Table::Bodies, [input.sequence.into(), payload.into()])?;
+                *entry.insert(input.sequence)
+            }
+        };
+        Some(id)
+    } else {
+        None
+    };
     let c = &input.capture;
     tables.push(
         Table::Captures,

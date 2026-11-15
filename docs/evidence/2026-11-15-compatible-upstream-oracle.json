@@ -1,0 +1,18 @@
+{
+  "indygo": {
+    "rows_checked": 39491,
+    "files_checked": 3
+  },
+  "mbta": {
+    "rows_checked": 133666,
+    "files_checked": 3
+  },
+  "ripta": {
+    "rows_checked": 26626,
+    "files_checked": 2
+  },
+  "santa-cruz": {
+    "rows_checked": 14705,
+    "files_checked": 6
+  }
+}

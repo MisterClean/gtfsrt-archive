@@ -17,7 +17,8 @@ fork of gtfsrt.io.
   → fsynced Zstandard payloads + SQLite WAL journal
   → four-observation Zstandard blocks, packed on five-minute maintenance passes
   → private B2 objects, SHA-256 download verification, commit manifests last
-  → daily agency/date Parquet, sorted states, stop predictions, exact replay
+  → daily agency/date lossless Parquet, sorted states, stop predictions, exact replay
+  → gtfsrt.io-compatible observed rows, feed catalog, private B2 query files
 ```
 
 Collection and maintenance run in separate processes. On Linux the maintenance
@@ -32,6 +33,16 @@ and upload every five minutes; compact yesterday's observations into Parquet.
 This separates polling reliability from file sizing. Raw upload blocks use
 Zstandard level 9; the latency-sensitive local spool uses level 3. Compression candidates are benchmarked rather than assuming
 the highest compression level is cheapest.
+
+The [compatible query archive](docs/compatibility.md) publishes the six gtfsrt.io
+tables by feed URL and UTC fetch date, with the agency mapping in `feeds.parquet`.
+It preserves repeated observations. The original normalized tables remain the
+lossless replay layer. Both stay private in B2.
+
+Packed raw sources stay on the Railway volume for seven complete UTC days.
+Duplicate spool and derived replay copies can be evicted sooner once remote
+coverage, compatible publication and restore checks pass. See
+[local retention settings](docs/local-retention.md).
 
 ## Run
 

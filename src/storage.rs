@@ -3,7 +3,10 @@ mod audit;
 mod cache;
 #[cfg(test)]
 mod outage_test;
+mod publication;
 mod retention;
+
+pub use publication::{enable_compatibility, prepare_compatibility, publish_compatibility};
 
 pub use audit::{
     ParquetRestore, RESTORE_AUDIT_STATE, RawRestoreSample, RestoreAudit, audit_remote_restore,
@@ -22,9 +25,12 @@ use object_store::{ObjectStore, ObjectStoreExt, aws::AmazonS3Builder, path::Path
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Read, path::Path, sync::Arc};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const DESTINATION_STATE: &str = "upload_destination_sha256_v1";
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+const UPLOAD_PART_BYTES: u64 = 8 * 1024 * 1024;
 const DAILY_REPORT_PREFIX: &str = "validation/reports/daily/v1/";
 const PARQUET_MANIFEST_PREFIX: &str = "manifests/parquet/v1/";
 const STATIC_LINKAGE_MANIFEST_PREFIX: &str = "manifests/static-linkage/v1/";
@@ -131,18 +137,20 @@ async fn remote_hash(store: &dyn ObjectStore, key: &ObjectPath) -> Result<(Strin
 async fn upload_verified(
     store: &dyn ObjectStore,
     key: &str,
-    bytes: Vec<u8>,
+    source: &Path,
 ) -> Result<UploadReceipt> {
     let path = ObjectPath::parse(key)?;
-    let expected = sha256(&bytes);
-    let size = bytes.len() as u64;
+    let mut file = File::open(source)
+        .await
+        .context("open local upload artifact")?;
+    let (expected, size) = local_hash(&mut file).await?;
     let uploaded_at = match store.head(&path).await {
         Ok(_) => None,
         Err(object_store::Error::NotFound { .. }) => {
-            store
-                .put(&path, bytes.into())
+            file.rewind()
                 .await
-                .context("upload object")?;
+                .context("rewind local upload artifact")?;
+            put_file(store, &path, &mut file, size).await?;
             Some(chrono::Utc::now().timestamp_millis())
         }
         Err(error) => return Err(error.into()),
@@ -161,6 +169,74 @@ async fn upload_verified(
         verified_at: chrono::Utc::now().timestamp_millis(),
         uploaded_at,
     })
+}
+
+async fn local_hash(file: &mut File) -> Result<(String, u64)> {
+    let mut hash = Sha256::new();
+    let mut size = 0;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .await
+            .context("hash local upload artifact")?;
+        if count == 0 {
+            return Ok((hex::encode(hash.finalize()), size));
+        }
+        hash.update(&buffer[..count]);
+        size += count as u64;
+    }
+}
+
+async fn put_file(
+    store: &dyn ObjectStore,
+    key: &ObjectPath,
+    file: &mut File,
+    size: u64,
+) -> Result<()> {
+    if size <= UPLOAD_PART_BYTES {
+        let mut buffer = vec![0; size as usize];
+        file.read_exact(&mut buffer)
+            .await
+            .context("read local upload artifact")?;
+        store
+            .put(key, buffer.into())
+            .await
+            .context("upload object")?;
+        return Ok(());
+    }
+
+    let mut upload = store
+        .put_multipart(key)
+        .await
+        .context("start multipart upload")?;
+    let result = async {
+        let mut remaining = size;
+        while remaining > 0 {
+            let part_bytes = remaining.min(UPLOAD_PART_BYTES);
+            let mut part = vec![0; part_bytes as usize];
+            file.read_exact(&mut part)
+                .await
+                .context("read local upload part")?;
+            upload
+                .put_part(part.into())
+                .await
+                .context("upload object part")?;
+            remaining -= part_bytes;
+        }
+        upload
+            .complete()
+            .await
+            .context("complete multipart upload")?;
+        Ok(())
+    }
+    .await;
+    if result.is_err()
+        && let Err(error) = upload.abort().await
+    {
+        tracing::warn!(%key, %error, "could not abort multipart upload");
+    }
+    result
 }
 
 fn receipt(journal: &Journal, key: &str) -> Result<Option<UploadReceipt>> {
@@ -415,30 +491,29 @@ pub async fn upload_outbox(data_dir: &Path, destination: Arc<UploadDestination>)
     for (key, path) in files {
         let data = data_dir.to_path_buf();
         let object_key = key.clone();
-        let (bytes, raw_sequence) = tokio::task::spawn_blocking(move || -> Result<_> {
-            ensure!(
-                path.metadata()?.len() <= 256 * 1024 * 1024,
-                "artifact too large for bounded uploader"
-            );
-            let bytes = std::fs::read(path)?;
+        let (path, raw_sequence) = tokio::task::spawn_blocking(move || -> Result<_> {
             let raw_sequence = if object_key.starts_with(DAILY_REPORT_PREFIX) {
                 check_daily_report_dependencies(
                     &Journal::open(&data)?,
                     &data.join("outbox"),
-                    &bytes,
+                    &read_upload_metadata(&path)?,
                 )?;
                 None
             } else if object_key.starts_with("manifests/")
                 || (object_key.starts_with("static/") && object_key.ends_with(".json"))
             {
-                check_manifest_dependencies(&Journal::open(&data)?, &bytes, &object_key)?
+                check_manifest_dependencies(
+                    &Journal::open(&data)?,
+                    &read_upload_metadata(&path)?,
+                    &object_key,
+                )?
             } else {
                 None
             };
-            Ok((bytes, raw_sequence))
+            Ok((path, raw_sequence))
         })
         .await??;
-        let uploaded = upload_verified(destination.store.as_ref(), &key, bytes).await?;
+        let uploaded = upload_verified(destination.store.as_ref(), &key, &path).await?;
         let data = data_dir.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let journal = Journal::open(&data)?;
@@ -463,6 +538,18 @@ pub async fn upload_outbox(data_dir: &Path, destination: Arc<UploadDestination>)
     }
     drop(lock);
     Ok(count)
+}
+
+fn read_upload_metadata(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_MANIFEST_BYTES,
+        "upload metadata exceeds size limit"
+    );
+    Ok(bytes)
 }
 
 fn pending_uploads(data: &Path) -> Result<Vec<(String, std::path::PathBuf)>> {
@@ -823,21 +910,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn duplicate_upload_is_idempotent_and_conflicts_are_rejected() {
+    async fn duplicate_upload_is_idempotent_and_conflicts_are_rejected() -> Result<()> {
         let store = InMemory::new();
-        let newly_uploaded = upload_verified(&store, "raw/example", b"original".to_vec())
-            .await
-            .unwrap();
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("example");
+        std::fs::write(&path, b"original")?;
+        let newly_uploaded = upload_verified(&store, "raw/example", &path).await?;
         assert!(newly_uploaded.uploaded_at.is_some());
-        let reverified = upload_verified(&store, "raw/example", b"original".to_vec())
-            .await
-            .unwrap();
+        let reverified = upload_verified(&store, "raw/example", &path).await?;
         assert_eq!(reverified.uploaded_at, None);
-        assert!(
-            upload_verified(&store, "raw/example", b"different".to_vec())
-                .await
-                .is_err()
-        );
+        std::fs::write(&path, b"different")?;
+        assert!(upload_verified(&store, "raw/example", &path).await.is_err());
         assert_eq!(
             store
                 .get(&ObjectPath::from("raw/example"))
@@ -849,6 +932,74 @@ mod tests {
                 .as_ref(),
             b"original"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multipart_outbox_upload_checks_entire_file_and_retains_conflicting_source()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = InMemory::new();
+        let file_key = "raw/multipart";
+        let path = directory.path().join("outbox").join(file_key);
+        let mut body = vec![21; UPLOAD_PART_BYTES as usize];
+        body.extend_from_slice(b"last part");
+        raw::durable_write(&path, &body)?;
+        let digest = sha256(&body);
+
+        body[UPLOAD_PART_BYTES as usize] ^= 1;
+        let remote_key = ObjectPath::parse(file_key)?;
+        store.put(&remote_key, body.clone().into()).await?;
+        assert!(
+            upload_outbox(directory.path(), destination("bucket", &store))
+                .await
+                .is_err()
+        );
+        let journal = Journal::open(directory.path())?;
+        assert!(receipt(&journal, file_key)?.is_none());
+        assert!(path.is_file());
+
+        store.delete(&remote_key).await?;
+        assert_eq!(
+            upload_outbox(directory.path(), destination("bucket", &store)).await?,
+            1
+        );
+        let uploaded = receipt(&journal, file_key)?.context("missing multipart upload receipt")?;
+        assert_eq!(uploaded.bytes, body.len() as u64);
+        assert_eq!(uploaded.sha256, digest);
+        assert_eq!(
+            remote_hash(&store, &remote_key).await?,
+            (digest, uploaded.bytes)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multipart_read_failure_leaves_no_partial_object() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = InMemory::new();
+        let key = "raw/truncated";
+        let path = directory.path().join("truncated");
+        let file = std::fs::File::create(&path)?;
+        file.set_len(UPLOAD_PART_BYTES)?;
+        let mut upload_file = File::open(&path).await?;
+        let remote_key = ObjectPath::parse(key)?;
+        let expected_size = UPLOAD_PART_BYTES + 1;
+
+        let error = put_file(&store, &remote_key, &mut upload_file, expected_size)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("read local upload part"));
+        assert!(matches!(
+            store.head(&remote_key).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+
+        file.set_len(expected_size)?;
+        let uploaded = upload_verified(&store, key, &path).await?;
+        assert_eq!(uploaded.bytes, expected_size);
+        assert!(uploaded.uploaded_at.is_some());
+        Ok(())
     }
 
     #[test]
