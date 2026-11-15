@@ -1,0 +1,82 @@
+{
+  "indygo": {
+    "bytes": 3992714,
+    "bytes_by_table": {
+      "service_alerts": 20474,
+      "trip_updates": 3829272,
+      "vehicle_positions": 142968
+    },
+    "export_ms": 1117,
+    "files": 3,
+    "generation": "5dcedd16bfd4d79d35e70304dd992c8ad186f41b7e8afea6b31837807acb2242",
+    "rows": 707192,
+    "rows_by_table": {
+      "service_alerts": 832,
+      "trip_updates": 697338,
+      "vehicle_positions": 9022
+    },
+    "successful_observations": 313,
+    "verification_ms": 357
+  },
+  "mbta": {
+    "bytes": 15413304,
+    "bytes_by_table": {
+      "service_alerts": 265714,
+      "trip_updates": 14344311,
+      "vehicle_positions": 803279
+    },
+    "export_ms": 3920,
+    "files": 3,
+    "generation": "1789b980375e135d574f6f93a23010832858d8aea5e17c03b39fade56d76e087",
+    "rows": 2330107,
+    "rows_by_table": {
+      "service_alerts": 114805,
+      "trip_updates": 2166180,
+      "vehicle_positions": 49122
+    },
+    "successful_observations": 313,
+    "verification_ms": 1305
+  },
+  "ripta": {
+    "bytes": 696584,
+    "bytes_by_table": {
+      "trip_updates": 594822,
+      "vehicle_positions": 101762
+    },
+    "export_ms": 622,
+    "files": 2,
+    "generation": "c8fd879bfa15681fdfb728fe99e1b04154cf1e3d5d1b4df1b5d9ba2f388ef8e5",
+    "rows": 442529,
+    "rows_by_table": {
+      "trip_updates": 435048,
+      "vehicle_positions": 7481
+    },
+    "successful_observations": 311,
+    "verification_ms": 190
+  },
+  "santa-cruz": {
+    "bytes": 594072,
+    "bytes_by_table": {
+      "service_alerts": 19700,
+      "shapes": 9320,
+      "stops": 8951,
+      "trip_modifications": 10208,
+      "trip_updates": 475017,
+      "vehicle_positions": 70876
+    },
+    "export_ms": 375,
+    "files": 6,
+    "generation": "f28509da1f23f3ff7f947b8a262222dd24b361defd30a880564b04db7396a969",
+    "rows": 249975,
+    "rows_by_table": {
+      "service_alerts": 208,
+      "shapes": 721,
+      "stops": 103,
+      "trip_modifications": 721,
+      "trip_updates": 242854,
+      "vehicle_positions": 5368
+    },
+    "successful_observations": 311,
+    "verification_ms": 110
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "scope": "Local three-minute 68-feed reachability probe, not a Railway capacity test",
+  "attempts": 408,
+  "successful_responses": 86,
+  "distinct_successful_feeds": 68,
+  "outcomes": {
+    "success:None": 86,
+    "skipped:disk_pressure": 322
+  },
+  "late_starts_over_5s": 0,
+  "limitation": "Mac host disk reserve reached during concurrent compilation; later slots explicitly skipped as disk_pressure. No sustained cadence conclusion."
+}

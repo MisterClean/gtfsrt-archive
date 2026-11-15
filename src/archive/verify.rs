@@ -190,7 +190,7 @@ fn file_index(manifest: &ArchiveManifest) -> Result<BTreeMap<Table, Vec<&Archive
         "invalid archive coverage"
     );
     let mut index = BTreeMap::new();
-    for &table in Table::ALL {
+    for &table in manifest.layout.tables() {
         let entries: Vec<_> = manifest
             .files
             .iter()
@@ -209,7 +209,7 @@ fn file_index(manifest: &ArchiveManifest) -> Result<BTreeMap<Table, Vec<&Archive
     }
     ensure!(
         index.values().map(Vec::len).sum::<usize>() == manifest.files.len(),
-        "unknown archive table"
+        "table outside the archive layout"
     );
     Ok(index)
 }
@@ -460,6 +460,7 @@ pub(super) fn validate_local_or_uploaded(
         manifest.agency == expected.agency
             && manifest.date == expected.date
             && manifest.generation == expected.generation
+            && manifest.layout == expected.layout
             && manifest.first_sequence == expected.first_sequence
             && manifest.last_sequence == expected.last_sequence
             && manifest.capture_count == expected.capture_count
@@ -507,6 +508,10 @@ pub(super) fn validate_with_stops(
         check_hash(root, file)?;
     }
     let mut snapshots = Snapshots::open(root, manifest, &files)?;
+    if !manifest.layout.is_legacy_full() {
+        while snapshots.next()?.is_some() {}
+        return snapshots.check_row_counts(&files);
+    }
     let mut membership = Rows::open(root, &files[&Table::Membership], Table::Membership);
     let mut states = Rows::open(root, &files[&Table::States], Table::States);
     let mut state_cache = HashMap::<u64, Vec<u8>>::new();

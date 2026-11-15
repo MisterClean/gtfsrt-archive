@@ -58,6 +58,10 @@ enum Commands {
         #[arg(long)]
         date: NaiveDate,
     },
+    /// Prepare all closed fetch-day query files from committed lossless sources.
+    CompatibleExport,
+    /// Publish verified query files and catalogs to the compatible B2 namespace.
+    CompatiblePublish,
     Validate {
         manifest: PathBuf,
     },
@@ -168,8 +172,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Commands::Run => run(load_config(&cli)?, &cli).await?,
         Commands::Collect => {
+            let config = load_config(&cli)?;
+            storage::enable_compatibility(&cli.data_dir, &config)?;
             let token = shutdown_token();
-            collector::collect(load_config(&cli)?, cli.data_dir, token).await?;
+            collector::collect(config, cli.data_dir, token).await?;
         }
         Commands::Worker => worker(load_config(&cli)?, cli.data_dir, shutdown_token()).await?,
         Commands::Static => static_gtfs::fetch_static(&load_config(&cli)?, &cli.data_dir).await?,
@@ -216,6 +222,26 @@ async fn dispatch(cli: Cli) -> Result<()> {
             for path in paths {
                 println!("{}", path.display());
             }
+        }
+        Commands::CompatibleExport => {
+            let _lock = maintenance_lock(&cli.data_dir)?;
+            let config = load_config(&cli)?;
+            let store = storage::from_env()?;
+            let mut count = 0;
+            while storage::prepare_compatibility(&cli.data_dir, &config, store.as_deref()).await? {
+                count += 1;
+            }
+            println!("{count} compatible agency/days prepared");
+        }
+        Commands::CompatiblePublish => {
+            let _lock = maintenance_lock(&cli.data_dir)?;
+            let count = storage::publish_compatibility(
+                &cli.data_dir,
+                &load_config(&cli)?,
+                storage::require_store()?,
+            )
+            .await?;
+            println!("{count} compatible agency/days published and verified");
         }
         Commands::Validate { manifest } => {
             let result = archive::validate(manifest)?;
@@ -375,6 +401,7 @@ fn shutdown_token() -> CancellationToken {
 }
 async fn run(config: Config, cli: &Cli) -> Result<()> {
     fs::create_dir_all(&cli.data_dir)?;
+    storage::enable_compatibility(&cli.data_dir, &config)?;
     let shutdown = shutdown_token();
     let executable = std::env::current_exe()?;
     #[cfg(unix)]
@@ -423,6 +450,7 @@ async fn run(config: Config, cli: &Cli) -> Result<()> {
     health_result.context("join health listener")?
 }
 async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> Result<()> {
+    storage::enable_compatibility(&data, &config)?;
     let store = storage::from_env()?;
     if store.is_none() {
         tracing::warn!(
@@ -470,6 +498,11 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
                         Err(error) => tracing::error!(error=%format!("{error:#}"), "remote restore audit failed; retention remains disabled"),
                     }
                     if background.is_empty() {
+                        match storage::publish_compatibility(&data, &config, Arc::clone(store)).await {
+                            Ok(count) if count > 0 => tracing::info!(count, "compatible archive published and verified"),
+                            Ok(_) => {},
+                            Err(error) => tracing::error!(error=%format!("{error:#}"), "compatible publication failed; source cleanup remains gated"),
+                        }
                         let defer_cleanup = if prefer_report {
                             reporting::needs_daily_reports(&data)
                         } else {
@@ -498,6 +531,11 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
                         if tokio::task::spawn_blocking(move || compact_pending_days(&compact_dir)).await?? {
                             // Publish the new Parquet before deriving reports from its coverage.
                             return Ok(true);
+                        }
+                        match storage::prepare_compatibility(&dir, &report_config, report_store.as_deref()).await {
+                            Ok(true) => return Ok(true),
+                            Ok(false) => {},
+                            Err(error) => tracing::error!(error=%format!("{error:#}"), "compatible export has blocked partitions; continuing daily reporting"),
                         }
                         if reporting::write_daily_reports(&dir, &report_config, report_store.as_deref()).await? {
                             return Ok(true);
@@ -677,6 +715,11 @@ fn health(data: &Path) -> Result<serde_json::Value> {
         "SELECT COUNT(*) FROM state, json_each(CASE WHEN state.key GLOB 'collector.recovery.*' THEN state.value ELSE '[]' END) WHERE state.key GLOB 'collector.recovery.*'",
         [], |row| row.get(0),
     )?;
+    let compatible_partitions: i64 = db.query_row(
+        "SELECT COUNT(*) FROM state WHERE key GLOB 'compat_published:*'",
+        [],
+        |row| row.get(0),
+    )?;
     let free = fs2::available_space(data)?;
     let total = fs2::total_space(data)?;
     Ok(serde_json::json!({
@@ -700,6 +743,8 @@ fn health(data: &Path) -> Result<serde_json::Value> {
         "spool": spool,
         "uploaded_bytes_total": uploaded_bytes,
         "offline_recovery_pending_ranges": recovery_ranges,
+        "compatible_published_partitions": compatible_partitions,
+        "compatibility_enabled": journal.get_state("compat_enabled")?.as_deref() == Some("1"),
         "oldest_unuploaded_age_seconds": backlog_age,
         "upload_backlog_warning": backlog_age.is_some_and(|age| age > 900),
         "feeds": feeds,

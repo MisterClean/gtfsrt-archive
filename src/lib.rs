@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod collector;
+pub mod compat;
 pub mod config;
 pub mod journal;
 pub mod model;

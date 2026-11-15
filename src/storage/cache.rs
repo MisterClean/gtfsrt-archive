@@ -1,11 +1,12 @@
 //! Eviction and exact rehydration of verified local archive replicas.
 use std::collections::BTreeMap;
+use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Days, NaiveDate, Utc};
 use futures_util::StreamExt;
 use object_store::{ObjectStoreExt, path::Path as ObjectPath};
 use rusqlite::{Connection, OpenFlags};
@@ -29,6 +30,10 @@ const RAW_MANIFEST_LIMIT: usize = 32;
 const GC_LIMIT: usize = 4096;
 const PENDING_PARTITION: &str = "pending_cache_partition_eviction";
 const RAW_PRUNE_CURSOR: &str = "raw_cache_prune_cursor";
+const LOCAL_CACHE_DAYS: &str = "ARCHIVE_LOCAL_CACHE_DAYS";
+const LOCAL_RAW_DAYS: &str = "ARCHIVE_LOCAL_RAW_DAYS";
+const DEFAULT_CACHE_DAYS: u64 = 1;
+const DEFAULT_RAW_DAYS: u64 = 7;
 
 #[derive(Debug, Default, Serialize)]
 pub struct CachePrune {
@@ -260,18 +265,56 @@ fn canonical_key(key: &str) -> Result<ObjectPath> {
     Ok(object)
 }
 
-/// Prunes covered closed partitions and verified local replicas. Caller holds the maintenance lock.
+#[derive(Clone, Copy)]
+struct RetentionCutoffs {
+    cache_before: NaiveDate,
+    raw_before: NaiveDate,
+}
+
+impl RetentionCutoffs {
+    fn new(today: NaiveDate, cache_days: u64, raw_days: u64) -> Result<Self> {
+        let cutoff = |name, days| {
+            ensure!(
+                (1..=365).contains(&days),
+                "{name} must be between 1 and 365"
+            );
+            today
+                .checked_sub_days(Days::new(days))
+                .context("local retention cutoff out of range")
+        };
+        Ok(Self {
+            cache_before: cutoff(LOCAL_CACHE_DAYS, cache_days)?,
+            raw_before: cutoff(LOCAL_RAW_DAYS, raw_days)?,
+        })
+    }
+
+    fn from_env(today: NaiveDate) -> Result<Self> {
+        let days = |name, default| match env::var(name) {
+            Ok(value) => value.parse().with_context(|| format!("parse {name}")),
+            Err(env::VarError::NotPresent) => Ok(default),
+            Err(error) => Err(error).with_context(|| format!("read {name}")),
+        };
+        Self::new(
+            today,
+            days(LOCAL_CACHE_DAYS, DEFAULT_CACHE_DAYS)?,
+            days(LOCAL_RAW_DAYS, DEFAULT_RAW_DAYS)?,
+        )
+    }
+}
+
+/// Prunes aged local replicas after remote coverage checks. Caller holds the maintenance lock.
 pub async fn prune_local_cache(
     data_dir: &Path,
     destination: &UploadDestination,
 ) -> Result<CachePrune> {
-    prune(data_dir, destination, Utc::now().date_naive()).await
+    let cutoffs = RetentionCutoffs::from_env(Utc::now().date_naive())?;
+    prune(data_dir, destination, cutoffs).await
 }
 
 async fn prune(
     data_dir: &Path,
     destination: &UploadDestination,
-    today: NaiveDate,
+    cutoffs: RetentionCutoffs,
 ) -> Result<CachePrune> {
     let _upload_lock = lock_uploader(data_dir)?;
     let mut journal = Journal::open(data_dir)?;
@@ -294,18 +337,24 @@ async fn prune(
         .get_state(PENDING_PARTITION)?
         .filter(|value| !value.is_empty())
     {
-        let partition = serde_json::from_str(&pending)?;
+        let partition: EvictedPartition = serde_json::from_str(&pending)?;
+        // A retention increase can temporarily make an interrupted eviction too
+        // recent. Keep the checkpoint so a new partition cannot overwrite it.
+        if partition.date >= cutoffs.cache_before {
+            report.remaining_work = true;
+            return Ok(report);
+        }
         finish_partition(
             data_dir,
             destination,
             &mut journal,
             &partition,
-            today,
+            cutoffs.cache_before,
             &mut report,
         )
         .await?;
     }
-    for candidate in closed_candidates(data_dir, &journal, today)? {
+    for candidate in closed_candidates(data_dir, &journal, cutoffs.cache_before)? {
         if report.evicted_partitions >= PRUNE_PARTITION_LIMIT {
             report.remaining_work = true;
             break;
@@ -321,13 +370,20 @@ async fn prune(
             destination,
             &mut journal,
             &partition,
-            today,
+            cutoffs.cache_before,
             &mut report,
         )
         .await?;
     }
 
-    prune_raw_replicas(data_dir, destination, &mut journal, today, &mut report).await?;
+    prune_raw_replicas(
+        data_dir,
+        destination,
+        &mut journal,
+        cutoffs.raw_before,
+        &mut report,
+    )
+    .await?;
     report.spool_objects = journal.collect_payload_garbage(GC_LIMIT)?;
     report.remaining_work |= report.spool_objects == GC_LIMIT;
     Ok(report)
@@ -353,16 +409,16 @@ fn open_readonly(data_dir: &Path) -> Result<Connection> {
 fn closed_candidates(
     data_dir: &Path,
     journal: &Journal,
-    today: NaiveDate,
+    cache_before: NaiveDate,
 ) -> Result<Vec<CaptureRange>> {
     let cursor = journal
         .get_state("raw_uploaded_sequence")?
         .map(|value| value.parse::<i64>())
         .transpose()?
         .unwrap_or(0);
-    let upper = today
+    let upper = cache_before
         .and_hms_opt(0, 0, 0)
-        .context("invalid current date")?
+        .context("invalid local cache cutoff")?
         .and_utc()
         .timestamp_millis();
     let db = open_readonly(data_dir)?;
@@ -400,6 +456,9 @@ fn closed_candidates(
 
 fn plan_partition(data_dir: &Path, candidate: CaptureRange) -> Result<Option<EvictedPartition>> {
     let journal = Journal::open(data_dir)?;
+    if !compatibility_covered(&journal, &candidate.agency, candidate.date, candidate.last)? {
+        return Ok(None);
+    }
     if journal
         .evicted_partitions(candidate.date)?
         .iter()
@@ -459,18 +518,47 @@ fn plan_partition(data_dir: &Path, candidate: CaptureRange) -> Result<Option<Evi
     Ok(None)
 }
 
+fn compatibility_covered(
+    journal: &Journal,
+    agency: &str,
+    date: NaiveDate,
+    last_sequence: i64,
+) -> Result<bool> {
+    if journal.get_state("compat_enabled")?.as_deref() != Some("1") {
+        return Ok(true);
+    }
+    let watermark = journal.get_state(&format!("compat_published_source:{agency}:{date}"))?;
+    Ok(watermark == Some(last_sequence.to_string()))
+}
+
 async fn finish_partition(
     data_dir: &Path,
     destination: &UploadDestination,
     journal: &mut Journal,
     partition: &EvictedPartition,
-    today: NaiveDate,
+    cache_before: NaiveDate,
     report: &mut CachePrune,
 ) -> Result<()> {
     ensure!(
-        partition.date < today,
-        "cache eviction may only cover closed dates"
+        partition.date < cache_before,
+        "cache partition has not reached its minimum age"
     );
+    let marked = journal
+        .evicted_partitions(partition.date)?
+        .iter()
+        .any(|entry| entry == partition);
+    if !marked
+        && !compatibility_covered(
+            journal,
+            &partition.agency,
+            partition.date,
+            partition.last_sequence,
+        )?
+    {
+        // A checkpoint from an interrupted maintenance pass can become stale.
+        journal.set_state(PENDING_PARTITION, "")?;
+        return Ok(());
+    }
     let outbox = data_dir.join("outbox");
     canonical_key(&partition.manifest_key)?;
     let verified = required_receipt(data_dir, &partition.manifest_key)?;
@@ -520,10 +608,6 @@ async fn finish_partition(
 
     journal.set_state(&local_validation_key(&verified.key), &verified.sha256)?;
     journal.set_state(PENDING_PARTITION, &serde_json::to_string(partition)?)?;
-    let marked = journal
-        .evicted_partitions(partition.date)?
-        .iter()
-        .any(|entry| entry == partition);
     if !marked {
         if !journal.evict_partition(partition)? {
             journal.set_state(PENDING_PARTITION, "")?;
@@ -609,7 +693,7 @@ async fn prune_raw_replicas(
     data_dir: &Path,
     destination: &UploadDestination,
     journal: &mut Journal,
-    today: NaiveDate,
+    raw_before: NaiveDate,
     report: &mut CachePrune,
 ) -> Result<()> {
     let cursor = journal.get_state(RAW_PRUNE_CURSOR)?.unwrap_or_default();
@@ -630,13 +714,19 @@ async fn prune_raw_replicas(
                 continue;
             }
             let (day, feed, valid) = raw_pack_partition(&artifact.path)?;
-            if day >= today {
+            if day >= raw_before {
                 advance = false;
                 report.remaining_work = true;
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = markers.entry(day) {
-                entry.insert(journal.evicted_partitions(day)?);
+                let mut published = Vec::new();
+                for marker in journal.evicted_partitions(day)? {
+                    if compatibility_covered(journal, &marker.agency, day, marker.last_sequence)? {
+                        published.push(marker);
+                    }
+                }
+                entry.insert(published);
             }
             if !captures_covered(&manifest, &markers[&day], day, feed, valid)? {
                 advance = false;
@@ -855,6 +945,7 @@ mod tests {
         let mut journal = Journal::open(data)?;
         let date = DateTime::UNIX_EPOCH.date_naive();
         let today = date.succ_opt().unwrap();
+        let cutoffs = RetentionCutoffs::new(today.succ_opt().unwrap(), 1, 1)?;
         let original = sample_capture("original", 1_000, 1, ORIGINAL);
         let late = sample_capture("late", 31_000, 2, LATE);
         let current = sample_capture("current", 86_401_000, 3, CURRENT);
@@ -897,19 +988,19 @@ mod tests {
         let remote_shard = canonical_key(&body_shard.path)?;
         let body_bytes = fs::read(outbox.join(&body_shard.path))?;
         store.delete(&remote_shard).await?;
-        assert!(prune(data, &destination, today).await.is_err());
+        assert!(prune(data, &destination, cutoffs).await.is_err());
         assert!(journal.evicted_partitions(date)?.is_empty());
         assert_eq!(fs::read(outbox.join(&body_shard.path))?, body_bytes);
         let mut damaged = body_bytes.clone();
         damaged[0] ^= 1;
         store.put(&remote_shard, damaged.into()).await?;
-        assert!(prune(data, &destination, today).await.is_err());
+        assert!(prune(data, &destination, cutoffs).await.is_err());
         assert!(journal.evicted_partitions(date)?.is_empty());
         assert_eq!(fs::read(outbox.join(&body_shard.path))?, body_bytes);
         assert_eq!(journal.read_payload(&sha256(ORIGINAL))?, ORIGINAL);
         store.put(&remote_shard, body_bytes.clone().into()).await?;
 
-        let pruned = prune(data, &destination, today).await?;
+        let pruned = prune(data, &destination, cutoffs).await?;
         assert_eq!(pruned.evicted_partitions, 1);
         assert_eq!(pruned.evicted_rows, 1);
         assert!(pruned.evicted_files > 1 && pruned.evicted_bytes > 0);
@@ -918,7 +1009,7 @@ mod tests {
         assert!(journal.read_payload(&sha256(ORIGINAL)).is_err());
         assert_eq!(journal.read_payload(&sha256(CURRENT))?, CURRENT);
         assert_eq!(raw::list_files(&outbox.join("raw"))?.len(), 1);
-        assert_eq!(prune(data, &destination, today).await?.evicted_files, 0);
+        assert_eq!(prune(data, &destination, cutoffs).await?.evicted_files, 0);
         drop(journal);
 
         // An audit still reconstructs verified remote Parquet after source rows are evicted.
@@ -934,7 +1025,7 @@ mod tests {
         // A forced hydration of an unchanged peer does not recreate its
         // evicted shards. The earlier validation proof is still sufficient.
         assert_eq!(
-            prune(data, &destination, today).await?.evicted_partitions,
+            prune(data, &destination, cutoffs).await?.evicted_partitions,
             1
         );
 
@@ -958,5 +1049,95 @@ mod tests {
         assert_eq!(archive::reconstruct(&replacement, "original")?, ORIGINAL);
         assert_eq!(archive::reconstruct(&replacement, "late")?, LATE);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn packed_sources_outlive_cache_and_require_verified_compatible_coverage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path();
+        let outbox = data.join("outbox");
+        let store = InMemory::new();
+        let destination = Arc::new(UploadDestination {
+            store: Box::new(store.clone()),
+            fingerprint: sha256(b"local-retention-fixture"),
+        });
+        let mut journal = Journal::open(data)?;
+        let day = DateTime::UNIX_EPOCH.date_naive();
+        let day_after = |days| day.checked_add_days(Days::new(days)).unwrap();
+        let cutoffs = |days| RetentionCutoffs::new(day_after(days), 1, 7);
+        journal.commit(
+            &sample_capture("original", 1_000, 1, ORIGINAL),
+            Some(ORIGINAL),
+        )?;
+        raw::export_page(&journal, &outbox)?;
+        let raw_pack = raw::list_files(&outbox.join("raw"))?.pop().unwrap();
+        let raw_key = canonical_key(&outbox_key(&outbox, &raw_pack)?)?;
+        let raw_bytes = fs::read(&raw_pack)?;
+        let manifest_path = archive::compact_test_day(&journal, &outbox, day)?
+            .pop()
+            .unwrap();
+        let manifest = archive::read_manifest_metadata(&manifest_path)?;
+        upload_outbox(data, Arc::clone(&destination)).await?;
+        let evidence = audit_for_day(data, &destination, day_after(2), |_| Ok(0)).await?;
+        assert!(matches!(
+            evidence.map(|report| report.parquet),
+            Some(ParquetRestore::Verified { .. })
+        ));
+
+        journal.set_state("compat_enabled", "1")?;
+        let coverage_key = format!("compat_published_source:sample:{day}");
+        journal.set_state(&coverage_key, &manifest.last_sequence.to_string())?;
+        assert_eq!(
+            prune(data, &destination, cutoffs(1)?).await?.evicted_rows,
+            0
+        );
+        let stale_watermark = (manifest.last_sequence - 1).to_string();
+        journal.set_state(&coverage_key, &stale_watermark)?;
+        assert_eq!(
+            prune(data, &destination, cutoffs(2)?).await?.evicted_rows,
+            0
+        );
+        assert_eq!(journal.read_payload(&sha256(ORIGINAL))?, ORIGINAL);
+        journal.set_state(&coverage_key, &manifest.last_sequence.to_string())?;
+        assert_eq!(
+            prune(data, &destination, cutoffs(2)?).await?.evicted_rows,
+            1
+        );
+        assert!(journal.read_payload(&sha256(ORIGINAL)).is_err());
+
+        assert!(raw_pack.is_file());
+        assert_eq!(
+            prune(data, &destination, cutoffs(7)?).await?.evicted_files,
+            0
+        );
+        journal.set_state(&coverage_key, &stale_watermark)?;
+        assert_eq!(
+            prune(data, &destination, cutoffs(8)?).await?.evicted_files,
+            0
+        );
+        journal.set_state(&coverage_key, &manifest.last_sequence.to_string())?;
+        store.put(&raw_key, b"damaged".to_vec().into()).await?;
+        assert!(prune(data, &destination, cutoffs(8)?).await.is_err());
+        assert_eq!(fs::read(&raw_pack)?, raw_bytes);
+
+        store.put(&raw_key, raw_bytes.clone().into()).await?;
+        assert_eq!(
+            prune(data, &destination, cutoffs(8)?).await?.evicted_files,
+            1
+        );
+        assert!(!raw_pack.exists());
+        assert_eq!(
+            store.get(&raw_key).await?.bytes().await?.as_ref(),
+            raw_bytes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retention_ages_must_be_positive_and_bounded() {
+        let today = DateTime::UNIX_EPOCH.date_naive();
+        assert!(RetentionCutoffs::new(today, 0, 7).is_err());
+        assert!(RetentionCutoffs::new(today, 1, 366).is_err());
+        assert!(RetentionCutoffs::new(today, 365, 365).is_ok());
     }
 }
