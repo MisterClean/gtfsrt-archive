@@ -98,6 +98,14 @@ average bill. Static versions and manifests are extra.
 
 ## Measurement procedure
 
+The initial [Railway billing snapshot](evidence/2026-11-15-railway-billed-usage.json)
+reports $0.013431 in project resource usage: $0.006844 egress, $0.004557 memory,
+$0.001912 CPU and $0.000118 volume. The provider's billing period runs from
+November 1 at 06:17:38 UTC to December 1 at 06:17:38 UTC; the project began
+collecting only on November 14 at 23:07:52 UTC. This is a short 12-feed canary
+snapshot, not an end-of-period estimate or invoice, and billing aggregates may
+lag runtime activity. It does not establish the 68-feed monthly cost.
+
 Record successful and failed captures, raw upload receipts, Parquet bytes, static
 versions and Railway average CPU/RAM/volume/egress over the 24-hour canary and then
 at least seven days with all feeds. Break down by feed type and agency. Use

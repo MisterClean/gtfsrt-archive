@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 use crate::model::{Capture, sha256};
 
+#[cfg(all(test, unix))]
+mod crash_tests;
+
 const JOURNAL_SCHEMA_VERSION: i64 = 1;
 const MAX_GC_BATCH: usize = 128;
 const MAX_GC_QUEUE: i64 = 100_000;
@@ -66,6 +69,8 @@ pub struct Journal {
     spool: PathBuf,
     #[cfg(test)]
     allow_test_restore_space: bool,
+    #[cfg(all(test, unix))]
+    crash_boundary: Option<crash_tests::Boundary>,
 }
 
 fn initialize_schema(db: &mut Connection) -> Result<()> {
@@ -178,6 +183,8 @@ impl Journal {
             spool,
             #[cfg(test)]
             allow_test_restore_space: false,
+            #[cfg(all(test, unix))]
+            crash_boundary: None,
         })
     }
 
@@ -197,6 +204,8 @@ impl Journal {
             spool: data_dir.join("payloads"),
             #[cfg(test)]
             allow_test_restore_space: false,
+            #[cfg(all(test, unix))]
+            crash_boundary: None,
         })
     }
 
@@ -305,9 +314,18 @@ impl Journal {
         if let Some((key, value)) = state {
             write_state(&transaction, key, value)?;
         }
+        #[cfg(all(test, unix))]
+        if self.crash_boundary == Some(crash_tests::Boundary::BeforeJournalCommit) {
+            crash_tests::pause_at_boundary()?;
+        }
         transaction
             .commit()
-            .context("commit capture to archive journal")
+            .context("commit capture to archive journal")?;
+        #[cfg(all(test, unix))]
+        if self.crash_boundary == Some(crash_tests::Boundary::AfterJournalCommit) {
+            crash_tests::pause_at_boundary()?;
+        }
+        Ok(())
     }
 
     fn open_cache_lock(&self) -> Result<File> {
@@ -419,6 +437,11 @@ impl Journal {
                 .open(&temporary)?;
             let mut writer = zstd::stream::Encoder::new(file, 3)?;
             writer.write_all(payload)?;
+            #[cfg(all(test, unix))]
+            if self.crash_boundary == Some(crash_tests::Boundary::DuringTemporaryWrite) {
+                writer.flush()?;
+                crash_tests::pause_at_boundary()?;
+            }
             writer.finish()?.sync_all()?;
             match fs::hard_link(&temporary, &destination) {
                 Ok(()) => {}
@@ -1086,7 +1109,7 @@ pub(crate) fn sync_directory(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn capture(scheduled_at: i64, payload: Option<&[u8]>) -> Capture {
+    pub(super) fn capture(scheduled_at: i64, payload: Option<&[u8]>) -> Capture {
         Capture {
             attempt_id: Uuid::new_v4().to_string(),
             agency_id: "example".to_owned(),

@@ -1045,9 +1045,13 @@ async fn with_journal<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::net::SocketAddr;
+    use std::path::Path;
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -1301,5 +1305,162 @@ mod tests {
             (timestamps.oldest, timestamps.newest, timestamps.count),
             (100, 200, 2)
         );
+    }
+
+    #[tokio::test]
+    async fn response_body_timeout_is_a_durable_failed_attempt() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let data = tempfile::tempdir()?;
+        let (endpoint, runtime) = loopback_runtime(
+            data.path(),
+            listener.local_addr()?,
+            Duration::from_millis(500),
+        )?;
+        let (release, hold_open) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            read_loopback_request(&mut socket).await?;
+            socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nContent-Type: application/x-protobuf\r\n\r\n\x0a\x05\x0a\x032.0",
+            ).await?;
+            let _ = hold_open.await;
+            Ok::<_, anyhow::Error>(())
+        });
+        let result = poll_loopback_slot(&endpoint, &runtime).await;
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(3), server).await???;
+
+        let (capture, progress) = result?;
+        assert!(capture.started_at.is_some());
+        assert_eq!(capture.http_status, Some(200));
+        assert_eq!(capture.error_category.as_deref(), Some("timeout"));
+        assert_eq!(capture.outcome, "failed");
+        assert_eq!(capture.validation_status, "not_attempted");
+        assert_eq!(capture.payload_sha256, None);
+        assert_eq!(progress.consecutive_failures, 1);
+        assert!(progress.last_valid.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rate_limit_response_persists_retry_after_and_skips_the_next_three_slots() -> Result<()>
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let data = tempfile::tempdir()?;
+        let (endpoint, runtime) =
+            loopback_runtime(data.path(), listener.local_addr()?, Duration::from_secs(2))?;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            read_loopback_request(&mut socket).await?;
+            socket.write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 95\r\nContent-Length: 7\r\nConnection: close\r\n\r\n\x0a\x05\x0a\x032.0",
+            ).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let (capture, progress) = poll_loopback_slot(&endpoint, &runtime).await?;
+        tokio::time::timeout(Duration::from_secs(3), server).await???;
+
+        assert!(capture.started_at.is_some());
+        assert_eq!(capture.http_status, Some(429));
+        assert_eq!(capture.outcome, "failed");
+        assert_eq!(capture.error_category.as_deref(), Some("http_status"));
+        assert!(!capture.is_valid());
+        assert_eq!(capture.payload_sha256, None);
+        assert_eq!(progress.retry_at, Some(capture.completed_at + 95_000));
+        let first_skipped = capture.scheduled_at + 30_000;
+        let last_skipped = capture.scheduled_at + 90_000;
+        let (gaps, next) = due_gaps(&endpoint, &progress, first_skipped, last_skipped);
+        assert_eq!(gaps.len(), 3);
+        assert!(gaps.iter().all(|gap| {
+            gap.started_at.is_none() && gap.error_category.as_deref() == Some("backoff")
+        }));
+        assert_eq!(next, capture.scheduled_at + 120_000);
+        assert!(due_gaps(&endpoint, &progress, next, next).0.is_empty());
+        with_journal(&runtime.journal, move |journal| {
+            journal.commit_gaps(&gaps, None)?;
+            assert_eq!(journal.latest_sequence()?, 4);
+            Ok(())
+        })
+        .await
+    }
+
+    fn loopback_runtime(
+        data: &Path,
+        address: SocketAddr,
+        timeout: Duration,
+    ) -> Result<(Endpoint, Runtime)> {
+        let mut endpoint = endpoint();
+        endpoint.url = Url::parse(&format!("http://{address}/test"))?;
+        let lock = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(data.join("collector.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+        let runtime = Runtime {
+            boot_at: now_ms(),
+            client: Client::builder()
+                .no_proxy()
+                .retry(reqwest::retry::never())
+                .timeout(timeout)
+                .build()?,
+            global: Arc::new(Semaphore::new(1)),
+            journal: Arc::new(CollectorJournal {
+                journal: Mutex::new(Journal::open(data)?),
+                _lock: lock,
+            }),
+            cancellation: CancellationToken::new(),
+            max_response_bytes: 1_024,
+            minimum_free_bytes: 0,
+        };
+        Ok((endpoint, runtime))
+    }
+
+    async fn read_loopback_request(socket: &mut TcpStream) -> Result<()> {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            ensure!(request.len() < 4_096, "unexpected loopback request length");
+            request.push(socket.read_u8().await?);
+        }
+        ensure!(
+            request.starts_with(b"GET /test HTTP/1.1\r\n"),
+            "unexpected loopback request"
+        );
+        Ok(())
+    }
+
+    async fn poll_loopback_slot(
+        endpoint: &Endpoint,
+        runtime: &Runtime,
+    ) -> Result<(Capture, Progress)> {
+        let mut progress = Progress::default();
+        let progress_key = format!("collector.progress.{}", endpoint.feed_id);
+        let slot = now_ms();
+        let host = Arc::clone(&endpoint.host).acquire_owned().await?;
+        poll_slot(
+            endpoint,
+            runtime,
+            &mut progress,
+            &progress_key,
+            slot,
+            slot + MAX_START_DELAY_MS,
+            host,
+        )
+        .await?;
+        with_journal(&runtime.journal, move |journal| {
+            journal.recover_pending(now_ms())?;
+            let mut captures = journal.captures_after(0, 2)?;
+            assert_eq!(
+                captures.len(),
+                1,
+                "completed attempt must be recorded exactly once"
+            );
+            let capture = captures.pop().context("missing loopback capture")?.1;
+            assert_eq!(capture.scheduled_at, slot);
+            let progress = journal
+                .get_state(&progress_key)?
+                .context("missing loopback progress")?;
+            Ok((capture, serde_json::from_str(&progress)?))
+        })
+        .await
     }
 }

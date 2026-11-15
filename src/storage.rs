@@ -1,6 +1,8 @@
 //! Single-writer S3-compatible upload with SHA-256 read-back verification.
 mod audit;
 mod cache;
+#[cfg(test)]
+mod outage_test;
 mod retention;
 
 pub use audit::{

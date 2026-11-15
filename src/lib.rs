@@ -3,6 +3,7 @@ pub mod collector;
 pub mod config;
 pub mod journal;
 pub mod model;
+pub mod monitoring;
 pub mod raw;
 pub mod reporting;
 pub mod static_gtfs;

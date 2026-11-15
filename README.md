@@ -125,6 +125,8 @@ Raw deletion is currently **disabled**. `retention` produces an object-level dry
 run with age, coverage, restore evidence and reasons to retain each object. Never
 remove unuploaded local data to free disk. Follow
 [runbooks](docs/runbooks.md) for outage recovery and rollout.
+The [acceptance matrix](docs/acceptance.md) maps every specification section to
+its implementation evidence and remaining rollout gates.
 
 ## Development
 

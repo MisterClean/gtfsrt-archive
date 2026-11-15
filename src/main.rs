@@ -6,7 +6,7 @@ use gtfsrt_archive::{
     archive, collector,
     config::{Config, Profile},
     journal::Journal,
-    raw, reporting, static_gtfs, storage, supervisor, worker_benchmark,
+    monitoring, raw, reporting, static_gtfs, storage, supervisor, worker_benchmark,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -524,6 +524,16 @@ fn maintenance(data: &Path) -> Result<()> {
         }
     }
     let now = Utc::now();
+    match monitoring::sample_spool(data) {
+        Ok(Some(sample)) if sample.reserve_warning => tracing::warn!(
+            spool_bytes = sample.bytes,
+            growth_bytes_per_hour = sample.growth_bytes_per_hour,
+            hours_until_reserve = sample.hours_until_reserve,
+            "payload spool growth projects reaching the disk reserve within six hours"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "spool growth measurement unavailable"),
+    }
     let report = health(data)?;
     log_health_warnings(&report);
     let summary_path = data.join(format!(
@@ -633,7 +643,9 @@ fn maintenance_lock(data: &Path) -> Result<std::fs::File> {
 }
 fn health(data: &Path) -> Result<serde_json::Value> {
     let since = (Utc::now().timestamp_millis() - 86_400_000).div_euclid(60_000) * 60_000;
-    let stats = Journal::open_readonly(data)?.capture_health(since)?;
+    let journal = Journal::open_readonly(data)?;
+    let stats = journal.capture_health(since)?;
+    let spool = monitoring::cached_spool(&journal)?;
     let db = rusqlite::Connection::open_with_flags(
         data.join("archive.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -685,6 +697,7 @@ fn health(data: &Path) -> Result<serde_json::Value> {
         "gap_categories_last_24h": stats.gap_categories,
         "empty_feeds_last_24h": stats.empty_feeds,
         "observed_payload_bytes_last_24h": stats.observed_payload_bytes,
+        "spool": spool,
         "uploaded_bytes_total": uploaded_bytes,
         "offline_recovery_pending_ranges": recovery_ranges,
         "oldest_unuploaded_age_seconds": backlog_age,

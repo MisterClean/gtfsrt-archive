@@ -86,6 +86,12 @@ disabled until the publisher's validator behavior is verified.
   resuming disk-intensive work. The worker pauses compaction when free space
   falls below 15%. Retain unuploaded data and the existing journal. Record any
   collection gap if the volume fills.
+- Health includes a cached `spool` sample with physical compressed payload bytes,
+  file count, recent growth per hour and projected time to the 15% volume reserve.
+  A positive growth rate projecting less than six hours triggers a warning.
+  This is a recent-rate forecast, not a prediction of scheduled cleanup or other
+  disk activity. The worker samples during maintenance, at most once per minute;
+  health requests read the cached sample without scanning the payload directory.
 - Keep the previous generation when a compaction or validation pass fails.
   Diagnose the logged error, then rerun `gtfsrt-archive compact --date YYYY-MM-DD`
   when the maintenance compactor is idle. Validate the resulting manifest and
