@@ -88,13 +88,61 @@ These were short local runs with warm filesystem reads. The complete passes
 took 26.43–29.13 seconds elapsed and 14.63–14.98 seconds aggregate process CPU.
 The second pass peaked at 210,944,000 bytes RSS (about 201 MiB), measured by
 Darwin process resource usage. This covers fixture loading, raw trials and all
-eight Parquet trials in one process. Per-variant peak RSS, cold remote queries,
-full daily partitions and collector resource contention remain unmeasured.
+eight Parquet trials in one process. Per-variant peak RSS was not measured in
+that fixture run. The Railway exercise below adds isolated process measurements;
+cold remote queries and full daily all-agency partitions remain unmeasured.
 
 The sample has four consecutive responses per feed. It does not yield a
 measured daily or annual Parquet size. Repeat this comparison across the
 seven-day canary expansion, including weekend service, to measure production
 file sizes, per-feed timings and the cost of retaining exact replay.
+
+## First Railway measurement
+
+On November 15, the production worker benchmarked the first partial UTC day:
+four agencies, 1,250 attempts and 1,248 valid observations. It recovered eight
+replay shards from B2 (20,128,386 verified bytes including manifests), then ran
+44 isolated child processes: 11 variants for each agency partition. All fidelity
+and sampled-query comparisons passed. The report was uploaded and verified.
+[Machine-readable live evidence](evidence/2026-11-15-live-benchmark.json) records
+the private B2 report key and production events.
+
+| Variant | Bytes | Child CPU, seconds | Largest child RSS, MiB |
+| --- | ---: | ---: | ---: |
+| Raw Zstd 3 | 15,122,385 | 1.385 | 91.5 |
+| Raw Zstd 9 | 13,771,793 | 1.932 | 91.5 |
+| Raw Zstd 19 | 11,509,183 | 26.673 | 118.7 |
+| Observation order, nested stops, dictionary 3 | 64,106,959 | 7.617 | 129.7 |
+| Entity/time sort, nested stops, dictionary 3 | 59,117,957 | 7.980 | 129.3 |
+| Distinct states, nested stops, dictionary 3 | 51,328,191 | 7.475 | 132.1 |
+| Typed stops, dictionary 3 | 60,577,255 | 10.281 | 138.6 |
+| Typed stops, dictionary 9 | 55,606,143 | 13.256 | 146.4 |
+| Typed stops, dictionary 19 | 49,542,018 | 58.766 | 188.1 |
+| Typed stops, plain 3 | 52,329,171 | 9.513 | 139.5 |
+| Typed stops, selected delta 3 | 53,585,035 | 9.770 | 140.0 |
+
+CPU includes each child's input scan, output generation, fidelity checks and
+bounded query exercise. Every child inherited the 768 MiB address-space limit;
+the largest measured virtual-address peak was about 276 MiB. The overall job
+ran for roughly three minutes. Afterward the service had 2,445 successful
+on-time polls and five recorded deployment gaps, no starts over five seconds
+late, no pending gap recovery, and no upload-backlog warning.
+
+Raw level 9 saved 8.9% over level 3 for 0.55 additional CPU seconds. For typed
+Parquet, dictionary level 19 saved 5.3% over plain level 3 for about 49 additional
+CPU seconds. Keep raw 9 and plain Parquet 3 as provisional defaults. At the
+published rates, the extra Parquet compression's one-time CPU cost would recover
+its net cost after roughly 12.4 months of retaining this particular sample,
+including its initial egress saving and excluding RAM and retrieval differences.
+Thus compression choice depends on retention horizon as well as immediate cost;
+the full-week comparison must replace this small four-agency result.
+
+The raw benchmark aligns four-observation blocks to each day's source partition,
+while production raw export also cuts five-minute pages. Consequently benchmark
+raw totals differ from the daily report's actual 15,027,428 uploaded pack bytes.
+Use the daily report for physical archive accounting. Parquet includes exact
+snapshot bodies and per-entity fallback as well as query tables; those bytes
+remain deliberate storage overhead, not an assumed compression saving.
 
 ## Benchmark a collected week
 

@@ -68,6 +68,23 @@ B2. Cleanup then evicted 1,250 local capture rows, 196 files (67.36 MB), and
 were recorded as offline. See [midnight evidence](evidence/2026-11-15-canary-midnight.json).
 This is approximately an hour of four-agency data, not a full-day capacity test.
 
+Release `0b97253` is live in deployment
+`da59fbcc-1af9-4037-9d94-ddd70515420a`. Its 63 Linux tests and CI passed,
+including 22 isolated benchmark child processes under a 768 MiB address-space
+limit. The production worker logged the same limit and its OOM preference.
+At 00:46:57 UTC it published the partial first day's quality report, with
+1,250 accounted slots, 1,248 on-time starts, 104 empty observations, timely
+Parquet coverage and explicit static trip/stop uncertainty. The next upload
+pass verified its dependencies and report. The restarted collector completed
+its deferred gap accounting while live polling continued. See
+[daily report evidence](evidence/2026-11-15-daily-report.json).
+
+The opt-in request `canary-20261114-a` completed the partial closed UTC day
+benchmark on Railway at approximately 00:50 UTC, and its report uploaded.
+All 11 variants passed fidelity checks. Each request ID runs at most once; it cannot silently retry an
+interrupted expensive trial. This provides deployment evidence, not the required
+all-agency seven-day comparison. See [live benchmark evidence](evidence/2026-11-15-live-benchmark.json).
+
 Still time-dependent or deliberately disabled:
 
 1. At least 24 hours of canary data and live restoration evidence before expansion.
