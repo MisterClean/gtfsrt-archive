@@ -57,15 +57,20 @@ pub async fn collect(
             .open(data_dir.join("collector.lock"))
             .context("open collector lock")?;
         fs2::FileExt::try_lock_exclusive(&lock).context("lock archive for exclusive collection")?;
-        let mut journal = Journal::open(&data_dir)?;
-        journal.recover_spool()?;
-        journal.recover_pending(boot_at)?;
+        let mut journal = Journal::open(&data_dir).context("open collector journal at startup")?;
+        journal
+            .recover_spool()
+            .context("recover collector payload spool")?;
+        journal
+            .recover_pending(boot_at)
+            .context("recover collector pending attempts")?;
         Ok(Arc::new(CollectorJournal {
             journal: Mutex::new(journal),
             _lock: lock,
         }))
     })
-    .await??;
+    .await
+    .context("join collector startup")??;
 
     let client = client(&config.collector)?;
     let max_response_bytes = usize::try_from(config.collector.max_response_bytes)?;

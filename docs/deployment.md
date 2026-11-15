@@ -68,8 +68,8 @@ B2. Cleanup then evicted 1,250 local capture rows, 196 files (67.36 MB), and
 were recorded as offline. See [midnight evidence](evidence/2026-11-15-canary-midnight.json).
 This is approximately an hour of four-agency data, not a full-day capacity test.
 
-Release `0b97253` is live in deployment
-`da59fbcc-1af9-4037-9d94-ddd70515420a`. Its 63 Linux tests and CI passed,
+Deployment `da59fbcc-1af9-4037-9d94-ddd70515420a` ran release `0b97253`.
+That release passed 63 Linux tests in CI,
 including 22 isolated benchmark child processes under a 768 MiB address-space
 limit. The production worker logged the same limit and its OOM preference.
 At 00:46:57 UTC it published the partial first day's quality report, with
@@ -84,6 +84,29 @@ benchmark on Railway at approximately 00:50 UTC, and its report uploaded.
 All 11 variants passed fidelity checks. Each request ID runs at most once; it cannot silently retry an
 interrupted expensive trial. This provides deployment evidence, not the required
 all-agency seven-day comparison. See [live benchmark evidence](evidence/2026-11-15-live-benchmark.json).
+
+Release `b45798f` passed 72 Linux tests, with one harness test ignored. The
+suite includes controlled SIGKILL at journal write boundaries, HTTP timeout
+and 429 recovery, and stalled object-store PUT recovery.
+[Linux CI](https://github.com/MisterClean/gtfsrt-archive/actions/runs/43661609404)
+
+Deployment `b66fc230-df30-4594-a327-abf6b5f83873` brought `b45798f` live
+around 01:10 UTC on November 15. Its first startup exited with a SQLite database
+lock and the platform restarted it once. Collection and verified uploads
+resumed after the restart. Startup contention remains under follow-up.
+[Spool and restart evidence](evidence/2026-11-15-spool-monitoring.json)
+
+The first spool sample counted 48,607,232 allocated bytes across 1,556 files.
+The next counted 51,826,688 bytes across 1,665 files. That interval measured
+37.86 MB/hour of spool growth and projected 214.95 hours to the 15% volume
+reserve at the recent rate. Around 01:16 UTC the canary had 3,063 successful
+on-time polls across 3,072 recorded slots, with nine offline gaps, no late
+starts and no pending recovery ranges. [Live spool and health samples](evidence/2026-11-15-spool-monitoring.json)
+
+The archive uses a 14-day dry-run age for operational health objects. Railway
+stdout/stderr follows its plan policy of seven days on Hobby and 30 days on
+Pro. The service plan is unrecorded and an exact 14-day provider log expiry
+is unconfigured. [Retention runbook](runbooks.md#decide-when-to-expand-or-change-retention)
 
 Still time-dependent or deliberately disabled:
 

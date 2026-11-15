@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, Utc};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -18,6 +18,8 @@ use crate::model::{Capture, sha256};
 mod crash_tests;
 
 const JOURNAL_SCHEMA_VERSION: i64 = 1;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+const WAL_LOCK_POLL: Duration = Duration::from_millis(50);
 const MAX_GC_BATCH: usize = 128;
 const MAX_GC_QUEUE: i64 = 100_000;
 const MINUTE_MS: i64 = 60_000;
@@ -73,12 +75,52 @@ pub struct Journal {
     crash_boundary: Option<crash_tests::Boundary>,
 }
 
+fn enable_wal(db: &Connection, wait: Duration) -> Result<()> {
+    let started = Instant::now();
+    db.busy_timeout(WAL_LOCK_POLL)
+        .context("configure SQLite WAL bootstrap lock wait")?;
+    loop {
+        let mode = (|| {
+            let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            if mode == "wal" {
+                return Ok(mode);
+            }
+            db.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
+        })();
+        match mode {
+            Ok(mode) => {
+                ensure!(
+                    mode == "wal",
+                    "SQLite retained {mode} journal mode instead of WAL"
+                );
+                break;
+            }
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                // Changing modes can fail immediately if another opener holds a
+                // rollback-mode lock. Reread the mode in case that process won.
+                let remaining = wait.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(error)
+                        .context("establish SQLite WAL mode before the startup deadline");
+                }
+                std::thread::sleep(WAL_LOCK_POLL.min(remaining));
+            }
+            Err(error) => return Err(error).context("establish SQLite WAL mode"),
+        }
+    }
+    db.busy_timeout(BUSY_TIMEOUT)
+        .context("configure archive journal transaction lock wait")?;
+    Ok(())
+}
+
 fn initialize_schema(db: &mut Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version == JOURNAL_SCHEMA_VERSION {
         return Ok(());
     }
-    let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let transaction = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin archive journal schema migration")?;
     let version: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
         version == 0 || version == JOURNAL_SCHEMA_VERSION,
@@ -170,13 +212,10 @@ impl Journal {
         create_directory(&spool)?;
         let mut db =
             Connection::open(data_dir.join("archive.sqlite")).context("open archive journal")?;
-        db.busy_timeout(Duration::from_secs(10))?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        if mode != "wal" {
-            db.pragma_update(None, "journal_mode", "WAL")?;
-        }
-        initialize_schema(&mut db)?;
+        enable_wal(&db, BUSY_TIMEOUT)?;
+        db.pragma_update(None, "synchronous", "FULL")
+            .context("configure full durability for archive journal")?;
+        initialize_schema(&mut db).context("prepare archive journal schema")?;
         sync_directory(data_dir)?;
         Ok(Self {
             db,
@@ -255,19 +294,31 @@ impl Journal {
     }
 
     pub(crate) fn recover_pending(&mut self, recovered_at: i64) -> Result<()> {
-        let transaction = self.db.transaction()?;
+        // Reserve the writer before reading pending attempts. A deferred read
+        // upgraded to a write can return SQLITE_BUSY without honoring the timeout.
+        let transaction = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("begin pending-attempt recovery transaction")?;
         let records = {
-            let mut statement = transaction.prepare("SELECT record FROM pending_attempts")?;
+            let mut statement = transaction
+                .prepare("SELECT record FROM pending_attempts")
+                .context("prepare pending-attempt recovery query")?;
             let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("read pending attempts for recovery")?
         };
         for record in &records {
             let mut capture = decode_capture(record)?;
             capture.completed_at = recovered_at;
             capture.error_category = Some("interrupted".to_owned());
-            insert_capture(&transaction, &capture)?;
+            insert_capture(&transaction, &capture).context("record interrupted attempt")?;
         }
-        transaction.execute("DELETE FROM pending_attempts", [])?;
+        if !records.is_empty() {
+            transaction
+                .execute("DELETE FROM pending_attempts", [])
+                .context("clear recovered attempts")?;
+        }
         transaction
             .commit()
             .context("commit interrupted attempts")?;
@@ -1107,7 +1158,28 @@ pub(crate) fn sync_directory(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::sync::{Barrier, mpsc};
+    use std::thread;
+
     use super::*;
+
+    thread_local! {
+        static RECOVERY_WAITING: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    }
+
+    fn notify_recovery_busy(retries: i32) -> bool {
+        RECOVERY_WAITING.with(|sender| {
+            if let Some(sender) = sender.borrow_mut().take() {
+                let _ = sender.send(());
+            }
+        });
+        if retries >= 400 {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+        true
+    }
 
     pub(super) fn capture(scheduled_at: i64, payload: Option<&[u8]>) -> Capture {
         Capture {
@@ -1246,6 +1318,118 @@ mod tests {
         assert_eq!(recovered.completed_at, 2_000);
         assert_eq!(recovered.error_category.as_deref(), Some("interrupted"));
         assert_eq!(recovered.started_at, None);
+    }
+
+    #[test]
+    fn startup_recovery_waits_for_maintenance_writer_before_reading_pending_attempts() -> Result<()>
+    {
+        let data = tempfile::tempdir()?;
+        let mut collector = Journal::open(data.path())?;
+        let mut pending = capture(1_000, None);
+        pending.started_at = None;
+        pending.outcome = "failed".to_owned();
+        pending.validation_status = "not_attempted".to_owned();
+        collector.reserve_attempt(&pending)?;
+
+        let mut maintenance = Journal::open(data.path())?;
+        let write = maintenance
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_state(&write, "monitoring.sample", "started")?;
+
+        let (waiting, notified) = mpsc::channel();
+        let recovery = thread::spawn(move || -> Result<()> {
+            RECOVERY_WAITING.with(|sender| sender.replace(Some(waiting)));
+            collector.db.busy_handler(Some(notify_recovery_busy))?;
+            collector.recover_pending(2_000)?;
+            collector.recover_pending(3_000)?;
+            Ok(())
+        });
+
+        // A deferred read-to-write upgrade returns SQLite code 5 without
+        // calling the handler. An immediate transaction waits for this writer.
+        let blocked = notified.recv_timeout(Duration::from_secs(3));
+        let committed = write.commit();
+        let reconciled = recovery.join().expect("recovery thread panicked");
+        blocked.context("startup recovery never waited for the existing SQLite writer")?;
+        committed?;
+        reconciled?;
+        assert_eq!(
+            maintenance.get_state("monitoring.sample")?.as_deref(),
+            Some("started")
+        );
+        let rows = maintenance.captures_after(0, 2)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.attempt_id, pending.attempt_id);
+        assert_eq!(rows[0].1.error_category.as_deref(), Some("interrupted"));
+        assert_eq!(rows[0].1.completed_at, 2_000);
+        Ok(())
+    }
+
+    #[test]
+    fn wal_bootstrap_wait_is_bounded_under_a_legacy_write_lock() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let path = data.path().join("archive.sqlite");
+        let mut legacy = Connection::open(&path)?;
+        legacy.execute_batch("CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+        let writer = legacy.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_state(&writer, "legacy", "preserve")?;
+        let contender = Connection::open(&path)?;
+        let wait = Duration::from_millis(100);
+        let started = Instant::now();
+        let error = enable_wal(&contender, wait).expect_err("WAL transition cannot proceed yet");
+        assert!(started.elapsed() >= wait);
+        assert!(
+            error
+                .to_string()
+                .contains("SQLite WAL mode before the startup deadline")
+        );
+        writer.commit()?;
+        drop(contender);
+        drop(legacy);
+
+        let journal = Journal::open(data.path())?;
+        assert_eq!(journal.get_state("legacy")?.as_deref(), Some("preserve"));
+        let mode: String = journal
+            .db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        assert_eq!(mode, "wal");
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_first_opens_share_the_wal_journal() -> Result<()> {
+        const OPENERS: usize = 8;
+        let data = tempfile::tempdir()?;
+        let barrier = Barrier::new(OPENERS);
+        thread::scope(|scope| -> Result<()> {
+            let mut openers = Vec::new();
+            for index in 0..OPENERS {
+                let path = data.path();
+                let gate = &barrier;
+                openers.push(scope.spawn(move || -> Result<()> {
+                    gate.wait();
+                    let journal = Journal::open(path)?;
+                    journal.set_state(&format!("opener.{index}"), "ready")
+                }));
+            }
+            for opener in openers {
+                opener.join().expect("journal opener panicked")?;
+            }
+            Ok(())
+        })?;
+        let journal = Journal::open(data.path())?;
+        for index in 0..OPENERS {
+            assert_eq!(
+                journal.get_state(&format!("opener.{index}"))?.as_deref(),
+                Some("ready")
+            );
+        }
+        let mode: String = journal
+            .db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        assert_eq!(mode, "wal");
+        Ok(())
     }
 
     #[test]

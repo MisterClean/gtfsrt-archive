@@ -178,6 +178,12 @@ on all of the following.
   approved objects. The collection service uses its own credentials.
 
 Static versions and committed historical archives have indefinite retention.
+The 14-day rule refers to archived operational health objects. Railway's captured
+stdout/stderr follows its plan policy: seven days on Hobby and 30 days on Pro.
+An exact 14-day platform log expiry has not been configured. Daily archive
+reports remain in B2 independently of that provider log window.
+[Railway log retention](https://docs.railway.com/observability/logs)
+
 The worker automatically evicts closed-day local rows and cache files after full
 committed coverage, matching upload receipts, raw/Parquet restore evidence and a
 fresh remote checksum check. `cache-prune` runs the same procedure manually while
