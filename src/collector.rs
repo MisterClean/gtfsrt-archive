@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -30,6 +30,8 @@ const MAX_START_DELAY_MS: i64 = 5_000;
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
 const RATE_LIMIT_BACKOFF_MS: i64 = 60_000;
 const GAP_BATCH_SIZE: usize = 512;
+const RECOVERY_BATCH_SIZE: usize = 64;
+const RECOVERY_BATCH_MARGIN_BYTES: u64 = 256 * 1024;
 const MIN_JOURNAL_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 
 type SharedJournal = Arc<CollectorJournal>;
@@ -105,6 +107,11 @@ pub async fn collect(
     let spool_capacity = with_journal(&journal, |journal| journal.spool_capacity()).await?;
     let minimum_free_bytes = minimum_spool_space(spool_capacity, max_response_bytes, max_in_flight);
     let mut tasks = JoinSet::new();
+    tasks.spawn(run_recovery(
+        Arc::clone(&journal),
+        cancellation.clone(),
+        minimum_free_bytes,
+    ));
     for endpoint in endpoints {
         let runtime = Runtime {
             boot_at,
@@ -160,6 +167,7 @@ fn client(config: &CollectorConfig) -> Result<Client> {
         .context("build collector HTTP client")
 }
 
+#[derive(Clone)]
 struct Endpoint {
     agency_id: String,
     feed_id: String,
@@ -288,31 +296,7 @@ impl ConditionalSnapshot {
 
 impl Endpoint {
     fn pending_capture(&self, slot: i64) -> Capture {
-        Capture {
-            attempt_id: Uuid::new_v4().to_string(),
-            agency_id: self.agency_id.clone(),
-            feed_id: self.feed_id.clone(),
-            config_version: self.config_version.to_string(),
-            scheduled_at: slot,
-            started_at: None,
-            completed_at: now_ms(),
-            outcome: "failed".to_owned(),
-            http_status: None,
-            error_category: None,
-            validation_status: "not_attempted".to_owned(),
-            feed_timestamp: None,
-            gtfs_rt_version: None,
-            incrementality: None,
-            etag: None,
-            last_modified: None,
-            content_type: None,
-            content_encoding: None,
-            payload_length: None,
-            payload_sha256: None,
-            entity_count: None,
-            collector_version: env!("CARGO_PKG_VERSION").to_owned(),
-            schema_version: SCHEMA_VERSION,
-        }
+        pending_capture(&self.agency_id, &self.feed_id, &self.config_version, slot)
     }
 
     fn gap(&self, slot: i64, category: &str) -> Capture {
@@ -332,6 +316,34 @@ impl Endpoint {
     }
 }
 
+fn pending_capture(agency: &str, feed: &str, version: &str, slot: i64) -> Capture {
+    Capture {
+        attempt_id: Uuid::new_v4().to_string(),
+        agency_id: agency.to_owned(),
+        feed_id: feed.to_owned(),
+        config_version: version.to_owned(),
+        scheduled_at: slot,
+        started_at: None,
+        completed_at: now_ms(),
+        outcome: "failed".to_owned(),
+        http_status: None,
+        error_category: None,
+        validation_status: "not_attempted".to_owned(),
+        feed_timestamp: None,
+        gtfs_rt_version: None,
+        incrementality: None,
+        etag: None,
+        last_modified: None,
+        content_type: None,
+        content_encoding: None,
+        payload_length: None,
+        payload_sha256: None,
+        entity_count: None,
+        collector_version: env!("CARGO_PKG_VERSION").to_owned(),
+        schema_version: SCHEMA_VERSION,
+    }
+}
+
 fn mark_gap(capture: &mut Capture, category: &str) {
     capture.completed_at = now_ms();
     capture.outcome = "skipped".to_owned();
@@ -341,12 +353,12 @@ fn mark_gap(capture: &mut Capture, category: &str) {
 async fn run_endpoint(endpoint: &Endpoint, runtime: &Runtime) -> Result<()> {
     let origin_key = format!("collector.origin.{}", endpoint.feed_id);
     let progress_key = format!("collector.progress.{}", endpoint.feed_id);
-    let (last, origin, mut progress) = with_journal(&runtime.journal, {
-        let feed_id = endpoint.feed_id.clone();
+    let (mut slot, mut progress) = with_journal(&runtime.journal, {
+        let endpoint = endpoint.clone();
         let boot_at = runtime.boot_at;
         let progress_key = progress_key.clone();
         move |journal| {
-            let last = journal.last_scheduled(&feed_id)?;
+            let last = journal.last_scheduled(&endpoint.feed_id)?;
             let origin = match journal.get_state(&origin_key)? {
                 Some(value) => value.parse().context("invalid collector schedule origin")?,
                 None => {
@@ -360,7 +372,8 @@ async fn run_endpoint(endpoint: &Endpoint, runtime: &Runtime) -> Result<()> {
                 }
                 None => Progress::default(),
             };
-            Ok((last, origin, progress))
+            let first_live = plan_recovery(journal, &endpoint, last, origin, boot_at)?;
+            Ok((first_live, progress))
         }
     })
     .await?;
@@ -372,18 +385,15 @@ async fn run_endpoint(endpoint: &Endpoint, runtime: &Runtime) -> Result<()> {
     {
         progress.snapshot = None;
     }
-    let mut slot =
-        endpoint.first_slot_at_or_after(last.map_or(origin, |time| time.saturating_add(1)));
-
     loop {
         if runtime.cancellation.is_cancelled() {
             return Ok(());
         }
         let now = now_ms();
-        let (gap_batch, next) = due_gaps(endpoint, &progress, slot, runtime.boot_at, now);
+        let (gap_batch, next) = due_gaps(endpoint, &progress, slot, now);
         if !gap_batch.is_empty() {
             with_journal(&runtime.journal, move |journal| {
-                journal.commit_gaps(&gap_batch)
+                journal.commit_gaps(&gap_batch, None)
             })
             .await?;
             slot = next;
@@ -500,18 +510,157 @@ fn next_slot(endpoint: &Endpoint, slot: i64) -> Result<i64> {
         .context("feed schedule exceeds supported range")
 }
 
+#[derive(Deserialize, Serialize)]
+struct RecoveryRange {
+    agency_id: String,
+    feed_id: String,
+    config_version: String,
+    interval_ms: i64,
+    next_at: i64,
+    end_at: i64,
+}
+
+fn decode_recovery(encoded: &str) -> Result<VecDeque<RecoveryRange>> {
+    let ranges: VecDeque<RecoveryRange> =
+        serde_json::from_str(encoded).context("decode outstanding offline slots")?;
+    ensure!(
+        ranges
+            .iter()
+            .all(|range| range.interval_ms > 0 && range.next_at < range.end_at),
+        "invalid offline recovery range"
+    );
+    Ok(ranges)
+}
+
+fn plan_recovery(
+    journal: &Journal,
+    endpoint: &Endpoint,
+    last: Option<i64>,
+    origin: i64,
+    boot_at: i64,
+) -> Result<i64> {
+    let key = format!("collector.recovery.{}", endpoint.feed_id);
+    let mut ranges = match journal.get_state(&key)? {
+        Some(encoded) => decode_recovery(&encoded)?,
+        None => VecDeque::new(),
+    };
+    let last_slot_end = last.map_or(origin, |time| time.saturating_add(1));
+    let planned_until = ranges
+        .back()
+        .map_or(last_slot_end, |range| range.end_at.max(last_slot_end));
+    let first_unaccounted = endpoint.first_slot_at_or_after(planned_until);
+    if first_unaccounted < boot_at {
+        if let Some(previous) = ranges.back_mut().filter(|range| {
+            range.interval_ms == endpoint.interval_ms
+                && range.agency_id == endpoint.agency_id
+                && range.config_version == *endpoint.config_version
+                && endpoint.first_slot_at_or_after(range.end_at) == first_unaccounted
+        }) {
+            previous.end_at = boot_at;
+        } else {
+            ranges.push_back(RecoveryRange {
+                agency_id: endpoint.agency_id.clone(),
+                feed_id: endpoint.feed_id.clone(),
+                config_version: endpoint.config_version.to_string(),
+                interval_ms: endpoint.interval_ms,
+                next_at: first_unaccounted,
+                end_at: boot_at,
+            });
+        }
+        // Persist the historical interval before a live capture can advance
+        // this feed's schedule watermark beyond those slots.
+        journal.set_state(&key, &serde_json::to_string(&ranges)?)?;
+    }
+    Ok(endpoint.first_slot_at_or_after(boot_at.max(planned_until)))
+}
+
+enum RecoveryStep {
+    Idle,
+    DiskPressure,
+    Committed(String),
+}
+
+fn recover_gap_batch(
+    journal: &mut Journal,
+    after: &str,
+    minimum_free: u64,
+) -> Result<RecoveryStep> {
+    let (key, encoded) = match journal.next_recovery_state(after)? {
+        Some(next) => next,
+        None if !after.is_empty() => match journal.next_recovery_state("")? {
+            Some(first) => first,
+            None => return Ok(RecoveryStep::Idle),
+        },
+        None => return Ok(RecoveryStep::Idle),
+    };
+    if journal.spool_available()? < minimum_free {
+        return Ok(RecoveryStep::DiskPressure);
+    }
+    let mut ranges = decode_recovery(&encoded)?;
+    let range = ranges
+        .front_mut()
+        .context("missing queued offline interval")?;
+    let mut captures = Vec::with_capacity(RECOVERY_BATCH_SIZE);
+    while range.next_at < range.end_at && captures.len() < RECOVERY_BATCH_SIZE {
+        let mut capture = pending_capture(
+            &range.agency_id,
+            &range.feed_id,
+            &range.config_version,
+            range.next_at,
+        );
+        mark_gap(&mut capture, "offline");
+        captures.push(capture);
+        range.next_at = range
+            .next_at
+            .checked_add(range.interval_ms)
+            .context("offline schedule overflow")?;
+    }
+    if range.next_at >= range.end_at {
+        ranges.pop_front();
+    }
+    let encoded = serde_json::to_string(&ranges)?;
+    journal.commit_gaps(&captures, Some((&key, &encoded)))?;
+    Ok(RecoveryStep::Committed(key))
+}
+
+async fn run_recovery(
+    journal: SharedJournal,
+    cancellation: CancellationToken,
+    minimum_free: u64,
+) -> Result<()> {
+    let mut after = String::new();
+    let minimum_free = minimum_free.saturating_add(RECOVERY_BATCH_MARGIN_BYTES);
+    while !cancellation.is_cancelled() {
+        let cursor = after.clone();
+        let step = with_journal(&journal, move |journal| {
+            recover_gap_batch(journal, &cursor, minimum_free)
+        })
+        .await?;
+        let delay = match step {
+            RecoveryStep::Idle => Duration::from_secs(1),
+            RecoveryStep::DiskPressure => Duration::from_secs(5),
+            RecoveryStep::Committed(key) => {
+                after = key;
+                Duration::from_millis(50)
+            }
+        };
+        tokio::select! {
+            _ = cancellation.cancelled() => break,
+            _ = sleep(delay) => {}
+        }
+    }
+    Ok(())
+}
+
 fn due_gaps(
     endpoint: &Endpoint,
     progress: &Progress,
     mut slot: i64,
-    boot_at: i64,
     now: i64,
 ) -> (Vec<Capture>, i64) {
     let mut captures = Vec::new();
     while slot <= now && captures.len() < GAP_BATCH_SIZE {
-        let category = if slot < boot_at {
-            "offline"
-        } else if progress.retry_at.is_some_and(|retry_at| slot < retry_at) {
+        let category = if progress.retry_at.is_some_and(|retry_at| slot < retry_at) {
             "backoff"
         } else if now > slot.saturating_add(endpoint.max_delay_ms()) {
             "scheduler_delay"
@@ -917,14 +1066,21 @@ mod tests {
     }
 
     #[test]
-    fn schedule_stays_utc_anchored_and_records_offline_slots() {
+    fn schedule_stays_utc_anchored_and_records_offline_slots() -> Result<()> {
         let endpoint = endpoint();
         let first = endpoint.first_slot_at_or_after(3_000);
         assert_eq!(first, 32_500);
         assert_eq!(endpoint.first_slot_at_or_after(first), first);
         assert_eq!(endpoint.first_slot_at_or_after(0), 2_500);
         let boot = 95_000;
-        let (gaps, next) = due_gaps(&endpoint, &Progress::default(), first, boot, boot);
+        let dir = tempfile::tempdir()?;
+        let mut journal = Journal::open(dir.path())?;
+        let next = plan_recovery(&journal, &endpoint, None, 3_000, boot)?;
+        assert!(matches!(
+            recover_gap_batch(&mut journal, "", 0)?,
+            RecoveryStep::Committed(_)
+        ));
+        let gaps = journal.captures(0, boot)?;
         assert_eq!(
             gaps.iter().map(|gap| gap.scheduled_at).collect::<Vec<_>>(),
             [32_500, 62_500, 92_500]
@@ -933,6 +1089,68 @@ mod tests {
             gap.error_category.as_deref() == Some("offline") && gap.started_at.is_none()
         }));
         assert_eq!(next, 122_500);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_day_recovery_defers_on_disk_pressure_and_keeps_cursor_across_live_restarts()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut journal = Journal::open(dir.path())?;
+        let endpoint = endpoint();
+        let boot = 7 * 86_400_000;
+        let first_live = plan_recovery(&journal, &endpoint, None, 0, boot)?;
+        assert_eq!(first_live, boot + 2_500);
+        assert!(journal.offline_recovery_pending(0, boot)?);
+        assert_eq!(journal.latest_sequence()?, 0);
+        journal.commit(&endpoint.gap(first_live, "scheduler_delay"), None)?;
+
+        assert!(matches!(
+            recover_gap_batch(&mut journal, "", u64::MAX)?,
+            RecoveryStep::DiskPressure
+        ));
+        assert_eq!(journal.latest_sequence()?, 1);
+        assert!(matches!(
+            recover_gap_batch(&mut journal, "", 0)?,
+            RecoveryStep::Committed(_)
+        ));
+        assert_eq!(journal.latest_sequence()?, 1 + RECOVERY_BATCH_SIZE as i64);
+        drop(journal);
+
+        let mut reopened = Journal::open(dir.path())?;
+        let later_boot = boot + 70_000;
+        let last = reopened.last_scheduled(&endpoint.feed_id)?;
+        assert_eq!(last, Some(first_live));
+        let resumed_live = plan_recovery(&reopened, &endpoint, last, 0, later_boot)?;
+        assert_eq!(resumed_live, boot + 92_500);
+        let key = format!("collector.recovery.{}", endpoint.feed_id);
+        let ranges = decode_recovery(
+            &reopened
+                .get_state(&key)?
+                .context("missing durable recovery state")?,
+        )?;
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(
+            ranges[0].next_at,
+            2_500 + RECOVERY_BATCH_SIZE as i64 * endpoint.interval_ms
+        );
+        assert_eq!(ranges[0].end_at, boot);
+        assert_eq!(ranges[1].next_at, first_live + endpoint.interval_ms);
+        assert_eq!(ranges[1].end_at, later_boot);
+        assert!(matches!(
+            recover_gap_batch(&mut reopened, "", 0)?,
+            RecoveryStep::Committed(_)
+        ));
+        let history = reopened.captures(0, boot)?;
+        assert_eq!(history.len(), 2 * RECOVERY_BATCH_SIZE);
+        assert!(history.iter().enumerate().all(|(index, capture)| {
+            capture.scheduled_at == 2_500 + index as i64 * endpoint.interval_ms
+                && capture.started_at.is_none()
+                && capture.error_category.as_deref() == Some("offline")
+        }));
+        assert!(reopened.offline_recovery_pending(0, boot)?);
+        assert!(!reopened.offline_recovery_pending(later_boot, later_boot + 1)?);
+        Ok(())
     }
 
     #[test]
@@ -981,7 +1199,7 @@ mod tests {
             retry_at,
             ..Progress::default()
         };
-        let (gaps, next) = due_gaps(&endpoint, &progress, 32_500, 0, 62_500);
+        let (gaps, next) = due_gaps(&endpoint, &progress, 32_500, 62_500);
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].scheduled_at, 32_500);
         assert_eq!(gaps[0].error_category.as_deref(), Some("backoff"));

@@ -1,0 +1,485 @@
+{
+  "schema_version": 1,
+  "observed_at": "2026-11-15T00:20:50Z",
+  "deployment_id": "c208db44-3a31-4a34-979e-9b1e1ba06ce1",
+  "source_commit": "695c5c6340012490152d36fbf38b6383d7b6d8d1",
+  "source": "Railway runtime logs fetched via authenticated Railway API",
+  "scope": "12 endpoints in four-agency canary; partial UTC day beginning 2026-11-14T23:07:52Z",
+  "results": {
+    "closed_day": "2026-11-14",
+    "committed_agency_partitions": 4,
+    "compaction_elapsed_seconds": 9.860402497,
+    "remote_raw_and_parquet_replay": "passed with exact SHA-256 byte replay",
+    "cache_eviction": {
+      "partitions": 4,
+      "captures": 1250,
+      "files": 196,
+      "bytes": 67356599,
+      "spool_objects": 1143
+    },
+    "health_after_eviction": {
+      "attempts_last_24h": 1459,
+      "captures": 1459,
+      "disk_free_bytes": 9667960832,
+      "disk_total_bytes": 9741467648,
+      "disk_used_fraction": 0.00754576401175977,
+      "empty_feeds_last_24h": 122,
+      "feeds": {
+        "indygo-alerts": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701315380,
+            "entity_count": 6,
+            "feed_timestamp": 1794701301,
+            "scheduled_at": 1794701315057,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "indygo-tu": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701306100,
+            "entity_count": 213,
+            "feed_timestamp": 1794701303,
+            "scheduled_at": 1794701306084,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "indygo-vp": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701296758,
+            "entity_count": 84,
+            "feed_timestamp": 1794701296,
+            "scheduled_at": 1794701296748,
+            "vehicle_timestamps": {
+              "count": 84,
+              "newest": 1794701296,
+              "oldest": 1794701269
+            }
+          },
+          "retry_at": null
+        },
+        "mbta-alerts": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701308943,
+            "entity_count": 115,
+            "feed_timestamp": 1794701251,
+            "scheduled_at": 1794701308875,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "mbta-tu": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701301730,
+            "entity_count": 938,
+            "feed_timestamp": 1794701299,
+            "scheduled_at": 1794701301703,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "mbta-vp": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701315386,
+            "entity_count": 452,
+            "feed_timestamp": 1794701313,
+            "scheduled_at": 1794701315179,
+            "vehicle_timestamps": {
+              "count": 452,
+              "newest": 1794701312,
+              "oldest": 1794699677
+            }
+          },
+          "retry_at": null
+        },
+        "ripta-alerts": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701316372,
+            "entity_count": 0,
+            "feed_timestamp": 1794701299,
+            "scheduled_at": 1794701316356,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "ripta-tu": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701319963,
+            "entity_count": 106,
+            "feed_timestamp": 1794701299,
+            "scheduled_at": 1794701319940,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "ripta-vp": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701317025,
+            "entity_count": 66,
+            "feed_timestamp": 1794701299,
+            "scheduled_at": 1794701317007,
+            "vehicle_timestamps": {
+              "count": 66,
+              "newest": 1794701286,
+              "oldest": 1794701227
+            }
+          },
+          "retry_at": null
+        },
+        "santa-cruz-alerts": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701298437,
+            "entity_count": 2,
+            "feed_timestamp": 1794701289,
+            "scheduled_at": 1794701298256,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "santa-cruz-tu": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701302014,
+            "entity_count": 117,
+            "feed_timestamp": 1794701289,
+            "scheduled_at": 1794701301952,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "santa-cruz-vp": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701293041,
+            "entity_count": 58,
+            "feed_timestamp": 1794701289,
+            "scheduled_at": 1794701292803,
+            "vehicle_timestamps": {
+              "count": 58,
+              "newest": 1794701287,
+              "oldest": 1794700838
+            }
+          },
+          "retry_at": null
+        }
+      },
+      "gap_categories_last_24h": {
+        "offline": 2
+      },
+      "last_scheduled_at": 1794701319940,
+      "metrics_window_start_ms": 1794614880000,
+      "observed_payload_bytes_last_24h": 161730984,
+      "oldest_unuploaded_age_seconds": 299,
+      "on_time_fraction_all_recorded_slots": 0.9986291980808774,
+      "on_time_starts_last_24h": 1457,
+      "outcomes_last_24h": {
+        "skipped": 2,
+        "success": 1457
+      },
+      "raw_deletion_enabled": false,
+      "remote_configured": true,
+      "request_starts_last_24h": 1457,
+      "starts_over_5s_late_last_24h": 0,
+      "timestamp": "2026-11-15T00:08:42.734488038Z",
+      "upload_backlog_warning": false,
+      "uploaded_bytes_total": 106281261
+    },
+    "latest_health": {
+      "attempts_last_24h": 1699,
+      "captures": 1699,
+      "disk_free_bytes": 9658015744,
+      "disk_total_bytes": 9741467648,
+      "disk_used_fraction": 0.008566666442415771,
+      "empty_feeds_last_24h": 142,
+      "feeds": {
+        "indygo-alerts": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701915065,
+            "entity_count": 6,
+            "feed_timestamp": 1794701901,
+            "scheduled_at": 1794701915057,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "indygo-tu": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701906101,
+            "entity_count": 205,
+            "feed_timestamp": 1794701903,
+            "scheduled_at": 1794701906084,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "indygo-vp": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701896757,
+            "entity_count": 83,
+            "feed_timestamp": 1794701896,
+            "scheduled_at": 1794701896748,
+            "vehicle_timestamps": {
+              "count": 83,
+              "newest": 1794701895,
+              "oldest": 1794701872
+            }
+          },
+          "retry_at": null
+        },
+        "mbta-alerts": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701908985,
+            "entity_count": 118,
+            "feed_timestamp": 1794701851,
+            "scheduled_at": 1794701908875,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "mbta-tu": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701901722,
+            "entity_count": 914,
+            "feed_timestamp": 1794701899,
+            "scheduled_at": 1794701901703,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "mbta-vp": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701915190,
+            "entity_count": 444,
+            "feed_timestamp": 1794701913,
+            "scheduled_at": 1794701915179,
+            "vehicle_timestamps": {
+              "count": 444,
+              "newest": 1794701912,
+              "oldest": 1794700085
+            }
+          },
+          "retry_at": null
+        },
+        "ripta-alerts": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701916376,
+            "entity_count": 0,
+            "feed_timestamp": 1794701910,
+            "scheduled_at": 1794701916356,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "ripta-tu": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701919968,
+            "entity_count": 99,
+            "feed_timestamp": 1794701910,
+            "scheduled_at": 1794701919940,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "ripta-vp": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701917028,
+            "entity_count": 63,
+            "feed_timestamp": 1794701910,
+            "scheduled_at": 1794701917007,
+            "vehicle_timestamps": {
+              "count": 63,
+              "newest": 1794701900,
+              "oldest": 1794701821
+            }
+          },
+          "retry_at": null
+        },
+        "santa-cruz-alerts": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701898280,
+            "entity_count": 2,
+            "feed_timestamp": 1794701889,
+            "scheduled_at": 1794701898256,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "santa-cruz-tu": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701901978,
+            "entity_count": 118,
+            "feed_timestamp": 1794701889,
+            "scheduled_at": 1794701901952,
+            "vehicle_timestamps": null
+          },
+          "retry_at": null
+        },
+        "santa-cruz-vp": {
+          "consecutive_failures": 0,
+          "last_valid": {
+            "completed_at": 1794701892830,
+            "entity_count": 54,
+            "feed_timestamp": 1794701889,
+            "scheduled_at": 1794701892803,
+            "vehicle_timestamps": {
+              "count": 54,
+              "newest": 1794701883,
+              "oldest": 1794701547
+            }
+          },
+          "retry_at": null
+        }
+      },
+      "gap_categories_last_24h": {
+        "offline": 2
+      },
+      "last_scheduled_at": 1794701919940,
+      "metrics_window_start_ms": 1794615480000,
+      "observed_payload_bytes_last_24h": 187319643,
+      "oldest_unuploaded_age_seconds": 299,
+      "on_time_fraction_all_recorded_slots": 0.9988228369629194,
+      "on_time_starts_last_24h": 1697,
+      "outcomes_last_24h": {
+        "skipped": 2,
+        "success": 1697
+      },
+      "raw_deletion_enabled": false,
+      "remote_configured": true,
+      "request_starts_last_24h": 1697,
+      "starts_over_5s_late_last_24h": 0,
+      "timestamp": "2026-11-15T00:18:42.671983857Z",
+      "upload_backlog_warning": false,
+      "uploaded_bytes_total": 109128452
+    },
+    "limitation": "This is a partial-day canary. It does not establish 24-hour availability, seven-day all-agency cost, or controlled storage-outage resilience."
+  },
+  "events": [
+    {
+      "recorded_at": "2026-11-15T00:03:33.771710543Z",
+      "message": "remote restore audit passed",
+      "report": {
+        "schema_version": 1,
+        "date": "2026-11-15",
+        "completed_at": "2026-11-15T00:03:32.495566641Z",
+        "raw_manifest_key": "manifests/raw/v1/00000000000000001208-00000000000000001327-47f21379f126683b494835345704f219077eb4e2da726dca23b3381129bf3a2a.json.zst",
+        "raw_manifest_sha256": "47f21379f126683b494835345704f219077eb4e2da726dca23b3381129bf3a2a",
+        "raw_samples": [
+          {
+            "attempt_id": "fb3b4409-b764-4c10-9f9a-074f1dfea094",
+            "feed_id": "ripta-alerts",
+            "pack_key": "raw/v1/feed=ripta-alerts/date=2026-11-14/f15f7b89fd99d2e7bb1012a37c199f4896fee8489c59146eb89597eac401d2b4.gtfr.zst",
+            "pack_sha256": "f15f7b89fd99d2e7bb1012a37c199f4896fee8489c59146eb89597eac401d2b4",
+            "payload_sha256": "058eafd1c8cd5edc57d8be11d05f3c56e6e12c80193dfeb90e6cb389eb33521f",
+            "payload_bytes": 15,
+            "valid_capture": true,
+            "protobuf_valid": true,
+            "entity_count": 0
+          },
+          {
+            "attempt_id": "6c2ba3d9-e5ab-4c8e-a3ab-def780fb780d",
+            "feed_id": "santa-cruz-vp",
+            "pack_key": "raw/v1/feed=santa-cruz-vp/date=2026-11-14/6a441bfd6405825119e995306fc70fe3aae2c21e170cd000f99cbd26ca3af92a.gtfr.zst",
+            "pack_sha256": "6a441bfd6405825119e995306fc70fe3aae2c21e170cd000f99cbd26ca3af92a",
+            "payload_sha256": "2eeb5749188e5bff81412079ec455efbebb649435fb8afa750b3904668a7104f",
+            "payload_bytes": 3316,
+            "valid_capture": true,
+            "protobuf_valid": true,
+            "entity_count": 55
+          }
+        ],
+        "parquet": {
+          "status": "no_committed_manifest"
+        }
+      }
+    },
+    {
+      "recorded_at": "2026-11-15T00:03:42.458701350Z",
+      "message": "daily Parquet committed locally",
+      "date": "2026-11-14",
+      "count": 4,
+      "elapsed_seconds": 9.860402497
+    },
+    {
+      "recorded_at": "2026-11-15T00:04:23.139976556Z",
+      "message": "Encountered transport error of kind Timeout, backing off for 0.1 seconds, retry 1 of 10: HTTP error: error sending request"
+    },
+    {
+      "recorded_at": "2026-11-15T00:05:03.250982502Z",
+      "message": "remote restore audit passed",
+      "report": {
+        "schema_version": 1,
+        "date": "2026-11-15",
+        "completed_at": "2026-11-15T00:04:59.820169146Z",
+        "raw_manifest_key": "manifests/raw/v1/00000000000000001208-00000000000000001327-47f21379f126683b494835345704f219077eb4e2da726dca23b3381129bf3a2a.json.zst",
+        "raw_manifest_sha256": "47f21379f126683b494835345704f219077eb4e2da726dca23b3381129bf3a2a",
+        "raw_samples": [
+          {
+            "attempt_id": "fb3b4409-b764-4c10-9f9a-074f1dfea094",
+            "feed_id": "ripta-alerts",
+            "pack_key": "raw/v1/feed=ripta-alerts/date=2026-11-14/f15f7b89fd99d2e7bb1012a37c199f4896fee8489c59146eb89597eac401d2b4.gtfr.zst",
+            "pack_sha256": "f15f7b89fd99d2e7bb1012a37c199f4896fee8489c59146eb89597eac401d2b4",
+            "payload_sha256": "058eafd1c8cd5edc57d8be11d05f3c56e6e12c80193dfeb90e6cb389eb33521f",
+            "payload_bytes": 15,
+            "valid_capture": true,
+            "protobuf_valid": true,
+            "entity_count": 0
+          },
+          {
+            "attempt_id": "6c2ba3d9-e5ab-4c8e-a3ab-def780fb780d",
+            "feed_id": "santa-cruz-vp",
+            "pack_key": "raw/v1/feed=santa-cruz-vp/date=2026-11-14/6a441bfd6405825119e995306fc70fe3aae2c21e170cd000f99cbd26ca3af92a.gtfr.zst",
+            "pack_sha256": "6a441bfd6405825119e995306fc70fe3aae2c21e170cd000f99cbd26ca3af92a",
+            "payload_sha256": "2eeb5749188e5bff81412079ec455efbebb649435fb8afa750b3904668a7104f",
+            "payload_bytes": 3316,
+            "valid_capture": true,
+            "protobuf_valid": true,
+            "entity_count": 55
+          }
+        ],
+        "parquet": {
+          "status": "verified",
+          "manifest_key": "manifests/parquet/v1/agency=santa-cruz/date=2026-11-14/3e06a8854944f5c151100c1aa53c624df2f2dc002b97eb736c14eb6b48982b12.json",
+          "manifest_sha256": "9881c87b1b9f17b8ecd7ec439cd62c410761854d7e80f5563e89931261a7703c",
+          "attempt_id": "6187d613-9c24-43bc-9189-ba8fc0504073",
+          "payload_sha256": "255b237449015559510fa5b463846489c2434a19b4376b2c5215ec2a5531fb24",
+          "payload_bytes": 3020,
+          "verified_shards": 2
+        }
+      }
+    },
+    {
+      "recorded_at": "2026-11-15T00:05:43.206485555Z",
+      "message": "local cache maintenance complete",
+      "report": {
+        "evicted_partitions": 4,
+        "evicted_rows": 1250,
+        "evicted_files": 196,
+        "evicted_bytes": 67356599,
+        "spool_objects": 1143,
+        "remaining_work": true
+      }
+    }
+  ]
+}

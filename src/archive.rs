@@ -2,6 +2,7 @@
 
 mod benchmark;
 mod encode;
+mod live_benchmark;
 mod schema;
 mod verify;
 
@@ -24,8 +25,14 @@ use encode::{INPUT_BATCH_BYTES, INPUT_BATCH_ROWS, Input, Layout};
 use schema::{ColumnEncoding, Shard, Table, Tables};
 
 pub use benchmark::benchmark;
+pub use live_benchmark::{
+    benchmark_live, benchmark_live_range, benchmark_trial, prepare_benchmark_input,
+    prepare_snapshot_input,
+};
 pub(crate) use verify::sample_capture;
-pub use verify::{reconstruct, rehydrate_partition, validate};
+pub use verify::{
+    read_manifest_metadata, reconstruct, rehydrate_partition, validate, visit_snapshots,
+};
 
 const COMPRESSION_LEVEL: i32 = 3;
 const PAGE_ROWS: usize = 512;
@@ -826,6 +833,7 @@ mod tests {
                 sha256: hash.into(),
                 bytes,
                 verified_at: 1,
+                uploaded_at: None,
             };
             journal.set_state(
                 &format!("uploaded:{key}"),

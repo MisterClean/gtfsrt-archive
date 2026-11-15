@@ -58,6 +58,7 @@ pub struct RawRestoreSample {
 pub enum ParquetRestore {
     NoCommittedManifest,
     NoSampleWithValidCaptures,
+    NoSampleWithinDiskLimit,
     Verified {
         manifest_key: String,
         manifest_sha256: String,
@@ -79,9 +80,13 @@ struct AuditWork {
 }
 
 impl AuditWork {
+    fn has_space(&self, bytes: u64) -> Result<bool> {
+        Ok(fs2::available_space(&self.scratch)? >= self.reserve_bytes.saturating_add(bytes))
+    }
+
     fn check_space(&self, bytes: u64) -> Result<()> {
         ensure!(
-            fs2::available_space(&self.scratch)? >= self.reserve_bytes.saturating_add(bytes),
+            self.has_space(bytes)?,
             "disk pressure: restore audit paused to protect the 15% volume reserve"
         );
         Ok(())
@@ -571,6 +576,7 @@ async fn restore_parquet_sample(
     if work.parquet_receipts.is_empty() {
         return Ok(ParquetRestore::NoCommittedManifest);
     }
+    let mut exceeded_limit = false;
     for manifest_receipt in &work.parquet_receipts {
         let path = fetch_verified(store, work, manifest_receipt, MAX_MANIFEST_BYTES).await?;
         let manifest: ArchiveManifest =
@@ -600,11 +606,11 @@ async fn restore_parquet_sample(
             .iter()
             .try_fold(0_u64, |sum, file| sum.checked_add(file.bytes))
             .context("Parquet sample size overflow")?;
-        ensure!(
-            total <= MAX_PARQUET_SAMPLE_BYTES,
-            "Parquet sample exceeds audit disk limit"
-        );
-        work.check_space(total)?;
+        if total > MAX_PARQUET_SAMPLE_BYTES || !work.has_space(total)? {
+            exceeded_limit = true;
+            tokio::fs::remove_file(path).await?;
+            continue;
+        }
         for file in &files {
             let verified = dependency_receipt(work, &file.path, &file.sha256, file.bytes)?;
             fetch_verified(store, work, &verified, 256 * 1024 * 1024).await?;
@@ -637,7 +643,11 @@ async fn restore_parquet_sample(
             verified_shards: files.len(),
         });
     }
-    Ok(ParquetRestore::NoSampleWithValidCaptures)
+    Ok(if exceeded_limit {
+        ParquetRestore::NoSampleWithinDiskLimit
+    } else {
+        ParquetRestore::NoSampleWithValidCaptures
+    })
 }
 
 fn parquet_capture(data_dir: &Path, manifest: &ArchiveManifest) -> Result<Option<Capture>> {

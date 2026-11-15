@@ -36,21 +36,62 @@ They can include dates on which a particular trip has no service.
 
 ## Link schedule versions to observations
 
-Use the agency's published local service date, beginning with realtime
-`TripDescriptor.start_date` when available. Enumerate candidate archives for
-that agency using calendar bounds and retrieval provenance. Preserve candidates
-with unavailable calendar metadata for review. Treat a ZIP retrieved after the
-observation as weak temporal evidence.
+The static linkage report consumes one committed realtime Parquet generation
+for an agency and UTC capture date. It reads the manifest and the capture and
+snapshot-body shards locally. Keep those files in their archive-relative
+layout when restoring an evicted generation. Static ZIP versions and their
+metadata come from the same agency's `outbox/static/<agency>/versions`
+directory, including versions retrieved after the realtime observations.
 
-The Rust library's `static_gtfs::lookup_schedule` checks a single archived ZIP
-for the realtime trip ID, its service calendar on that date, and stop IDs from
-that trip's stop times. Calendar-date exceptions take precedence over ordinary
-weekday service. The result states whether the trip is active, inactive,
-missing, or its calendar is unknown, and returns unresolved stop IDs.
+The report uses the publisher's service date and explicit trip ID. A
+`TripDescriptor.start_date`, modified trip selector, duplicated trip property,
+or trip modification service date can provide that date. A missing or invalid
+date leaves the reference unresolved. The UTC capture date and timestamp
+provide collection provenance. Only the publisher date drives the static
+calendar lookup.
 
-Persist a link to a specific ZIP hash only when the available evidence resolves
-the version. Multiple compatible versions remain ambiguous. Preserve unresolved
-trip references, stop-only alerts, and realtime-only or modified trips as
-observed, and carry their unresolved status forward for review. Schedule
-selection is a separate analytical step and the collector archives realtime
-responses independently of it.
+The lookup checks a candidate's weekday schedule and applies
+`calendar_dates.txt` additions and removals. A stop ID and stop sequence
+supplied together must match the same scheduled stop. Sequence-only and
+ID-only references check their given fields. Replacement stops and assigned
+stops use the static stop inventory, with an additional original scheduled
+sequence check when a stop assignment supplies a sequence. Stop-only alerts,
+realtime trips without a static identity, modifications, and assigned stops
+remain represented in the results.
+
+Each output row preserves its candidate ZIP hashes and retrieval times. A
+candidate retrieved after some or all observed occurrences is explicitly
+flagged. Multiple compatible candidates remain ambiguous. One compatible
+candidate establishes compatibility with the observed identifiers and calendar.
+The report leaves uncertain relationships available for further analysis.
+
+### Report artifacts
+
+The immutable summary under `outbox/manifests/static-linkage/v1/` records the
+realtime generation and manifest hash, resolution counts, and output paths and
+checksums. Its files live under `outbox/validation/static-linkage/v1/`.
+
+| File | Contents |
+| --- | --- |
+| `references.jsonl.zst` | The complete set of distinct trip and stop references, including unresolved references, with candidate versions and observed occurrence counts |
+| `static_versions.parquet` | Typed version inventory with agency ID, SHA-256, source URL, UTC retrieval timestamp, nullable calendar bounds, and publisher feed metadata |
+| `static_versions.jsonl.zst` | The same provenance inventory in JSON Lines |
+
+For a repeated reference, the report includes its first and last observation
+times, capture sequences, attempt IDs, and total occurrence count. The source
+realtime generation supports exact observation replay. Filter the reference
+dataset by `resolution` for missing identity, no static versions, unresolved
+trip or stop, unknown calendar, ambiguity, later retrieval, or realtime change.
+Candidate counts and the missing or invalid identity flags provide details
+when more than one condition applies.
+
+The reporter reads one realtime snapshot at a time. A temporary SQLite index
+stores distinct references and selects only needed trip, calendar, and stop
+columns from each schedule ZIP. It scans each schedule table once per version.
+The index has a 384 MiB limit and each output file has a 128 MiB limit. If
+verification or indexing fails, the committed linkage manifest is withheld.
+Re-run against the same realtime and static inputs to reproduce the same
+generation. Additional static versions can produce a new result.
+
+The Rust library's `static_gtfs::lookup_schedule` also supports a single ZIP
+lookup by trip ID and local service date.

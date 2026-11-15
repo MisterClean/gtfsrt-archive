@@ -10,7 +10,7 @@ use zip::{ZipArchive, read::ZipFile};
 
 use super::{open_gtfs_zip, parse_date};
 
-type TableReader<'archive> = csv::Reader<std::io::Take<ZipFile<'archive, File>>>;
+pub(super) type TableReader<'archive> = csv::Reader<std::io::Take<ZipFile<'archive, File>>>;
 
 #[derive(Debug, Serialize)]
 pub struct ScheduleLookup {
@@ -185,7 +185,7 @@ fn service_active(
     Ok(active.or(has_exception_rows.then_some(false)))
 }
 
-fn table<'archive>(
+pub(super) fn table<'archive>(
     archive: &'archive mut ZipArchive<File>,
     name: &str,
 ) -> Result<Option<TableReader<'archive>>> {

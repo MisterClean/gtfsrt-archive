@@ -380,6 +380,34 @@ impl<'a> Snapshots<'a> {
     }
 }
 
+/// Read a committed generation's metadata without opening its Parquet shards.
+pub fn read_manifest_metadata(path: &Path) -> Result<ArchiveManifest> {
+    let (_, manifest) = read_manifest(path)?;
+    file_index(&manifest)?;
+    Ok(manifest)
+}
+
+/// Visit captures in journal sequence order, with the exact body for valid observations.
+///
+/// Only capture and snapshot-body shards are needed. Their hashes and schemas,
+/// ordered coverage, and each valid body's protobuf metadata are verified.
+pub fn visit_snapshots(
+    path: &Path,
+    mut visit: impl FnMut(i64, &Capture, Option<&[u8]>) -> Result<()>,
+) -> Result<ArchiveManifest> {
+    let (root, manifest) = read_manifest(path)?;
+    let files = file_index(&manifest)?;
+    for file in files[&Table::Captures].iter().chain(&files[&Table::Bodies]) {
+        check_hash(root, file)?;
+    }
+    let mut snapshots = Snapshots::open(root, &manifest, &files)?;
+    while let Some(snapshot) = snapshots.next()? {
+        visit(snapshot.sequence, &snapshot.capture, snapshot.payload)?;
+    }
+    snapshots.check_row_counts(&files)?;
+    Ok(manifest)
+}
+
 /// Rehydrate local journal rows and valid payloads from a trusted committed generation.
 ///
 /// The caller holds the maintenance lock across restore and compaction. Missing or

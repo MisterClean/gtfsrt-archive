@@ -59,16 +59,25 @@ The 24-hour canary cannot pass before 2026-11-15 23:07:52 UTC. The live data is
 still gathering; there is no seven-day report yet. The first short UTC day also
 provides a deployment compaction exercise before a complete service day is available.
 
+Release `695c5c6` completed that first closed-day exercise on November 15:
+four agency partitions compacted in 9.86 seconds, all uploaded objects passed
+read-back verification, and a Parquet capture reconstructed byte for byte from
+B2. Cleanup then evicted 1,250 local capture rows, 196 files (67.36 MB), and
+1,143 spool objects while preserving lifetime health counts. At 00:18 UTC,
+1,697 of 1,699 recorded slots had successful on-time polls; two deployment slots
+were recorded as offline. See [midnight evidence](evidence/2026-11-15-canary-midnight.json).
+This is approximately an hour of four-agency data, not a full-day capacity test.
+
 Still time-dependent or deliberately disabled:
 
 1. At least 24 hours of canary data and live restoration evidence before expansion.
 2. At least seven days of all 68 feeds before a measured full-workload cost report.
 3. Raw deletion: no deletion command is enabled until coverage/restore sign-off.
-4. Local cache eviction and exact rehydration are implemented and tested. Verify
-   the first closed-day cleanup and peak compaction space before expansion;
+4. Local cache eviction and exact rehydration are implemented and tested. The
+   first partial-day cleanup passed; measure a complete day's working space before expansion;
    a 10 GB canary volume is not a promise of all-feed capacity.
-5. Weekly merging, cold remote query benchmarking, per-variant peak memory, and
-   production key privilege reduction remain follow-up optimization/hardening.
+5. Weekly merging, cold remote query benchmarking, measured full-week per-variant
+   memory, and production key privilege reduction remain follow-up work.
 
 No public data endpoint or anonymous bucket access has been enabled. The code
 repository remains private as requested; review publisher redistribution terms

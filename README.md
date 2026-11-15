@@ -20,8 +20,10 @@ fork of gtfsrt.io.
   → daily agency/date Parquet, sorted states, stop predictions, exact replay
 ```
 
-Collection and maintenance run in separate processes. The maintenance process
-runs at lower OS priority. Railway uses one replica and a mounted `/data` volume;
+Collection and maintenance run in separate processes. On Linux the maintenance
+process has a separate 768 MiB address-space limit and lower OS priority. Its
+supervisor restarts it independently while collection continues. Railway uses
+one replica and a mounted `/data` volume;
 its filesystem lock also prevents overlapping collectors. No public domain is
 needed. `/health` exposes operational counts on Railway's internal health port.
 
@@ -50,7 +52,8 @@ Header authentication uses environment-variable references, never inline keys.
 A full supervisor is `run`; independent commands include `collect`, `worker`,
 `export`, `upload`, `static`, `compact --date YYYY-MM-DD`, `validate`,
 `reconstruct`, `restore`, `restore-audit`, `cache-prune`, `rehydrate --date YYYY-MM-DD`,
-`status`, `retention` and `cost`. See `--help`.
+`static-report`, `daily-report --date YYYY-MM-DD`, `benchmark-live`, `status`,
+`retention` and `cost`. See `--help`.
 
 ## Storage credentials
 
@@ -81,6 +84,8 @@ pass, the worker evicts verified local copies and old capture rows. It retains
 the current day's working data, compact health rollups, manifests and schedules.
 Late historical captures trigger exact rehydration from B2 before recompaction.
 Raw exports and uploads continue while a background daily compaction runs.
+Closed-day reports include per-feed outcomes, separate header and vehicle ages,
+compression by table, upload evidence, and static trip/stop linkage uncertainty.
 
 ## Data, fidelity and queries
 
@@ -106,6 +111,7 @@ manifest for each agency/date. See [schema docs](docs/schemas.md) for details.
 ```sh
 cargo build --release --locked
 ./target/release/gtfsrt-archive benchmark /path/to/evidence bench-output
+./target/release/gtfsrt-archive benchmark-live data/outbox bench-output --start YYYY-MM-DD --end-exclusive YYYY-MM-DD
 ./target/release/gtfsrt-archive cost --memory-gb 0.2 --cpu 0.05 --disk-gb 10 --egress-gb 55 --b2-gb 250
 ```
 
@@ -115,8 +121,9 @@ extrapolations. [Costs](docs/costs.md) shows current provider rates and scenario
 The 24-hour canary, seven-day all-feed measurements and production deletion gate
 require actual elapsed collection time and cannot be replaced by unit tests.
 
-Raw deletion is currently **disabled**. `retention` explains the evidence required
-before enabling it. Never remove unuploaded local data to free disk. Follow
+Raw deletion is currently **disabled**. `retention` produces an object-level dry
+run with age, coverage, restore evidence and reasons to retain each object. Never
+remove unuploaded local data to free disk. Follow
 [runbooks](docs/runbooks.md) for outage recovery and rollout.
 
 ## Development

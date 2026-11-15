@@ -95,3 +95,64 @@ The sample has four consecutive responses per feed. It does not yield a
 measured daily or annual Parquet size. Repeat this comparison across the
 seven-day canary expansion, including weekend service, to measure production
 file sizes, per-feed timings and the cost of retaining exact replay.
+
+## Benchmark a collected week
+
+`benchmark-live` selects the latest committed generation for each agency/date
+within an optional half-open UTC date range. Pass the archive root containing
+`manifests/`, not an arbitrary directory of Parquet files.
+
+```sh
+./target/release/gtfsrt-archive benchmark-live data/outbox bench-output \
+  --start 2026-11-16 --end-exclusive 2026-11-23
+```
+
+Those dates are an example, not a claim that the interval has been collected.
+Both range arguments must be supplied together. The command keeps one agency/day
+of scratch data at a time and fetches missing replay shards from B2 using the
+configured credentials. It preserves the source files and removes its temporary
+copies between partitions. Run it on a separate machine with read-only archive
+credentials when measuring large workloads without collector contention.
+
+Each of eight Parquet strategies and three raw compression levels runs in a
+fresh child process. `benchmark-live.json` includes per-partition wall time,
+process CPU, peak RSS, physical bytes, feed-type counts and query timings.
+Peak RSS is the largest child peak for a strategy; CPU is summed across its
+partitions. Remote download preparation is outside those measurements. Production
+disk reserves apply, so insufficient scratch space fails the run rather than
+consuming collection headroom.
+
+Every trial checks exact replay and matching observation counts. Query comparisons
+use a bounded sample of eight captures per feed type and up to 2,048 entities per
+capture per agency/day; they do not claim to measure a whole-bucket cold query.
+The raw benchmark includes production block framing, unlike the earlier fixture
+table's simpler framing. Compare variants within the same report. A manual
+`benchmark-live` invocation needs its own OS limits; worker-only limits do not
+automatically apply to an operator's shell command.
+
+## Run a single proof in the worker
+
+Set all three variables on the collector service to request a benchmark within
+its maintenance process. This example selects the first partial canary day.
+
+```text
+ARCHIVE_BENCHMARK_ID=first-canary-day
+ARCHIVE_BENCHMARK_START=2026-11-14
+ARCHIVE_BENCHMARK_END_EXCLUSIVE=2026-11-15
+```
+
+Use an ID of 1–64 ASCII letters, digits, underscores, or hyphens. The half-open
+range must cover closed UTC dates. The worker runs the request when compaction
+and daily reporting are idle. Children inherit the worker's Linux address-space
+limit and process priority. The report records the process limits and peak
+virtual address space on Linux, along with the count of partitions and replay
+shards restored from B2 and the bytes verified during preparation.
+
+Each ID is single-use. The journal records the start before trial work and
+records success after publishing the immutable report under
+`outbox/validation/benchmarks/v1/<id>-<sha256>.json`. The ordinary upload pass
+verifies that object in B2. Failure records a stage without input or credential
+details. A restarted worker marks a previously running ID as interrupted.
+Use a new ID to retry after correcting the failure. The next eligible run
+clears abandoned benchmark scratch. Remove all three variables to disable
+further requests.

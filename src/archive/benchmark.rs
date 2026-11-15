@@ -192,11 +192,14 @@ fn load_fixtures(root: &Path) -> Result<Vec<Input>> {
 }
 
 fn raw_benchmark(fixtures: &[Input]) -> Result<Vec<Value>> {
-    let mut feeds = BTreeMap::<&str, Vec<&[u8]>>::new();
+    let mut feeds = BTreeMap::<(&str, i64), Vec<&[u8]>>::new();
     for fixture in fixtures {
         if let Some(payload) = fixture.payload.as_deref() {
             feeds
-                .entry(&fixture.capture.feed_id)
+                .entry((
+                    &fixture.capture.feed_id,
+                    utc_day(fixture.capture.scheduled_at),
+                ))
                 .or_default()
                 .push(payload);
         }
@@ -208,7 +211,7 @@ fn raw_benchmark(fixtures: &[Input]) -> Result<Vec<Value>> {
         let mut compressed_bytes = 0;
         let mut encode_seconds = 0.0;
         let mut decode_seconds = 0.0;
-        for (&feed_id, payloads) in &feeds {
+        for (&(feed_id, _), payloads) in &feeds {
             let raw_type = feed_id
                 .rsplit([':', '_'])
                 .next()
@@ -260,16 +263,24 @@ impl Query {
     }
 }
 
-fn projected_scan(
+pub(super) fn projected_scan(
     path: &Path,
     column_indices: &[usize],
+) -> Result<parquet::arrow::arrow_reader::ParquetRecordBatchReader> {
+    projected_scan_with_size(path, column_indices, 512)
+}
+
+pub(super) fn projected_scan_with_size(
+    path: &Path,
+    column_indices: &[usize],
+    batch_size: usize,
 ) -> Result<parquet::arrow::arrow_reader::ParquetRecordBatchReader> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
     let projection =
         ProjectionMask::roots(builder.parquet_schema(), column_indices.iter().copied());
     Ok(builder
         .with_projection(projection)
-        .with_batch_size(512)
+        .with_batch_size(batch_size)
         .build()?)
 }
 
@@ -418,68 +429,116 @@ fn write_fixture_partition(
     Ok(manifest)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ParquetTrial {
+    pub(super) id: &'static str,
+    pub(super) layout_name: &'static str,
+    pub(super) layout: Layout,
+    pub(super) level: i32,
+    pub(super) encoding: ColumnEncoding,
+}
+
+const BASELINE: Layout = Layout {
+    sorted: false,
+    distinct_states: false,
+    separate_stops: false,
+};
+const SORTED: Layout = Layout {
+    sorted: true,
+    ..BASELINE
+};
+const DISTINCT: Layout = Layout {
+    distinct_states: true,
+    ..SORTED
+};
+
+pub(super) const PARQUET_TRIALS: &[ParquetTrial] = &[
+    ParquetTrial {
+        id: "observations",
+        layout_name: "observations",
+        layout: BASELINE,
+        level: 3,
+        encoding: ColumnEncoding::Dictionary,
+    },
+    ParquetTrial {
+        id: "sorted",
+        layout_name: "observations_sorted",
+        layout: SORTED,
+        level: 3,
+        encoding: ColumnEncoding::Dictionary,
+    },
+    ParquetTrial {
+        id: "distinct",
+        layout_name: "distinct_sorted",
+        layout: DISTINCT,
+        level: 3,
+        encoding: ColumnEncoding::Dictionary,
+    },
+    ParquetTrial {
+        id: "typed-stops-dictionary-3",
+        layout_name: "distinct_sorted_separate_stops",
+        layout: Layout::PRODUCTION,
+        level: 3,
+        encoding: ColumnEncoding::Dictionary,
+    },
+    ParquetTrial {
+        id: "typed-stops-dictionary-9",
+        layout_name: "distinct_sorted_separate_stops",
+        layout: Layout::PRODUCTION,
+        level: 9,
+        encoding: ColumnEncoding::Dictionary,
+    },
+    ParquetTrial {
+        id: "typed-stops-dictionary-19",
+        layout_name: "distinct_sorted_separate_stops",
+        layout: Layout::PRODUCTION,
+        level: 19,
+        encoding: ColumnEncoding::Dictionary,
+    },
+    ParquetTrial {
+        id: "typed-stops-plain-3",
+        layout_name: "distinct_sorted_separate_stops",
+        layout: Layout::PRODUCTION,
+        level: 3,
+        encoding: ColumnEncoding::Plain,
+    },
+    ParquetTrial {
+        id: "typed-stops-delta-3",
+        layout_name: "distinct_sorted_separate_stops",
+        layout: Layout::PRODUCTION,
+        level: 3,
+        encoding: ColumnEncoding::Delta,
+    },
+];
+
+fn utc_day(millis: i64) -> i64 {
+    millis.div_euclid(86_400_000)
+}
+
 /// Benchmark existing offline fixtures. No endpoint requests are made.
 pub fn benchmark(input_dir: &Path, output_dir: &Path) -> Result<Value> {
     let fixtures = load_fixtures(input_dir)?;
     ensure!(!fixtures.is_empty(), "no fixture captures");
     fs::create_dir_all(output_dir)?;
     let raw = raw_benchmark(&fixtures)?;
-    let baseline = Layout {
-        sorted: false,
-        distinct_states: false,
-        separate_stops: false,
-    };
-    let sorted = Layout {
-        sorted: true,
-        ..baseline
-    };
-    let distinct = Layout {
-        distinct_states: true,
-        ..sorted
-    };
     let mut variants = Vec::new();
     let mut baseline_query = None;
-    use ColumnEncoding::{Delta, Dictionary, Plain};
-    for (name, layout, level, encoding) in [
-        ("observations", baseline, 3, Dictionary),
-        ("observations_sorted", sorted, 3, Dictionary),
-        ("distinct_sorted", distinct, 3, Dictionary),
-        (
-            "distinct_sorted_separate_stops",
-            Layout::PRODUCTION,
-            3,
-            Dictionary,
-        ),
-        (
-            "distinct_sorted_separate_stops",
-            Layout::PRODUCTION,
-            9,
-            Dictionary,
-        ),
-        (
-            "distinct_sorted_separate_stops",
-            Layout::PRODUCTION,
-            19,
-            Dictionary,
-        ),
-        (
-            "distinct_sorted_separate_stops",
-            Layout::PRODUCTION,
-            3,
-            Plain,
-        ),
-        (
-            "distinct_sorted_separate_stops",
-            Layout::PRODUCTION,
-            3,
-            Delta,
-        ),
-    ] {
+    for &ParquetTrial {
+        layout_name: name,
+        layout,
+        level,
+        encoding,
+        ..
+    } in PARQUET_TRIALS
+    {
         let encoding_name = encoding.name();
         let root = output_dir.join(format!("{name}-zstd{level}-{encoding_name}"));
         let timer = Instant::now();
         let mut manifests = Vec::new();
-        for group in fixtures.chunk_by(|a, b| a.capture.agency_id == b.capture.agency_id) {
+        for group in fixtures.chunk_by(|a, b| {
+            a.capture.agency_id == b.capture.agency_id
+                && utc_day(a.capture.scheduled_at) == utc_day(b.capture.scheduled_at)
+        }) {
             let manifest = write_fixture_partition(&root, group, layout, level, encoding)?;
             manifests.push(manifest);
         }
@@ -547,7 +606,7 @@ pub fn benchmark(input_dir: &Path, output_dir: &Path) -> Result<Value> {
             "Raw totals include 8-byte frame lengths but exclude capture metadata and five-minute upload containers.",
             "Parquet totals include per-agency schemas, capture metadata, exact replay bodies and state fallback but exclude manifests.",
             "Observation query scans projected Arrow columns and joins membership to states; it decodes nested stop frames where applicable.",
-            "Four snapshots per endpoint describe this fixture window. Daily partition sizes and seven-day operating costs are unmeasured."
+            "These measurements cover only the input fixture window. Use benchmark-live for committed production days."
         ]
     });
     serde_json::to_writer_pretty(File::create(output_dir.join("benchmark.json"))?, &report)?;

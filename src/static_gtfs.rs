@@ -1,7 +1,9 @@
 //! Conditional collection and immutable archival of static GTFS schedules.
 mod lookup;
+mod report;
 
 pub use lookup::{ScheduleLookup, TripService, lookup_schedule};
+pub use report::{LinkageArtifact, Resolution, StaticLinkageReport, report_static_linkage};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};

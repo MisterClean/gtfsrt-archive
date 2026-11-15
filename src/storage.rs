@@ -1,11 +1,16 @@
 //! Single-writer S3-compatible upload with SHA-256 read-back verification.
 mod audit;
 mod cache;
+mod retention;
 
 pub use audit::{
     ParquetRestore, RESTORE_AUDIT_STATE, RawRestoreSample, RestoreAudit, audit_remote_restore,
 };
 pub use cache::{CachePrune, hydrate_for_compaction, prune_local_cache};
+pub use retention::{
+    RetentionPolicy, RetentionReport, retention_report, retention_report_page,
+    retention_report_with_policy,
+};
 
 use crate::{journal::Journal, model::sha256, raw};
 use anyhow::{Context, Result, bail, ensure};
@@ -18,6 +23,9 @@ use std::{fs::OpenOptions, io::Read, path::Path, sync::Arc};
 
 const DESTINATION_STATE: &str = "upload_destination_sha256_v1";
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+const DAILY_REPORT_PREFIX: &str = "validation/reports/daily/v1/";
+const PARQUET_MANIFEST_PREFIX: &str = "manifests/parquet/v1/";
+const STATIC_LINKAGE_MANIFEST_PREFIX: &str = "manifests/static-linkage/v1/";
 
 pub struct UploadDestination {
     store: Box<dyn ObjectStore>,
@@ -30,6 +38,8 @@ pub struct UploadReceipt {
     pub sha256: String,
     pub bytes: u64,
     pub verified_at: i64,
+    #[serde(default)]
+    pub uploaded_at: Option<i64>,
 }
 
 pub fn from_env() -> Result<Option<Arc<UploadDestination>>> {
@@ -124,16 +134,17 @@ async fn upload_verified(
     let path = ObjectPath::parse(key)?;
     let expected = sha256(&bytes);
     let size = bytes.len() as u64;
-    match store.head(&path).await {
-        Ok(_) => {}
+    let uploaded_at = match store.head(&path).await {
+        Ok(_) => None,
         Err(object_store::Error::NotFound { .. }) => {
             store
                 .put(&path, bytes.into())
                 .await
                 .context("upload object")?;
+            Some(chrono::Utc::now().timestamp_millis())
         }
         Err(error) => return Err(error.into()),
-    }
+    };
     let (actual, actual_size) = remote_hash(store, &path)
         .await
         .context("read back uploaded object")?;
@@ -146,6 +157,7 @@ async fn upload_verified(
         sha256: expected,
         bytes: size,
         verified_at: chrono::Utc::now().timestamp_millis(),
+        uploaded_at,
     })
 }
 
@@ -190,7 +202,19 @@ fn checks_match<'a>(
     Ok(true)
 }
 
-fn lock_uploader(data: &Path) -> Result<std::fs::File> {
+struct UploaderLock(std::fs::File);
+
+impl Drop for UploaderLock {
+    fn drop(&mut self) {
+        // A concurrent fork can temporarily retain a copy of this file
+        // descriptor until exec. Release the flock before closing our copy.
+        if let Err(error) = FileExt::unlock(&self.0) {
+            tracing::warn!(%error, "could not explicitly release uploader lock");
+        }
+    }
+}
+
+fn lock_uploader(data: &Path) -> Result<UploaderLock> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -199,7 +223,7 @@ fn lock_uploader(data: &Path) -> Result<std::fs::File> {
         .open(data.join("uploader.lock"))?;
     lock.try_lock_exclusive()
         .context("another uploader is already running")?;
-    Ok(lock)
+    Ok(UploaderLock(lock))
 }
 
 fn check_manifest_dependencies(
@@ -268,66 +292,150 @@ fn check_manifest_dependencies(
     Ok(None)
 }
 
+fn check_daily_report_dependencies(journal: &Journal, outbox: &Path, bytes: &[u8]) -> Result<()> {
+    ensure!(
+        bytes.len() as u64 <= MAX_MANIFEST_BYTES,
+        "daily report exceeds size limit"
+    );
+    let report: serde_json::Value = serde_json::from_slice(bytes)?;
+    let sources = report["parquet_sources"]
+        .as_array()
+        .filter(|sources| !sources.is_empty())
+        .context("daily report requires committed Parquet sources")?;
+    let mut source_hashes = std::collections::BTreeMap::new();
+    for source in sources {
+        let agency = source["agency"]
+            .as_str()
+            .context("daily report Parquet source agency missing")?;
+        let key = manifest_key(source, PARQUET_MANIFEST_PREFIX)?;
+        let hash = source["manifest_sha256"]
+            .as_str()
+            .context("daily report Parquet manifest hash missing")?;
+        let bytes = source["manifest_bytes"]
+            .as_u64()
+            .context("daily report Parquet manifest size missing")?;
+        ensure!(
+            checks_match(journal, std::iter::once((key, bytes, hash)))?,
+            "daily report Parquet manifest has no verified upload receipt: {key}"
+        );
+        ensure!(
+            source_hashes.insert(agency, hash).is_none(),
+            "duplicate daily report Parquet source"
+        );
+    }
+
+    let static_linkage = report
+        .get("static_linkage")
+        .context("daily report static linkage state missing")?;
+    if static_linkage.is_null() {
+        return Ok(());
+    }
+    let summaries = static_linkage
+        .as_object()
+        .context("invalid daily report static linkage state")?;
+    for (agency, summary) in summaries {
+        if summary.is_null() {
+            continue;
+        }
+        let sha256 = source_hashes
+            .get(agency.as_str())
+            .context("daily report static linkage has no Parquet source")?;
+        ensure!(
+            summary["agency"].as_str() == Some(agency.as_str())
+                && summary["realtime_manifest_sha256"].as_str() == Some(*sha256),
+            "daily report static linkage differs from its Parquet source"
+        );
+        let key = manifest_key(summary, STATIC_LINKAGE_MANIFEST_PREFIX)?;
+        let verified = receipt(journal, key)?.with_context(|| {
+            format!("daily report static linkage manifest has no verified upload receipt: {key}")
+        })?;
+        ensure!(
+            verified.key == key,
+            "invalid static linkage manifest upload receipt"
+        );
+        let committed: serde_json::Value =
+            serde_json::from_slice(&cache::read_local_manifest(&outbox.join(key), &verified)?)?;
+        ensure!(
+            &committed == summary,
+            "daily report static linkage differs from the verified manifest"
+        );
+        let files = committed["files"]
+            .as_array()
+            .filter(|files| !files.is_empty())
+            .context("static linkage manifest has no output files")?;
+        for file in files {
+            let path = file["path"]
+                .as_str()
+                .context("static linkage output path missing")?;
+            let hash = file["sha256"]
+                .as_str()
+                .context("static linkage output hash missing")?;
+            let bytes = file["bytes"]
+                .as_u64()
+                .context("static linkage output size missing")?;
+            ensure!(
+                checks_match(journal, std::iter::once((path, bytes, hash)))?,
+                "daily report static linkage output has no verified upload receipt: {path}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn manifest_key<'value>(value: &'value serde_json::Value, prefix: &str) -> Result<&'value str> {
+    let key = value["manifest_key"]
+        .as_str()
+        .context("daily report manifest key missing")?;
+    ensure!(
+        key.starts_with(prefix)
+            && ObjectPath::parse(key)?.as_ref() == key
+            && Path::new(key)
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_))),
+        "invalid daily report manifest key"
+    );
+    Ok(key)
+}
+
 pub async fn upload_outbox(data_dir: &Path, destination: Arc<UploadDestination>) -> Result<usize> {
     let data = data_dir.to_path_buf();
     let fingerprint = destination.fingerprint.clone();
     let (lock, mut files) = tokio::task::spawn_blocking(move || -> Result<_> {
         let lock = lock_uploader(&data)?;
         bind_destination(&data, &fingerprint)?;
-        Ok((lock, raw::list_files(&data.join("outbox"))?))
+        Ok((lock, pending_uploads(&data)?))
     })
     .await??;
-    let outbox = data_dir.join("outbox");
     // Capture the directory listing once: manifests discovered after this scan
     // wait for the next upload pass and cannot race ahead of their dependencies.
-    files.sort_by_key(|p| {
-        let key = p.strip_prefix(&outbox).unwrap_or(p).to_string_lossy();
-        let priority = if key.starts_with("manifests/") {
-            3
-        } else if key.contains("/checks/") {
-            2
-        } else if key.ends_with("metadata.json") {
-            1
-        } else {
-            0
-        };
-        (priority, p.clone())
-    });
+    files.sort_unstable_by(|(a, _), (b, _)| (upload_priority(a), a).cmp(&(upload_priority(b), b)));
     let mut count = 0;
-    for path in files {
-        let key = path
-            .strip_prefix(&outbox)?
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (key, path) in files {
         let data = data_dir.to_path_buf();
-        let lookup = key.clone();
-        let done =
-            tokio::task::spawn_blocking(move || receipt(&Journal::open(&data)?, &lookup)).await??;
-        if done.is_some() {
-            continue;
-        }
-        let input = path.clone();
-        let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let object_key = key.clone();
+        let (bytes, raw_sequence) = tokio::task::spawn_blocking(move || -> Result<_> {
             ensure!(
-                input.metadata()?.len() <= 256 * 1024 * 1024,
+                path.metadata()?.len() <= 256 * 1024 * 1024,
                 "artifact too large for bounded uploader"
             );
-            Ok(std::fs::read(input)?)
+            let bytes = std::fs::read(path)?;
+            let raw_sequence = if object_key.starts_with(DAILY_REPORT_PREFIX) {
+                check_daily_report_dependencies(
+                    &Journal::open(&data)?,
+                    &data.join("outbox"),
+                    &bytes,
+                )?;
+                None
+            } else if object_key.starts_with("manifests/")
+                || (object_key.starts_with("static/") && object_key.ends_with(".json"))
+            {
+                check_manifest_dependencies(&Journal::open(&data)?, &bytes, &object_key)?
+            } else {
+                None
+            };
+            Ok((bytes, raw_sequence))
         })
         .await??;
-        let raw_sequence = if key.starts_with("manifests/")
-            || (key.starts_with("static/") && key.ends_with(".json"))
-        {
-            let data = data_dir.to_path_buf();
-            let content = bytes.clone();
-            let object_key = key.clone();
-            tokio::task::spawn_blocking(move || {
-                check_manifest_dependencies(&Journal::open(&data)?, &content, &object_key)
-            })
-            .await??
-        } else {
-            None
-        };
         let uploaded = upload_verified(destination.store.as_ref(), &key, bytes).await?;
         let data = data_dir.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -353,6 +461,71 @@ pub async fn upload_outbox(data_dir: &Path, destination: Arc<UploadDestination>)
     }
     drop(lock);
     Ok(count)
+}
+
+fn pending_uploads(data: &Path) -> Result<Vec<(String, std::path::PathBuf)>> {
+    let connection = rusqlite::Connection::open_with_flags(
+        data.join("archive.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    let mut contains = connection.prepare("SELECT EXISTS(SELECT 1 FROM state WHERE key = ?1)")?;
+    let outbox = data.join("outbox");
+    let mut pending = Vec::new();
+    collect_pending(&outbox, &outbox, &mut contains, &mut pending)?;
+    Ok(pending)
+}
+
+fn collect_pending(
+    outbox: &Path,
+    directory: &Path,
+    contains: &mut rusqlite::Statement<'_>,
+    pending: &mut Vec<(String, std::path::PathBuf)>,
+) -> Result<()> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if directory == outbox && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().context("invalid outbox object name")?;
+        if name.starts_with('.') || name.ends_with(".tmp") {
+            continue;
+        }
+        let path = entry.path();
+        let object = entry.file_type()?;
+        if object.is_dir() {
+            collect_pending(outbox, &path, contains, pending)?;
+        } else if object.is_file() {
+            let key = path
+                .strip_prefix(outbox)?
+                .to_str()
+                .context("invalid outbox object path")?;
+            let known: bool = contains.query_row([format!("uploaded:{key}")], |row| row.get(0))?;
+            if !known {
+                pending.push((key.to_owned(), path));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn upload_priority(key: &str) -> u8 {
+    if key.starts_with(DAILY_REPORT_PREFIX) {
+        4
+    } else if key.starts_with("manifests/") {
+        3
+    } else if key.contains("/checks/") {
+        2
+    } else if key.ends_with("metadata.json") {
+        1
+    } else {
+        0
+    }
 }
 
 /// Fetches a named artifact and checks an application-supplied SHA-256.
@@ -382,13 +555,6 @@ async fn restore_object(
     raw::durable_write(output, &bytes)
 }
 
-pub fn retention_report(data_dir: &Path) -> Result<serde_json::Value> {
-    let files = raw::list_files(&data_dir.join("outbox"))?;
-    Ok(
-        serde_json::json!({"deletion_enabled":false,"reason":"Remote raw deletion is deliberately fail-closed until the seven-day validation and restore gate is signed off.","local_artifact_count":files.len(),"required_gates":["committed Parquet coverage for every capture","exact snapshot reconstruction including unknown fields","remote sample restore","30-day minimum age","separate scoped deletion credentials"]}),
-    )
-}
-
 pub fn require_store() -> Result<Arc<UploadDestination>> {
     match from_env()? {
         Some(store) => Ok(store),
@@ -404,6 +570,111 @@ mod tests {
     use object_store::memory::InMemory;
 
     const MANIFEST: &str = "manifests/parquet/example.json";
+
+    #[tokio::test]
+    async fn daily_report_waits_for_verified_parquet_and_static_linkage() -> Result<()> {
+        use serde_json::json;
+
+        const PARQUET: &str = "manifests/parquet/v1/example.json";
+        const STATIC: &str = "manifests/static-linkage/v1/example.json";
+        const REFERENCES: &str = "validation/static-linkage/v1/example.jsonl.zst";
+        const REPORT: &str = "validation/reports/daily/v1/report.json";
+        const WITHOUT_LINKAGE: &str = "validation/reports/daily/v1/without-linkage.json";
+        const MISMATCH: &str = "validation/reports/daily/v1/mismatch.json";
+
+        let store = InMemory::new();
+        let data = tempfile::tempdir()?;
+        let outbox = data.path().join("outbox");
+        let parquet = b"{\"files\":[]}";
+        let references = b"fixture references";
+        let source = json!({
+            "agency": "sample",
+            "manifest_key": PARQUET,
+            "manifest_bytes": parquet.len(),
+            "manifest_sha256": sha256(parquet),
+        });
+        let static_manifest = json!({
+            "agency": "sample",
+            "manifest_key": STATIC,
+            "realtime_manifest_sha256": sha256(parquet),
+            "unique_references": 1,
+            "files": [{
+                "path": REFERENCES,
+                "sha256": sha256(references),
+                "bytes": references.len(),
+            }],
+        });
+        let report = json!({
+            "parquet_sources": [source.clone()],
+            "static_linkage": { "sample": static_manifest.clone() }
+        });
+        raw::durable_write(&outbox.join(REPORT), &serde_json::to_vec(&report)?)?;
+        let first = upload_outbox(data.path(), destination("bucket", &store))
+            .await
+            .unwrap_err();
+        assert!(
+            first
+                .to_string()
+                .contains("Parquet manifest has no verified upload receipt")
+        );
+        assert!(matches!(
+            store.head(&ObjectPath::parse(REPORT)?).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+
+        raw::durable_write(&outbox.join(PARQUET), parquet)?;
+        let second = upload_outbox(data.path(), destination("bucket", &store))
+            .await
+            .unwrap_err();
+        assert!(
+            second
+                .to_string()
+                .contains("static linkage manifest has no verified upload receipt")
+        );
+        assert!(matches!(
+            store.head(&ObjectPath::parse(REPORT)?).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+
+        raw::durable_write(&outbox.join(REFERENCES), references)?;
+        raw::durable_write(&outbox.join(STATIC), &serde_json::to_vec(&static_manifest)?)?;
+        raw::durable_write(
+            &outbox.join(WITHOUT_LINKAGE),
+            &serde_json::to_vec(&json!({
+                "parquet_sources": [source],
+                "static_linkage": {"sample": null},
+            }))?,
+        )?;
+        assert_eq!(
+            upload_outbox(data.path(), destination("bucket", &store)).await?,
+            4
+        );
+        assert!(store.head(&ObjectPath::parse(REPORT)?).await.is_ok());
+        assert!(
+            store
+                .head(&ObjectPath::parse(WITHOUT_LINKAGE)?)
+                .await
+                .is_ok()
+        );
+
+        let mut mismatch = report;
+        mismatch["static_linkage"]["sample"]["unique_references"] = json!(2);
+        raw::durable_write(&outbox.join(MISMATCH), &serde_json::to_vec(&mismatch)?)?;
+        let error = upload_outbox(data.path(), destination("bucket", &store))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("differs from the verified manifest")
+        );
+        assert!(matches!(
+            store.head(&ObjectPath::parse(MISMATCH)?).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(outbox.join(MISMATCH).is_file());
+        Ok(())
+    }
 
     fn destination(bucket: &str, store: &InMemory) -> Arc<UploadDestination> {
         Arc::new(UploadDestination {
@@ -512,11 +783,9 @@ mod tests {
             1
         );
         let changed = destination("replacement-bucket", &replacement_store);
-        let error = upload_outbox(data.path(), changed)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("destination differs"));
+        let error = upload_outbox(data.path(), changed).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("destination differs"), "{error}");
         assert!(!error.contains("initial-bucket") && !error.contains("replacement-bucket"));
         assert!(matches!(
             replacement_store
@@ -554,12 +823,14 @@ mod tests {
     #[tokio::test]
     async fn duplicate_upload_is_idempotent_and_conflicts_are_rejected() {
         let store = InMemory::new();
-        upload_verified(&store, "raw/example", b"original".to_vec())
+        let newly_uploaded = upload_verified(&store, "raw/example", b"original".to_vec())
             .await
             .unwrap();
-        upload_verified(&store, "raw/example", b"original".to_vec())
+        assert!(newly_uploaded.uploaded_at.is_some());
+        let reverified = upload_verified(&store, "raw/example", b"original".to_vec())
             .await
             .unwrap();
+        assert_eq!(reverified.uploaded_at, None);
         assert!(
             upload_verified(&store, "raw/example", b"different".to_vec())
                 .await
@@ -576,6 +847,33 @@ mod tests {
                 .as_ref(),
             b"original"
         );
+    }
+
+    #[test]
+    fn legacy_upload_receipt_has_no_put_timestamp() {
+        let receipt: UploadReceipt = serde_json::from_value(serde_json::json!({
+            "key": "raw/example",
+            "sha256": sha256(b"original"),
+            "bytes": 8,
+            "verified_at": 123,
+        }))
+        .unwrap();
+        assert_eq!(receipt.verified_at, 123);
+        assert_eq!(receipt.uploaded_at, None);
+    }
+
+    #[test]
+    fn uploader_releases_lock_when_a_duplicate_descriptor_is_still_open() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let active = lock_uploader(data.path())?;
+        let duplicate = active.0.try_clone()?;
+        assert!(lock_uploader(data.path()).is_err());
+        drop(active);
+        let next = lock_uploader(data.path()).context("released uploader lock remains held")?;
+        drop(duplicate);
+        assert!(lock_uploader(data.path()).is_err());
+        drop(next);
+        Ok(())
     }
     #[tokio::test]
     async fn corrupt_restore_does_not_publish_a_file() {

@@ -128,10 +128,7 @@ async fn hydrate(
             .iter()
             .filter(|file| matches!(file.table.as_str(), "captures" | "snapshot_bodies"))
             .collect();
-        let bytes = shards
-            .iter()
-            .try_fold(0_u64, |total, file| total.checked_add(file.bytes))
-            .context("restore size overflow")?;
+        let bytes = replay_bytes(&manifest)?;
         ensure!(
             bytes <= MAX_RESTORE_BYTES,
             "partition exceeds restore staging limit"
@@ -439,6 +436,10 @@ fn plan_partition(data_dir: &Path, candidate: CaptureRange) -> Result<Option<Evi
         )? {
             continue;
         }
+        if replay_bytes(&manifest)? > MAX_RESTORE_BYTES {
+            tracing::warn!(agency = %candidate.agency, date = %candidate.date, "retaining local partition above rehydration staging limit");
+            continue;
+        }
         // A previously evicted, unchanged peer may have been rehydrated for
         // a late capture in a different agency on the same day.
         if journal.get_state(&local_validation_key(&key))?.as_deref()
@@ -480,6 +481,10 @@ async fn finish_partition(
     let local_manifest = outbox.join(&partition.manifest_key);
     let manifest: ArchiveManifest =
         serde_json::from_slice(&read_local_manifest(&local_manifest, &verified)?)?;
+    ensure!(
+        replay_bytes(&manifest)? <= MAX_RESTORE_BYTES,
+        "cache eviction would exceed the partition rehydration staging limit"
+    );
     ensure!(
         manifest.agency == partition.agency
             && manifest.date == partition.date
@@ -538,6 +543,15 @@ fn local_validation_key(manifest: &str) -> String {
     format!("local_cache_validated:{manifest}")
 }
 
+fn replay_bytes(manifest: &ArchiveManifest) -> Result<u64> {
+    manifest
+        .files
+        .iter()
+        .filter(|file| matches!(file.table.as_str(), "captures" | "snapshot_bodies"))
+        .try_fold(0_u64, |total, file| total.checked_add(file.bytes))
+        .context("restore size overflow")
+}
+
 fn outbox_key(outbox: &Path, path: &Path) -> Result<String> {
     let key = path
         .strip_prefix(outbox)?
@@ -547,7 +561,7 @@ fn outbox_key(outbox: &Path, path: &Path) -> Result<String> {
     Ok(key.to_owned())
 }
 
-fn read_local_manifest(path: &Path, verified: &UploadReceipt) -> Result<Vec<u8>> {
+pub(super) fn read_local_manifest(path: &Path, verified: &UploadReceipt) -> Result<Vec<u8>> {
     ensure!(
         verified.bytes <= MAX_MANIFEST_BYTES,
         "cache manifest exceeds size limit"
@@ -672,7 +686,7 @@ fn raw_receipts_after(data_dir: &Path, cursor: &str) -> Result<Vec<UploadReceipt
     .collect()
 }
 
-fn read_raw_manifest(path: &Path, verified: &UploadReceipt) -> Result<RawManifest> {
+pub(super) fn read_raw_manifest(path: &Path, verified: &UploadReceipt) -> Result<RawManifest> {
     let compressed = read_local_manifest(path, verified)?;
     let mut decoder = zstd::stream::read::Decoder::new(compressed.as_slice())?;
     decoder.window_log_max(25)?;
@@ -698,7 +712,7 @@ fn read_raw_manifest(path: &Path, verified: &UploadReceipt) -> Result<RawManifes
     Ok(manifest)
 }
 
-fn raw_pack_partition(path: &str) -> Result<(NaiveDate, &str, bool)> {
+pub(super) fn raw_pack_partition(path: &str) -> Result<(NaiveDate, &str, bool)> {
     let mut components = path.split('/');
     let valid = match components.next() {
         Some("raw") => true,

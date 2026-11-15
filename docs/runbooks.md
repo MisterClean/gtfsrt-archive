@@ -19,7 +19,12 @@ Use the configured headers when diagnosing a Santa Cruz failure.
 Provision one Railway service replica with the repository's Dockerfile, a
 persistent volume mounted at `/data`, `ARCHIVE_DATA_DIR=/data`, and
 `ARCHIVE_PROFILE=canary`. Disable sleep and deploy overlap. The Docker command
-runs the collector and a lower-priority maintenance process. The collector
+runs the collector and a lower-priority maintenance process. On Linux the worker
+sets a separate address-space limit (768 MiB by default through
+`ARCHIVE_WORKER_MEMORY_MB`) and favors the worker for an OOM kill. This is a
+virtual-memory ceiling, not an RSS or CPU reservation; both processes share the
+Railway container ceiling. Worker failures restart with bounded backoff while
+collection continues. The collector
 lock prevents simultaneous writers on the same mounted journal. Rolling a
 volume-attached service can leave a brief collection gap. The SQLite journal
 records missed scheduled slots on recovery. [Railway healthchecks and volumes](https://docs.railway.com/deployments/healthchecks)
@@ -65,7 +70,11 @@ disabled until the publisher's validator behavior is verified.
   from local misses, and check rate limits, outbound access, and credentials.
 - After a process failure, keep the same volume and restart the replica.
   Recovery replays pending attempt identities as interrupted and marks skipped
-  slots rather than requesting historical bodies. Keep SQLite, its WAL, and
+  slots rather than requesting historical bodies. Current polling resumes first;
+  a durable cursor materializes historical gaps in small batches that pause under
+  disk pressure. Health reports expose `offline_recovery_pending_ranges`, and
+  compaction/reports hold dates whose gap accounting is still incomplete.
+  Keep SQLite, its WAL, and
   the associated spool together when copying the volume for diagnosis.
 - During a B2 outage, the journal and outbox continue accumulating locally.
   Restore connectivity or correct the scoped key, then let the maintenance
@@ -142,8 +151,15 @@ as CPU, memory, volume, egress, and B2 usage. Short fixture runs and synthetic
 failure tests give offline evidence. They cannot establish the 24-hour or
 seven-day live results, representative storage costs, or remote durability.
 
-`gtfsrt-archive retention` reports the disabled deletion state. Before any
-raw deletion policy is enabled, sign off on all of the following.
+`gtfsrt-archive retention` reports the disabled deletion state and an object-level
+dry run based on verified receipts. Pages contain at most 256 objects by default;
+pass `--after` the returned `next_after` cursor to continue. The default minimum
+ages are 30 days for converted raw and quarantine, and 14 days for detailed
+operational health artifacts. `--quarantine-days` and `--operational-log-days`
+change this review policy only; no remote deletion is performed. Age alone is
+insufficient: missing coverage, missing restore evidence and unverified objects
+have explicit hold reasons. Before any raw deletion policy is enabled, sign off
+on all of the following.
 
 - Every affected capture belongs to a verified, committed Parquet generation.
   Unconverted or unresolved objects remain retained.
@@ -171,3 +187,8 @@ five-minute raw export/upload continues independently of that compaction job.
 Volume capacity still needs to cover the current day, temporary compaction output,
 rehydration scratch space and the 15% collection reserve. Manifests, receipts,
 rollups and static versions remain local and grow more slowly than the payloads.
+
+Read [daily reports](daily-reports.md) for closed-day completeness, stale-vehicle
+counts, static schedule ambiguity, compression, and object-byte cost accounting.
+The first deployment date is a partial day. A complete schedule includes explicit
+failed or missed slots; it does not imply every publisher request succeeded.

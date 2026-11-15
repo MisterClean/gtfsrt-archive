@@ -6,7 +6,7 @@ use gtfsrt_archive::{
     archive, collector,
     config::{Config, Profile},
     journal::Journal,
-    raw, static_gtfs, storage,
+    raw, reporting, static_gtfs, storage, supervisor, worker_benchmark,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -48,6 +48,10 @@ enum Commands {
     Worker,
     ValidateConfig,
     Static,
+    /// Resolve historical trip/stop references against archived static schedules.
+    StaticReport {
+        manifest: PathBuf,
+    },
     Export,
     Upload,
     Compact {
@@ -66,8 +70,38 @@ enum Commands {
         input: PathBuf,
         output: PathBuf,
     },
+    /// Benchmark committed live partitions with isolated per-variant measurements.
+    BenchmarkLive {
+        input: PathBuf,
+        output: PathBuf,
+        #[arg(long, requires = "end_exclusive")]
+        start: Option<NaiveDate>,
+        #[arg(long, requires = "start")]
+        end_exclusive: Option<NaiveDate>,
+    },
+    #[command(hide = true)]
+    BenchmarkTrial {
+        input: PathBuf,
+        work_dir: PathBuf,
+        trial: String,
+    },
+    /// Write an immutable quality and cost report for one closed UTC day.
+    DailyReport {
+        #[arg(long)]
+        date: NaiveDate,
+    },
     Status,
-    Retention,
+    /// Inspect object-level retention eligibility; this command never deletes data.
+    Retention {
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value_t = 256)]
+        limit: usize,
+        #[arg(long, default_value_t = 30)]
+        quarantine_days: u32,
+        #[arg(long, default_value_t = 14)]
+        operational_log_days: u32,
+    },
     /// Remove verified local cache copies; never delete remote archive objects.
     CachePrune,
     /// Recover an evicted local UTC day from its committed remote archive.
@@ -97,8 +131,7 @@ enum Commands {
     },
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(
@@ -107,6 +140,21 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
+    let _maintenance_lock = if matches!(&cli.command, Commands::Worker) {
+        supervisor::WorkerLimits::from_env()?.apply()?;
+        Some(maintenance_lock(&cli.data_dir)?)
+    } else {
+        None
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    // The runtime drains blocking maintenance tasks before releasing the worker lock.
+    runtime.block_on(dispatch(cli))
+}
+
+async fn dispatch(cli: Cli) -> Result<()> {
     match &cli.command {
         Commands::ValidateConfig => {
             let config = load_config(&cli)?;
@@ -125,6 +173,25 @@ async fn main() -> Result<()> {
         }
         Commands::Worker => worker(load_config(&cli)?, cli.data_dir, shutdown_token()).await?,
         Commands::Static => static_gtfs::fetch_static(&load_config(&cli)?, &cli.data_dir).await?,
+        Commands::StaticReport { manifest } => {
+            let _lock = maintenance_lock(&cli.data_dir)?;
+            let store = storage::from_env()?;
+            let scratch = cli.data_dir.join(".static-report-input");
+            if scratch.exists() {
+                fs::remove_dir_all(&scratch)?;
+            }
+            fs::create_dir_all(&scratch)?;
+            let result = async {
+                let prepared =
+                    archive::prepare_snapshot_input(manifest, &scratch, store.as_deref()).await?;
+                let report = static_gtfs::report_static_linkage(&cli.data_dir, &prepared)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            fs::remove_dir_all(&scratch).context("remove static report input workspace")?;
+            result?;
+        }
         Commands::Export => {
             let _lock = maintenance_lock(&cli.data_dir)?;
             let journal = Journal::open(&cli.data_dir)?;
@@ -165,10 +232,63 @@ async fn main() -> Result<()> {
                 serde_json::to_string_pretty(&archive::benchmark(input, output)?)?
             );
         }
+        Commands::BenchmarkLive {
+            input,
+            output,
+            start,
+            end_exclusive,
+        } => {
+            let dates = match (start, end_exclusive) {
+                (Some(start), Some(end)) => Some((*start, *end)),
+                (None, None) => None,
+                _ => bail!("benchmark date range requires both --start and --end-exclusive"),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &archive::benchmark_live_range(input, output, dates).await?
+                )?
+            );
+        }
+        Commands::BenchmarkTrial {
+            input,
+            work_dir,
+            trial,
+        } => archive::benchmark_trial(input, work_dir, trial)?,
+        Commands::DailyReport { date } => {
+            let _lock = maintenance_lock(&cli.data_dir)?;
+            let store = storage::from_env()?;
+            match reporting::write_daily_report(
+                &cli.data_dir,
+                &load_config(&cli)?,
+                store.as_deref(),
+                *date,
+            )
+            .await?
+            {
+                Some(path) => println!("{}", path.display()),
+                None => {
+                    bail!("daily report is held until verified analytical coverage is available")
+                }
+            }
+        }
         Commands::Status => println!("{}", serde_json::to_string_pretty(&health(&cli.data_dir)?)?),
-        Commands::Retention => println!(
+        Commands::Retention {
+            after,
+            limit,
+            quarantine_days,
+            operational_log_days,
+        } => println!(
             "{}",
-            serde_json::to_string_pretty(&storage::retention_report(&cli.data_dir)?)?
+            serde_json::to_string_pretty(&storage::retention_report_with_policy(
+                &cli.data_dir,
+                after.as_deref(),
+                *limit,
+                storage::RetentionPolicy {
+                    quarantine_days: *quarantine_days,
+                    operational_log_days: *operational_log_days
+                }
+            )?)?
         ),
         Commands::CachePrune => {
             let _lock = maintenance_lock(&cli.data_dir)?;
@@ -256,11 +376,20 @@ fn shutdown_token() -> CancellationToken {
 async fn run(config: Config, cli: &Cli) -> Result<()> {
     fs::create_dir_all(&cli.data_dir)?;
     let shutdown = shutdown_token();
-    let mut command = Command::new("nice");
+    let executable = std::env::current_exe()?;
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = Command::new("nice");
+        command.arg("-n").arg("10").arg(executable);
+        command
+    };
+    #[cfg(not(unix))]
+    let mut command = Command::new(executable);
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        command.env("MALLOC_ARENA_MAX", "2");
+    }
     command
-        .arg("-n")
-        .arg("10")
-        .arg(std::env::current_exe()?)
         .arg("--config")
         .arg(&cli.config)
         .arg("--data-dir")
@@ -269,29 +398,31 @@ async fn run(config: Config, cli: &Cli) -> Result<()> {
         .arg(&cli.profile)
         .arg("worker")
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    let mut child = command
-        .spawn()
-        .context("start lower-priority maintenance process")?;
+        .stderr(Stdio::inherit());
+    let worker_shutdown = CancellationToken::new();
+    let worker_task = tokio::spawn({
+        let token = worker_shutdown.clone();
+        async move {
+            let result = supervisor::supervise(command, token).await;
+            if let Err(error) = &result {
+                tracing::error!(error=%format!("{error:#}"), "maintenance supervisor stopped; collection continues");
+            }
+            result
+        }
+    });
     let health_data = cli.data_dir.clone();
     let health_token = shutdown.clone();
     let health_task = tokio::spawn(serve_health(health_data, health_token));
-    let collection = collector::collect(config, cli.data_dir.clone(), shutdown.clone());
-    tokio::pin!(collection);
-    let result = tokio::select! {
-        result=&mut collection=>result,
-        status=child.wait()=>{shutdown.cancel();let _=(&mut collection).await;bail!("maintenance process exited: {:?}",status?);}
-    };
+    let collection = collector::collect(config, cli.data_dir.clone(), shutdown.clone()).await;
     shutdown.cancel();
-    child.start_kill()?;
-    let _ = child.wait().await;
-    health_task.await??;
-    result
+    worker_shutdown.cancel();
+    let worker_result = worker_task.await;
+    let health_result = health_task.await;
+    collection?;
+    worker_result.context("join maintenance supervisor")??;
+    health_result.context("join health listener")?
 }
 async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> Result<()> {
-    fs::create_dir_all(&data)?;
-    let lock = maintenance_lock(&data)?;
     let store = storage::from_env()?;
     if store.is_none() {
         tracing::warn!(
@@ -306,16 +437,22 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
     });
     let mut interval = tokio::time::interval(Duration::from_secs(300));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut compactions = tokio::task::JoinSet::new();
+    let mut background = tokio::task::JoinSet::new();
+    let mut prefer_report = true;
     loop {
         tokio::select! {
             _=shutdown.cancelled()=>break,
             result=&mut static_task=>{result??;bail!("static worker stopped unexpectedly");},
-            Some(result) = compactions.join_next(), if !compactions.is_empty() => {
+            Some(result) = background.join_next(), if !background.is_empty() => {
                 match result? {
-                    Ok(true) => interval.reset_immediately(),
-                    Ok(false) => {},
-                    Err(error) => tracing::error!(error=%format!("{error:#}"), "compaction failed; previous generations retained"),
+                    Ok(worked) => {
+                        prefer_report = worked;
+                        if worked { interval.reset_immediately(); }
+                    },
+                    Err(error) => {
+                        prefer_report = false;
+                        tracing::error!(error=%format!("{error:#}"), "background maintenance failed; previous generations retained");
+                    },
                 }
             }
             _=interval.tick()=>{
@@ -332,10 +469,19 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
                         Ok(None) => {},
                         Err(error) => tracing::error!(error=%format!("{error:#}"), "remote restore audit failed; retention remains disabled"),
                     }
-                    if compactions.is_empty() {
-                        match storage::prune_local_cache(&data, store.as_ref()).await {
-                            Ok(report) => tracing::info!(report=%serde_json::to_string(&report)?, "local cache maintenance complete"),
-                            Err(error) => tracing::error!(error=%format!("{error:#}"), "local cache cleanup failed; remote history retained"),
+                    if background.is_empty() {
+                        let defer_cleanup = if prefer_report {
+                            reporting::needs_daily_reports(&data)
+                        } else {
+                            Ok(false)
+                        };
+                        match defer_cleanup {
+                            Ok(false) => match storage::prune_local_cache(&data, store.as_ref()).await {
+                                Ok(report) => tracing::info!(report=%serde_json::to_string(&report)?, "local cache maintenance complete"),
+                                Err(error) => tracing::error!(error=%format!("{error:#}"), "local cache cleanup failed; remote history retained"),
+                            },
+                            Ok(true) => {},
+                            Err(error) => tracing::error!(error=%format!("{error:#}"), "daily coverage check failed; local cache retained"),
                         }
                         if let Err(error) = storage::hydrate_for_compaction(&data, store.as_ref(), None).await {
                             tracing::error!(error=%format!("{error:#}"), "compaction recovery failed; continuing raw collection and uploads");
@@ -343,15 +489,26 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
                         }
                     }
                 }
-                if compactions.is_empty() {
+                if background.is_empty() {
                     let dir = data.clone();
-                    compactions.spawn_blocking(move || compact_pending_days(&dir));
+                    let report_config = config.clone();
+                    let report_store = store.clone();
+                    background.spawn(async move {
+                        let compact_dir = dir.clone();
+                        if tokio::task::spawn_blocking(move || compact_pending_days(&compact_dir)).await?? {
+                            // Publish the new Parquet before deriving reports from its coverage.
+                            return Ok(true);
+                        }
+                        if reporting::write_daily_reports(&dir, &report_config, report_store.as_deref()).await? {
+                            return Ok(true);
+                        }
+                        worker_benchmark::run_requested(&dir).await
+                    });
                 }
             }
         }
     }
     static_task.await??;
-    drop(lock);
     Ok(())
 }
 fn maintenance(data: &Path) -> Result<()> {
@@ -406,6 +563,11 @@ fn compact_pending_days(data: &Path) -> Result<bool> {
                 .context("invalid date")?
                 .and_utc()
                 .timestamp_millis();
+            if journal.offline_recovery_pending(start, end)? {
+                tracing::info!(%date, "daily compaction waiting for durable outage-gap recovery");
+                date = next;
+                continue;
+            }
             let db = rusqlite::Connection::open(data.join("archive.sqlite"))?;
             let watermark:i64=db.query_row("SELECT COALESCE(MAX(sequence),0) FROM captures WHERE scheduled_at>=?1 AND scheduled_at<?2",[start,end],|r|r.get(0))?;
             let state = format!("compacted:{date}");
@@ -499,6 +661,10 @@ fn health(data: &Path) -> Result<serde_json::Value> {
     let backlog_age =
         oldest_pending.map(|timestamp| (Utc::now().timestamp_millis() - timestamp).max(0) / 1000);
     let uploaded_bytes:i64=db.query_row("SELECT COALESCE(SUM(json_extract(value,'$.bytes')),0) FROM state WHERE key LIKE 'uploaded:%'",[],|r|r.get(0))?;
+    let recovery_ranges: i64 = db.query_row(
+        "SELECT COUNT(*) FROM state, json_each(CASE WHEN state.key GLOB 'collector.recovery.*' THEN state.value ELSE '[]' END) WHERE state.key GLOB 'collector.recovery.*'",
+        [], |row| row.get(0),
+    )?;
     let free = fs2::available_space(data)?;
     let total = fs2::total_space(data)?;
     Ok(serde_json::json!({
@@ -520,6 +686,7 @@ fn health(data: &Path) -> Result<serde_json::Value> {
         "empty_feeds_last_24h": stats.empty_feeds,
         "observed_payload_bytes_last_24h": stats.observed_payload_bytes,
         "uploaded_bytes_total": uploaded_bytes,
+        "offline_recovery_pending_ranges": recovery_ranges,
         "oldest_unuploaded_age_seconds": backlog_age,
         "upload_backlog_warning": backlog_age.is_some_and(|age| age > 900),
         "feeds": feeds,

@@ -25,7 +25,7 @@ const HEALTH_GROUPS: &str = "
 const HEALTH_COUNTS: &str = "
     COUNT(*) AS attempts,
     COUNT(json_extract(record, '$.started_at')) AS starts,
-    COUNT(CASE WHEN json_extract(record, '$.started_at') - scheduled_at <= 5000 THEN 1 END) AS on_time,
+    COUNT(CASE WHEN json_extract(record, '$.started_at') - scheduled_at BETWEEN 0 AND 5000 THEN 1 END) AS on_time,
     COUNT(CASE WHEN json_extract(record, '$.started_at') - scheduled_at > 5000 THEN 1 END) AS late,
     COUNT(CASE WHEN json_extract(record, '$.validation_status') = 'valid'
                 AND json_extract(record, '$.entity_count') = 0 THEN 1 END) AS empty,
@@ -341,7 +341,11 @@ impl Journal {
         self.store_payload(hash, payload)
     }
 
-    pub(crate) fn commit_gaps(&mut self, captures: &[Capture]) -> Result<()> {
+    pub(crate) fn commit_gaps(
+        &mut self,
+        captures: &[Capture],
+        state: Option<(&str, &str)>,
+    ) -> Result<()> {
         let transaction = self.db.transaction()?;
         for capture in captures {
             ensure!(
@@ -352,9 +356,45 @@ impl Journal {
             );
             insert_capture(&transaction, capture)?;
         }
+        if let Some((key, value)) = state {
+            write_state(&transaction, key, value)?;
+        }
         transaction
             .commit()
             .context("commit skipped slots to archive journal")
+    }
+
+    /// Whether unsettled offline slots may still change the half-open range.
+    pub fn offline_recovery_pending(&self, start_ms: i64, end_ms: i64) -> Result<bool> {
+        ensure!(
+            start_ms < end_ms,
+            "offline recovery check needs a nonempty range"
+        );
+        Ok(self.db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM state, json_each(
+                    CASE WHEN state.key GLOB 'collector.recovery.*' THEN state.value ELSE '[]' END
+                ) AS gap
+                WHERE state.key GLOB 'collector.recovery.*'
+                  AND json_extract(gap.value, '$.next_at') < ?2
+                  AND json_extract(gap.value, '$.end_at') > ?1
+             )",
+            params![start_ms, end_ms],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn next_recovery_state(&self, after: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT key,value FROM state
+             WHERE key GLOB 'collector.recovery.*' AND key > ?1 AND value != '[]'
+             ORDER BY key LIMIT 1",
+                [after],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
     fn store_payload(&self, hash: &str, payload: &[u8]) -> Result<()> {
@@ -806,6 +846,19 @@ impl Journal {
     /// Exact combined rolling counts from current captures and evicted minute
     /// buckets. A partial restore remains covered by its rollup until completion.
     pub fn capture_health(&self, since_ms: i64) -> Result<CaptureHealth> {
+        self.capture_health_between(since_ms, None)
+    }
+
+    /// Exact half-open range [since_ms, end_ms) with UTC minute-aligned boundaries.
+    pub fn capture_health_range(&self, since_ms: i64, end_ms: i64) -> Result<CaptureHealth> {
+        ensure!(
+            end_ms >= since_ms && end_ms.rem_euclid(MINUTE_MS) == 0,
+            "health end must be UTC minute-aligned and at or after the cutoff"
+        );
+        self.capture_health_between(since_ms, Some(end_ms))
+    }
+
+    fn capture_health_between(&self, since_ms: i64, end_ms: Option<i64>) -> Result<CaptureHealth> {
         ensure!(
             since_ms.rem_euclid(MINUTE_MS) == 0,
             "health cutoff must be UTC minute-aligned"
@@ -835,14 +888,15 @@ impl Journal {
                         SUM(late), SUM(empty), SUM(payload_bytes)
                  FROM (
                      SELECT {HEALTH_GROUPS}, {HEALTH_COUNTS} FROM captures AS c
-                     WHERE scheduled_at >= ?1 AND {LIVE_HEALTH_ROWS}
+                     WHERE scheduled_at >= ?1 AND (?2 IS NULL OR scheduled_at < ?2)
+                       AND {LIVE_HEALTH_ROWS}
                      GROUP BY outcome, gap
                      UNION ALL
                      SELECT outcome, gap, attempts, starts, on_time, late, empty, payload_bytes
-                     FROM evicted_health WHERE minute_at >= ?1
+                     FROM evicted_health WHERE minute_at >= ?1 AND (?2 IS NULL OR minute_at < ?2)
                  ) GROUP BY outcome, gap"
             ))?;
-            let mut rows = statement.query([since_ms])?;
+            let mut rows = statement.query(params![since_ms, end_ms])?;
             while let Some(row) = rows.next()? {
                 let outcome: String = row.get(0)?;
                 let gap: String = row.get(1)?;
@@ -1267,6 +1321,8 @@ mod tests {
         let reader = Journal::open_readonly(data.path())?;
         assert_eq!(serde_json::to_value(reader.capture_health(0)?)?, health);
         assert_eq!(reader.capture_health(60_000)?.attempts, 1);
+        assert_eq!(reader.capture_health_range(0, 60_000)?.attempts, 2);
+        assert_eq!(reader.capture_health_range(60_000, 120_000)?.attempts, 1);
         assert_eq!(reader.last_scheduled(&first.feed_id)?, Some(61_000));
         assert_eq!(reader.latest_sequence()?, 3);
         let mut reopened = Journal::open(data.path())?;
@@ -1298,9 +1354,15 @@ mod tests {
         assert!(reopened.evict_partition(&marker)?);
         assert_eq!(serde_json::to_value(reader.capture_health(0)?)?, health);
 
-        reopened.commit(&capture(86_401_000, None), None)?;
+        let mut early = capture(86_401_000, None);
+        early.started_at = Some(early.scheduled_at - 1);
+        reopened.commit(&early, None)?;
         assert_eq!(reopened.latest_sequence()?, 4);
         assert_eq!(reopened.captures_after(3, 1)?[0].0, 4);
+        let following_day = reader.capture_health_range(86_400_000, 86_460_000)?;
+        assert_eq!(following_day.request_starts, 1);
+        assert_eq!(following_day.on_time_starts, 0);
+        assert_eq!(following_day.late_starts, 0);
         Ok(())
     }
 
