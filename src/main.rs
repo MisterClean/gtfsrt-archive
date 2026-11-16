@@ -487,6 +487,7 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
                 let dir=data.clone();
                 let result=tokio::task::spawn_blocking(move||maintenance(&dir)).await?;
                 if let Err(error)=result{tracing::error!(error=%format!("{error:#}"),"maintenance failed; retaining all local data");}
+                let compact_before = archive::schedule::compaction_date_cutoff(Utc::now())?;
                 if let Some(store) = &store {
                     match storage::upload_outbox(&data, Arc::clone(store)).await {
                         Ok(count) => tracing::info!(count, "upload verification complete"),
@@ -516,7 +517,7 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
                             Ok(true) => {},
                             Err(error) => tracing::error!(error=%format!("{error:#}"), "daily coverage check failed; local cache retained"),
                         }
-                        if let Err(error) = storage::hydrate_for_compaction(&data, store.as_ref(), None).await {
+                        if let Err(error) = storage::hydrate_pending_compactions(&data, store.as_ref(), compact_before).await {
                             tracing::error!(error=%format!("{error:#}"), "compaction recovery failed; continuing raw collection and uploads");
                             continue;
                         }
@@ -528,11 +529,11 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
                     let report_store = store.clone();
                     background.spawn(async move {
                         let compact_dir = dir.clone();
-                        if tokio::task::spawn_blocking(move || compact_pending_days(&compact_dir)).await?? {
+                        if tokio::task::spawn_blocking(move || compact_pending_days(&compact_dir, compact_before)).await?? {
                             // Publish the new Parquet before deriving reports from its coverage.
                             return Ok(true);
                         }
-                        match storage::prepare_compatibility(&dir, &report_config, report_store.as_deref()).await {
+                        match storage::prepare_compatibility_before(&dir, &report_config, report_store.as_deref(), compact_before).await {
                             Ok(true) => return Ok(true),
                             Ok(false) => {},
                             Err(error) => tracing::error!(error=%format!("{error:#}"), "compatible export has blocked partitions; continuing daily reporting"),
@@ -540,7 +541,7 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
                         if reporting::write_daily_reports(&dir, &report_config, report_store.as_deref()).await? {
                             return Ok(true);
                         }
-                        worker_benchmark::run_requested(&dir).await
+                        worker_benchmark::run_requested_before(&dir, compact_before).await
                     });
                 }
             }
@@ -585,9 +586,8 @@ fn maintenance(data: &Path) -> Result<()> {
 
 /// Runs independently of the five-minute export/upload loop. Cache eviction and
 /// rehydration wait until this job finishes, so its immutable inputs stay local.
-fn compact_pending_days(data: &Path) -> Result<bool> {
+fn compact_pending_days(data: &Path, compact_before: NaiveDate) -> Result<bool> {
     let journal = Journal::open(data)?;
-    let now = Utc::now();
     let mut worked = false;
     let db = rusqlite::Connection::open(data.join("archive.sqlite"))?;
     let oldest: Option<i64> =
@@ -597,7 +597,7 @@ fn compact_pending_days(data: &Path) -> Result<bool> {
             .context("invalid journal timestamp")?
             .date_naive();
         // A sequence watermark detects late captures for already compacted days.
-        while date < now.date_naive() {
+        while date < compact_before {
             let start = date
                 .and_hms_opt(0, 0, 0)
                 .context("invalid date")?

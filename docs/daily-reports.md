@@ -3,7 +3,8 @@
 The maintenance worker writes a report for each closed UTC capture date after
 its raw archive and complete Parquet coverage have matching verified upload
 receipts. It uploads these reports with the ordinary outbox. A failed or late
-compaction leaves that date pending and emits a warning after 06:00 UTC. Report
+compaction leaves that date pending and emits a warning after 4 a.m. Central
+(10:00 UTC during standard time and 09:00 UTC during daylight time). Report
 generation runs in the background so five-minute exports and uploads continue.
 
 Find immutable reports at
@@ -19,7 +20,8 @@ The report includes:
 - Feed-header age and vehicle-observation age separately. Initial stale thresholds
   are 120 and 180 seconds respectively; missing and future timestamps are separate
   counters. A recent header does not establish that its vehicles are current.
-- Verified Parquet publication time and whether the 06:00 UTC target was met.
+- Verified Parquet publication time and whether the coverage deadline was met.
+  The report stores the deadline as a UTC timestamp.
 - Raw and quarantine pack bytes, Parquet bytes by table, valid-data compression
   ratios, and source hashes. Invalid payload bytes do not enter valid-data ratios.
 - Observed successful PUT bytes and separately verified receipt bytes. Legacy

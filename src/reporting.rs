@@ -11,6 +11,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use tokio::task::spawn_blocking;
 
+use crate::archive::schedule::parquet_deadline_ms;
 use crate::archive::{self, ArchiveManifest};
 use crate::config::{Config, FeedKind};
 use crate::journal::{CaptureHealth, Journal};
@@ -23,7 +24,6 @@ use crate::storage::{self, UploadDestination, UploadReceipt};
 const REPORT_VERSION: u32 = 1;
 const REPORT_PREFIX: &str = "validation/reports/daily/v1";
 const DESTINATION_BINDING: &str = "upload_destination_sha256_v1";
-const HOUR_MS: i64 = 3_600_000;
 const HEADER_STALE_SECONDS: u64 = 120;
 const VEHICLE_STALE_SECONDS: u64 = 180;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
@@ -552,15 +552,14 @@ pub async fn write_daily_report(
         .map(|p| p.source.verified_at)
         .max()
         .context("missing Parquet coverage")?;
-    let deadline = plan.end + 6 * HOUR_MS;
     let report = DailyReport {
         schema_version: REPORT_VERSION,
         capture_date_utc: date,
         start_ms: plan.start,
         end_exclusive_ms: plan.end,
-        parquet_deadline_ms: deadline,
+        parquet_deadline_ms: plan.parquet_deadline_ms,
         parquet_coverage_verified_ms: verified_at,
-        parquet_deadline_met: verified_at <= deadline,
+        parquet_deadline_met: verified_at <= plan.parquet_deadline_ms,
         source_set_sha256: plan.marker.source_set_sha256.clone(),
         config_version_for_schedule_proof: config.version.clone(),
         schedule_coverage: if full_schedule {
@@ -593,6 +592,7 @@ pub async fn write_daily_report(
 struct DayPlan {
     start: i64,
     end: i64,
+    parquet_deadline_ms: i64,
     marker: ReportMarker,
     health: CaptureHealth,
     partitions: Vec<Partition>,
@@ -719,11 +719,12 @@ fn plan_day(data: &Path, date: NaiveDate) -> Result<Option<(File, PlannedDay)>> 
     }
     let journal = Journal::open(data)?;
     let (start, end) = bounds(date)?;
+    let deadline = parquet_deadline_ms(date)?;
     let Some(day) = closed_days(data)?.remove(&date) else {
         hold(
             &journal,
             date,
-            end,
+            deadline,
             Coverage::default(),
             "No durable capture coverage",
         )?;
@@ -734,7 +735,7 @@ fn plan_day(data: &Path, date: NaiveDate) -> Result<Option<(File, PlannedDay)>> 
         hold(
             &journal,
             date,
-            end,
+            deadline,
             coverage,
             "Durable offline slots are still being recovered",
         )?;
@@ -749,7 +750,7 @@ fn plan_day(data: &Path, date: NaiveDate) -> Result<Option<(File, PlannedDay)>> 
         hold(
             &journal,
             date,
-            end,
+            deadline,
             coverage,
             "Complete Parquet generation or matching upload receipts pending",
         )?;
@@ -765,7 +766,7 @@ fn plan_day(data: &Path, date: NaiveDate) -> Result<Option<(File, PlannedDay)>> 
         hold(
             &journal,
             date,
-            end,
+            deadline,
             coverage,
             "Complete verified raw archive coverage pending",
         )?;
@@ -811,6 +812,7 @@ fn plan_day(data: &Path, date: NaiveDate) -> Result<Option<(File, PlannedDay)>> 
         PlannedDay::Ready(Box::new(DayPlan {
             start,
             end,
+            parquet_deadline_ms: deadline,
             marker,
             health,
             partitions,
@@ -823,11 +825,10 @@ fn plan_day(data: &Path, date: NaiveDate) -> Result<Option<(File, PlannedDay)>> 
 fn hold(
     journal: &Journal,
     date: NaiveDate,
-    end: i64,
+    deadline: i64,
     coverage: Coverage,
     reason: &str,
 ) -> Result<()> {
-    let deadline = end + 6 * HOUR_MS;
     if Utc::now().timestamp_millis() < deadline {
         return Ok(());
     }
@@ -838,7 +839,7 @@ fn hold(
         return Ok(());
     }
     journal.set_state(&key, &encoded)?;
-    tracing::warn!(%date, reason, attempts = coverage.attempts, "daily report held after 06:00 UTC coverage deadline");
+    tracing::warn!(%date, reason, deadline_ms = deadline, attempts = coverage.attempts, "daily report held after Parquet coverage deadline");
     Ok(())
 }
 
@@ -1118,7 +1119,7 @@ fn publish_day(
     raw::durable_write(&path, &serde_json::to_vec_pretty(report)?)?;
     journal.set_state(&report_state_key(date), &serde_json::to_string(marker)?)?;
     if !report.parquet_deadline_met {
-        tracing::warn!(%date, deadline_ms = report.parquet_deadline_ms, verified_ms = report.parquet_coverage_verified_ms, "daily Parquet coverage verified after 06:00 UTC deadline");
+        tracing::warn!(%date, deadline_ms = report.parquet_deadline_ms, verified_ms = report.parquet_coverage_verified_ms, "daily Parquet coverage verified after deadline");
     }
     let mut static_resolutions = BTreeMap::new();
     for linkage in report.static_linkage.values().flatten() {
@@ -1189,6 +1190,7 @@ mod tests {
     use crate::journal::EvictedPartition;
     use crate::model::SCHEMA_VERSION;
 
+    const HOUR_MS: i64 = 3_600_000;
     const DAY_MS: i64 = 24 * HOUR_MS;
     const EMPTY_FEED: &[u8] = b"\x0a\x05\x0a\x032.0";
 
@@ -1353,7 +1355,7 @@ mod tests {
         );
         assert!(!outbox.join(REPORT_PREFIX).exists());
 
-        let verified_at = DAY_MS + 7 * HOUR_MS;
+        let verified_at = DAY_MS + 11 * HOUR_MS;
         seed_receipts(&journal, &outbox, verified_at)?;
         journal.set_state("raw_uploaded_sequence", "2")?;
         let partition = EvictedPartition {
@@ -1373,6 +1375,7 @@ mod tests {
         let report: serde_json::Value = serde_json::from_slice(&fs::read(&report_path)?)?;
         assert_eq!(report["journal_metrics"]["attempts"], 2);
         assert_eq!(report["schedule_coverage"], "partial_or_unproven");
+        assert_eq!(report["parquet_deadline_ms"], DAY_MS + 10 * HOUR_MS);
         assert_eq!(report["parquet_deadline_met"], false);
         assert_eq!(report["parquet_coverage_verified_ms"], verified_at);
         assert_eq!(

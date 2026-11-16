@@ -28,9 +28,10 @@ one replica and a mounted `/data` volume;
 its filesystem lock also prevents overlapping collectors. No public domain is
 needed. `/health` exposes operational counts on Railway's internal health port.
 
-Do not wait a day before making a remote backup. Compress recent batches locally
-and upload every five minutes; compact yesterday's observations into Parquet.
-This separates polling reliability from file sizing. Raw upload blocks use
+The worker packs and uploads raw captures every five minutes. The previous UTC
+day becomes eligible for Parquet compaction at 2 a.m. Central (08:00 UTC during
+standard time and 07:00 UTC during daylight time). On spring-forward day the
+batch opens at 3 a.m. Central. Raw upload blocks use
 Zstandard level 9; the latency-sensitive local spool uses level 3. Compression candidates are benchmarked rather than assuming
 the highest compression level is cheapest.
 

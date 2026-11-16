@@ -92,6 +92,10 @@ disabled until the publisher's validator behavior is verified.
   This is a recent-rate forecast, not a prediction of scheduled cleanup or other
   disk activity. The worker samples during maintenance, at most once per minute;
   health requests read the cached sample without scanning the payload directory.
+- The worker starts normal compaction on the first maintenance pass at or
+  after 2 a.m. Central. On spring-forward day that is 3 a.m. Central.
+  Once a UTC date is eligible, the worker can retry it on subsequent passes
+  and recompact it if late captures arrive.
 - Keep the previous generation when a compaction or validation pass fails.
   Diagnose the logged error, then rerun `gtfsrt-archive compact --date YYYY-MM-DD`
   when the maintenance compactor is idle. Validate the resulting manifest and
@@ -196,8 +200,9 @@ rollups preserve health counts across cache removal and interrupted rehydration;
 the rolling report's cutoff is rounded down to a UTC minute and is included as
 `metrics_window_start_ms`. Cache pruning pauses while compaction is active, and
 five-minute raw export/upload continues independently of that compaction job.
-Volume capacity still needs to cover the current day, temporary compaction output,
-rehydration scratch space and the 15% collection reserve. Manifests, receipts,
+Volume capacity still needs to cover captures awaiting the nightly batch,
+temporary compaction output, rehydration scratch space and the 15% collection
+reserve. Manifests, receipts,
 rollups and static versions remain local and grow more slowly than the payloads.
 
 Read [daily reports](daily-reports.md) for closed-day completeness, stale-vehicle

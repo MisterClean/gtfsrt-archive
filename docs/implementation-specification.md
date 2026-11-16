@@ -315,7 +315,7 @@ These are proposed targets for the collector, not guarantees about agency availa
 | Scheduled request starts | At least 99% within 5 seconds of due time during healthy operation |
 | Per-endpoint failures | Alert after three consecutive failed scheduled attempts |
 | Upload backlog | Warn when oldest unuploaded capture exceeds 15 minutes |
-| Parquet availability | Previous UTC day committed by 06:00 UTC |
+| Parquet availability | Previous UTC day's lossless Parquet verified in B2 by 4 a.m. Central |
 | Local disk | Warn at 70%; urgent at 85% |
 | Compaction coverage | Every successful capture represented or explicitly held for investigation |
 | Schema loss | Zero silently discarded fields |

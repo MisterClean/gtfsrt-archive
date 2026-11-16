@@ -190,8 +190,9 @@ ARCHIVE_BENCHMARK_END_EXCLUSIVE=2026-11-15
 ```
 
 Use an ID of 1–64 ASCII letters, digits, underscores, or hyphens. The half-open
-range must cover closed UTC dates. The worker runs the request when compaction
-and daily reporting are idle. Children inherit the worker's Linux address-space
+range must cover closed UTC dates. The worker waits until all requested dates
+are eligible for nightly compaction and compaction and daily reporting are idle.
+Children inherit the worker's Linux address-space
 limit and process priority. The report records the process limits and peak
 virtual address space on Linux, along with the count of partitions and replay
 shards restored from B2 and the bytes verified during preparation.

@@ -3,6 +3,7 @@
 mod benchmark;
 mod encode;
 mod live_benchmark;
+pub mod schedule;
 mod schema;
 mod verify;
 
