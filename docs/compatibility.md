@@ -50,6 +50,8 @@ format by itself.
 Partitions use the actual request-start UTC date; `fetch_timestamp` is a UTC
 microsecond timestamp. Exports combine the current and preceding scheduled-day
 source manifests so a delayed request at midnight is assigned correctly.
+Automatic exports begin after the fetch day becomes eligible for the nightly
+Parquet compaction batch at 2 a.m. Central the following day.
 `source_file` is a logical upstream-shaped observation identifier. It does not
 promise a separately stored `.pb` object at that path; reconstruct original bytes
 using the lossless archive and its attempt identifiers.

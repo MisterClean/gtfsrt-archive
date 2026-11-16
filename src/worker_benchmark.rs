@@ -265,9 +265,17 @@ fn summary(report: &Value) -> Value {
 /// Each ID is single-use. Interrupted IDs become terminal when the next worker
 /// reads them. The next eligible request clears abandoned workspace data.
 pub async fn run_requested(data: &Path) -> Result<bool> {
+    run_requested_before(data, Utc::now().date_naive()).await
+}
+
+/// Defer requests that include a UTC date awaiting the nightly batch.
+pub async fn run_requested_before(data: &Path, compact_before: NaiveDate) -> Result<bool> {
     let Some(request) = Request::read()? else {
         return Ok(false);
     };
+    if request.end_exclusive > compact_before {
+        return Ok(false);
+    }
     let outbox = data.join("outbox");
     let scratch = data.join(SCRATCH);
     let bench = archive::benchmark_live_range(

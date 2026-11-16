@@ -263,15 +263,25 @@ pub async fn prepare_compatibility(
     config: &Config,
     destination: Option<&UploadDestination>,
 ) -> Result<bool> {
+    prepare_compatibility_before(data, config, destination, Utc::now().date_naive()).await
+}
+
+/// Prepare one eligible UTC fetch day. A day becomes eligible together with
+/// its scheduled-day source so the previous day's spillover cannot publish alone.
+pub async fn prepare_compatibility_before(
+    data: &Path,
+    config: &Config,
+    destination: Option<&UploadDestination>,
+    compact_before: NaiveDate,
+) -> Result<bool> {
     enable_compatibility(data, config)?;
     let sources = latest_sources(data)?;
-    let today = Utc::now().date_naive();
     let mut targets = BTreeSet::new();
     for (agency, date) in sources.keys() {
-        if *date < today {
+        if *date < compact_before {
             targets.insert((agency.clone(), *date));
         }
-        if let Some(next) = date.succ_opt().filter(|next| *next < today) {
+        if let Some(next) = date.succ_opt().filter(|next| *next < compact_before) {
             targets.insert((agency.clone(), next));
         }
     }

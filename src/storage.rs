@@ -6,12 +6,17 @@ mod outage_test;
 mod publication;
 mod retention;
 
-pub use publication::{enable_compatibility, prepare_compatibility, publish_compatibility};
+pub use publication::{
+    enable_compatibility, prepare_compatibility, prepare_compatibility_before,
+    publish_compatibility,
+};
 
 pub use audit::{
     ParquetRestore, RESTORE_AUDIT_STATE, RawRestoreSample, RestoreAudit, audit_remote_restore,
 };
-pub use cache::{CachePrune, hydrate_for_compaction, prune_local_cache};
+pub use cache::{
+    CachePrune, hydrate_for_compaction, hydrate_pending_compactions, prune_local_cache,
+};
 pub use retention::{
     RetentionPolicy, RetentionReport, retention_report, retention_report_page,
     retention_report_with_policy,

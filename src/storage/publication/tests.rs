@@ -12,6 +12,57 @@ const AGENCY: &str = "sample";
 const FEED: &str = "sample-vehicle";
 const DAY_MS: i64 = 86_400_000;
 
+#[tokio::test]
+async fn nightly_projection_waits_for_the_fetch_days_scheduled_source() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.capture("spillover", DAY_MS - 1, DAY_MS)?;
+    fixture.compact()?;
+    let scheduled_day = fixture.day;
+    let fetch_day = scheduled_day.succ_opt().unwrap();
+    let next_day = fetch_day.succ_opt().unwrap();
+    fixture.prepare(scheduled_day).await?;
+    fixture.capture("same-day", DAY_MS + 30_000, DAY_MS + 30_000)?;
+
+    assert!(
+        !prepare_compatibility_before(
+            fixture.data(),
+            &fixture.config,
+            Some(fixture.destination.as_ref()),
+            fetch_day,
+        )
+        .await?
+    );
+    assert!(
+        fixture
+            .journal
+            .get_state(&format!("{JOB_PREFIX}{AGENCY}:{fetch_day}"))?
+            .is_none()
+    );
+
+    fixture.day = fetch_day;
+    fixture.compact()?;
+    assert!(
+        prepare_compatibility_before(
+            fixture.data(),
+            &fixture.config,
+            Some(fixture.destination.as_ref()),
+            next_day,
+        )
+        .await?
+    );
+    let value = fixture
+        .journal
+        .get_state(&format!("{JOB_PREFIX}{AGENCY}:{fetch_day}"))?
+        .context("projection job missing after the nightly batch")?;
+    let job: ExportJob = serde_json::from_str(&value)?;
+    let manifest: CompatManifest = serde_json::from_slice(&fs::read(
+        fixture.data().join("outbox").join(job.manifest_key),
+    )?)?;
+    let source_dates: Vec<_> = manifest.sources.iter().map(|source| source.date).collect();
+    assert_eq!(source_dates, [scheduled_day, fetch_day]);
+    Ok(())
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     config: Config,

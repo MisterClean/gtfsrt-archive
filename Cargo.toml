@@ -13,6 +13,7 @@ arrow-array = "60.1"
 arrow-schema = "60.1"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10.4"
 clap = { version = "4.6", features = ["derive", "env"] }
 csv = "1.4"
 fs2 = "0.4"

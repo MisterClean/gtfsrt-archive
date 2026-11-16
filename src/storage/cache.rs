@@ -87,22 +87,53 @@ pub async fn hydrate_for_compaction(
     destination: &UploadDestination,
     date: Option<NaiveDate>,
 ) -> Result<usize> {
-    hydrate(data_dir, destination, date, Journal::open, |path| {
-        Ok((u128::from(fs2::total_space(path)?) * 15).div_ceil(100) as u64)
-    })
+    hydrate(
+        data_dir,
+        destination,
+        date,
+        None,
+        Journal::open,
+        hydration_reserve,
+    )
     .await
+}
+
+/// Restores dirty evicted partitions eligible for the automatic batch.
+/// The caller holds the maintenance lock.
+pub async fn hydrate_pending_compactions(
+    data_dir: &Path,
+    destination: &UploadDestination,
+    compact_before: NaiveDate,
+) -> Result<usize> {
+    hydrate(
+        data_dir,
+        destination,
+        None,
+        Some(compact_before),
+        Journal::open,
+        hydration_reserve,
+    )
+    .await
+}
+
+fn hydration_reserve(path: &Path) -> io::Result<u64> {
+    Ok((u128::from(fs2::total_space(path)?) * 15).div_ceil(100) as u64)
 }
 
 async fn hydrate(
     data_dir: &Path,
     destination: &UploadDestination,
     date: Option<NaiveDate>,
+    compact_before: Option<NaiveDate>,
     open_journal: fn(&Path) -> Result<Journal>,
     disk_reserve: fn(&Path) -> io::Result<u64>,
 ) -> Result<usize> {
     let _upload_lock = lock_uploader(data_dir)?;
     let journal = Journal::open(data_dir)?;
-    let targets = journal.evicted_partitions_needing_restore(date)?;
+    let mut targets = journal.evicted_partitions_needing_restore(date)?;
+    if let Some(cutoff) = compact_before {
+        targets.retain(|partition| partition.date < cutoff);
+    }
     if targets.is_empty() {
         return Ok(0);
     }
@@ -921,6 +952,7 @@ mod tests {
             data,
             destination,
             date,
+            None,
             |path| {
                 let mut journal = Journal::open(path)?;
                 journal.allow_test_restore_space();
