@@ -10,6 +10,7 @@ use gtfsrt_archive::{
 };
 use std::{
     fs::{self, OpenOptions},
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -62,6 +63,13 @@ enum Commands {
     CompatibleExport,
     /// Publish verified query files and catalogs to the compatible B2 namespace.
     CompatiblePublish,
+    /// Publish versioned schedule tables from the already archived static GTFS ZIPs.
+    CompatibleSchedules,
+    /// Stream compatible archive objects over an authenticated, read-only HTTP endpoint.
+    ServeCompatible {
+        #[arg(long, env = "ARCHIVE_GATEWAY_BIND")]
+        bind: Option<SocketAddr>,
+    },
     Validate {
         manifest: PathBuf,
     },
@@ -242,6 +250,33 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await?;
             println!("{count} compatible agency/days published and verified");
+        }
+        Commands::CompatibleSchedules => {
+            let destination = storage::require_store()?;
+            let source = storage::static_read_destination()?;
+            let summary = storage::publish_compatible_schedules(
+                &cli.data_dir,
+                source.as_deref().unwrap_or(&destination),
+                &destination,
+            )
+            .await?;
+            println!("{}", serde_json::to_string(&summary)?);
+            if summary.failed_versions != 0 {
+                bail!("one or more schedule versions failed to publish");
+            }
+        }
+        Commands::ServeCompatible { bind } => {
+            let bind = match bind {
+                Some(bind) => *bind,
+                None => {
+                    let port = std::env::var("PORT").map_or(Ok(8080), |port| port.parse())?;
+                    ([0; 8], port).into()
+                }
+            };
+            let token = std::env::var("ARCHIVE_GATEWAY_TOKEN")
+                .context("ARCHIVE_GATEWAY_TOKEN is required")?;
+            storage::serve_compatible(storage::require_store()?, bind, &token, shutdown_token())
+                .await?;
         }
         Commands::Validate { manifest } => {
             let result = archive::validate(manifest)?;

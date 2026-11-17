@@ -1,10 +1,15 @@
 //! Single-writer S3-compatible upload with SHA-256 read-back verification.
 mod audit;
 mod cache;
+mod gateway;
 #[cfg(test)]
 mod outage_test;
 mod publication;
 mod retention;
+mod schedule_publication;
+
+pub use gateway::serve_compatible;
+pub use schedule_publication::{SchedulePublication, publish_compatible_schedules};
 
 pub use publication::{
     enable_compatibility, prepare_compatibility, prepare_compatibility_before,
@@ -56,6 +61,20 @@ pub struct UploadReceipt {
 }
 
 pub fn from_env() -> Result<Option<Arc<UploadDestination>>> {
+    destination_from_env("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+}
+
+/// A dedicated schedule reader can be scoped to the archived static ZIPs.
+pub fn static_read_destination() -> Result<Option<Arc<UploadDestination>>> {
+    const KEY_ID: &str = "ARCHIVE_STATIC_READ_ACCESS_KEY_ID";
+    const SECRET: &str = "ARCHIVE_STATIC_READ_SECRET_ACCESS_KEY";
+    if std::env::var_os(KEY_ID).is_none() && std::env::var_os(SECRET).is_none() {
+        return Ok(None);
+    }
+    destination_from_env(KEY_ID, SECRET)
+}
+
+fn destination_from_env(key_id: &str, secret: &str) -> Result<Option<Arc<UploadDestination>>> {
     let Ok(bucket) = std::env::var("ARCHIVE_S3_BUCKET") else {
         return Ok(None);
     };
@@ -76,11 +95,9 @@ pub fn from_env() -> Result<Option<Arc<UploadDestination>>> {
         .with_bucket_name(bucket)
         .with_endpoint(endpoint.as_str())
         .with_region(region)
-        .with_access_key_id(
-            std::env::var("AWS_ACCESS_KEY_ID").context("AWS_ACCESS_KEY_ID required")?,
-        )
+        .with_access_key_id(std::env::var(key_id).with_context(|| format!("{key_id} required"))?)
         .with_secret_access_key(
-            std::env::var("AWS_SECRET_ACCESS_KEY").context("AWS_SECRET_ACCESS_KEY required")?,
+            std::env::var(secret).with_context(|| format!("{secret} required"))?,
         )
         .with_virtual_hosted_style_request(false)
         .build()

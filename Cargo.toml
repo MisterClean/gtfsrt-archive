@@ -11,6 +11,7 @@ repository = "https://github.com/MisterClean/gtfsrt-archive"
 anyhow = "1"
 arrow-array = "60.1"
 arrow-schema = "60.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10.4"
@@ -30,6 +31,8 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 toml = "0.9"
@@ -46,7 +49,7 @@ nix = { version = "0.31", features = ["resource", "signal"] }
 protobuf-codegen = "3.7.2"
 
 [dev-dependencies]
-tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 lto = "thin"

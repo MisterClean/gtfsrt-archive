@@ -351,7 +351,11 @@ pub async fn prepare_compatibility_before(
     Ok(false)
 }
 
-async fn replace_bytes(destination: &UploadDestination, key: &str, bytes: Vec<u8>) -> Result<()> {
+pub(super) async fn replace_bytes(
+    destination: &UploadDestination,
+    key: &str,
+    bytes: Vec<u8>,
+) -> Result<()> {
     let expected = sha256(&bytes);
     let size = bytes.len() as u64;
     let path = ObjectPath::parse(key)?;
