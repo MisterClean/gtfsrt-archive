@@ -211,13 +211,7 @@ async fn serve_object(State(gateway): State<Gateway>, request: Request) -> Respo
     }
 
     let store = gateway.destination.store.as_ref();
-    if request.method() == Method::HEAD {
-        return match store.head(&key).await {
-            Ok(meta) => object_response(&key, meta.size, None, Body::empty()),
-            Err(error) => read_error(error),
-        };
-    }
-
+    let head = request.method() == Method::HEAD;
     if let Some(value) = request.headers().get(header::RANGE) {
         let meta = match store.head(&key).await {
             Ok(meta) => meta,
@@ -230,6 +224,11 @@ async fn serve_object(State(gateway): State<Gateway>, request: Request) -> Respo
             )
                 .into_response();
         };
+        // DuckDB-WASM probes HTTP files with a ranged HEAD. Mirror the
+        // range headers it would receive on GET, without fetching a body.
+        if head {
+            return object_response(&key, meta.size, Some(range), Body::empty());
+        }
         let options = GetOptions {
             range: Some(GetRange::Bounded(range.clone())),
             if_match: meta.e_tag,
@@ -247,6 +246,12 @@ async fn serve_object(State(gateway): State<Gateway>, request: Request) -> Respo
         };
     }
 
+    if head {
+        return match store.head(&key).await {
+            Ok(meta) => object_response(&key, meta.size, None, Body::empty()),
+            Err(error) => read_error(error),
+        };
+    }
     match store.get(&key).await {
         Ok(object) => object_response(
             &key,

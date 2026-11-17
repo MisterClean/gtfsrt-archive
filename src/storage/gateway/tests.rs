@@ -76,6 +76,19 @@ async fn reads_stream_length_and_partial_content() -> Result<()> {
     assert_eq!(head.headers()[header::CONTENT_LENGTH], "10");
     assert!(to_bytes(head.into_body(), 10).await?.is_empty());
 
+    let probe = app
+        .clone()
+        .oneshot(
+            request(Method::HEAD, INVENTORY)
+                .header(header::RANGE, "bytes=0-")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(probe.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(probe.headers()[header::CONTENT_RANGE], "bytes 0-9/10");
+    assert_eq!(probe.headers()[header::CONTENT_LENGTH], "10");
+    assert!(to_bytes(probe.into_body(), 10).await?.is_empty());
+
     let full = app
         .clone()
         .oneshot(request(Method::GET, INVENTORY).body(Body::empty())?)
