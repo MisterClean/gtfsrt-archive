@@ -46,7 +46,11 @@ enum Commands {
     /// Collect only (no uploads or compaction).
     Collect,
     /// Background exports, uploads, static checks and daily compaction.
-    Worker,
+    Worker {
+        /// Refresh the archive's projected GTFS schedule catalog after uploads.
+        #[arg(long, env = "ARCHIVE_PUBLISH_COMPATIBLE_SCHEDULES")]
+        publish_compatible_schedules: bool,
+    },
     ValidateConfig,
     Static,
     /// Resolve historical trip/stop references against archived static schedules.
@@ -152,7 +156,7 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let _maintenance_lock = if matches!(&cli.command, Commands::Worker) {
+    let _maintenance_lock = if matches!(&cli.command, Commands::Worker { .. }) {
         supervisor::WorkerLimits::from_env()?.apply()?;
         Some(maintenance_lock(&cli.data_dir)?)
     } else {
@@ -185,7 +189,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let token = shutdown_token();
             collector::collect(config, cli.data_dir, token).await?;
         }
-        Commands::Worker => worker(load_config(&cli)?, cli.data_dir, shutdown_token()).await?,
+        Commands::Worker {
+            publish_compatible_schedules,
+        } => {
+            worker(
+                load_config(&cli)?,
+                cli.data_dir,
+                shutdown_token(),
+                *publish_compatible_schedules,
+            )
+            .await?;
+        }
         Commands::Static => static_gtfs::fetch_static(&load_config(&cli)?, &cli.data_dir).await?,
         Commands::StaticReport { manifest } => {
             let _lock = maintenance_lock(&cli.data_dir)?;
@@ -484,7 +498,13 @@ async fn run(config: Config, cli: &Cli) -> Result<()> {
     worker_result.context("join maintenance supervisor")??;
     health_result.context("join health listener")?
 }
-async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> Result<()> {
+async fn worker(
+    config: Config,
+    data: PathBuf,
+    shutdown: CancellationToken,
+    publish_compatible_schedules: bool,
+) -> Result<()> {
+    const SCHEDULE_REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
     storage::enable_compatibility(&data, &config)?;
     let store = storage::from_env()?;
     if store.is_none() {
@@ -502,6 +522,7 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut background = tokio::task::JoinSet::new();
     let mut prefer_report = true;
+    let mut schedule_refresh_due = publish_compatible_schedules.then(Instant::now);
     loop {
         tokio::select! {
             _=shutdown.cancelled()=>break,
@@ -538,6 +559,12 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
                             Ok(count) if count > 0 => tracing::info!(count, "compatible archive published and verified"),
                             Ok(_) => {},
                             Err(error) => tracing::error!(error=%format!("{error:#}"), "compatible publication failed; source cleanup remains gated"),
+                        }
+                        if schedule_refresh_due.is_some_and(|due| Instant::now() >= due) {
+                            if let Err(error) = refresh_worker_schedules(&data, store).await {
+                                tracing::error!(error=%format!("{error:#}"), "compatible schedule refresh failed");
+                            }
+                            schedule_refresh_due = Some(Instant::now() + SCHEDULE_REFRESH_INTERVAL);
                         }
                         let defer_cleanup = if prefer_report {
                             reporting::needs_daily_reports(&data)
@@ -585,6 +612,25 @@ async fn worker(config: Config, data: PathBuf, shutdown: CancellationToken) -> R
     static_task.await??;
     Ok(())
 }
+
+async fn refresh_worker_schedules(data: &Path, store: &storage::UploadDestination) -> Result<()> {
+    if !maintenance_has_space(data)? {
+        tracing::warn!("disk pressure: compatible schedule refresh deferred");
+        return Ok(());
+    }
+    let summary = storage::publish_compatible_schedules(data, store, store).await?;
+    tracing::info!(
+        checked_versions = summary.checked_versions,
+        published_versions = summary.published_versions,
+        reused_versions = summary.reused_versions,
+        catalog_sources = summary.catalog_sources,
+        catalog_versions = summary.catalog_versions,
+        failed_versions = summary.failed_versions,
+        "compatible schedule refresh finished"
+    );
+    Ok(())
+}
+
 fn maintenance(data: &Path) -> Result<()> {
     let journal = Journal::open(data)?;
     // Bound each pass so a long outage cannot indefinitely starve upload work.

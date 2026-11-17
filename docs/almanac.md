@@ -1,11 +1,15 @@
 # Transit Almanac integration
 
-`compatible-schedules` reads version metadata and ZIPs from `static/` in B2.
-Run it as a single writer, for example as a Railway cron service with start
-command `gtfsrt-archive compatible-schedules`. It can backfill all archived
-versions on its first invocation and picks up new snapshots on subsequent runs.
-This service has its own scratch directory and runs independently of the
-collector and its journal.
+Schedule publication reads version metadata and ZIPs from `static/` in B2.
+Set `ARCHIVE_PUBLISH_COMPATIBLE_SCHEDULES=true` on the collector to publish
+through its supervised maintenance worker using its existing B2 access. The
+worker refreshes the catalog after uploads on startup and every three hours
+when its maintenance queue and disk space permit. The first run can backfill
+archived versions. Later runs reuse verified versions and publish new captures.
+
+The standalone `gtfsrt-archive compatible-schedules` command provides the same
+operation for a Railway cron service with dedicated credentials and scratch
+space. Run one publisher per B2 destination.
 
 The publisher writes the eight supported GTFS schedule tables as UTF-8
 Parquet, preserving IDs, blank values and hours beyond 24:00. It writes an
