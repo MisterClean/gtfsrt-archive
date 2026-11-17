@@ -392,7 +392,7 @@ fn source_file(feed: &CompatFeed, fetch: DateTime<Utc>) -> String {
     )
 }
 
-fn base64url(text: &str) -> String {
+pub(crate) fn base64url(text: &str) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut encoded = String::with_capacity((text.len() * 4).div_ceil(3));
     for chunk in text.as_bytes().chunks(3) {

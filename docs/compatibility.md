@@ -15,6 +15,9 @@ Python source is not distributed in this application's runtime.
 - [Schemas](https://github.com/JarvusInnovations/gtfs-realtime-archiver/blob/a634bbb5bc5048e090750599c2c624461474bc39/src/dagster_pipeline/defs/assets/schemas.py)
 - [Compaction behavior](https://github.com/JarvusInnovations/gtfs-realtime-archiver/blob/a634bbb5bc5048e090750599c2c624461474bc39/specs/behaviors/compaction.md)
 
+The [Almanac integration](almanac.md) describes versioned static schedules and
+the authenticated browser read path.
+
 ## Private B2 layout
 
 ```text

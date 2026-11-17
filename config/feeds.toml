@@ -297,7 +297,7 @@ name = "Riverside Transit Agency"
 canary = false
 
 [agencies.static_gtfs]
-url = "https://www.riversidetransit.com/google_transit.zip"
+url = "https://web.riversidetransit.com/google_transit.zip"
 
 [[agencies.feeds]]
 id = "rta-vp"

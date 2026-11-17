@@ -687,7 +687,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     result
 }
 
-fn open_gtfs_zip(path: &Path) -> Result<ZipArchive<File>> {
+pub(crate) fn open_gtfs_zip(path: &Path) -> Result<ZipArchive<File>> {
     let mut file = File::open(path)?;
     let declared_members = check_zip_directory(&mut file)?;
     let mut archive = ZipArchive::new(file)?;

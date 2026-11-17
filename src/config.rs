@@ -249,7 +249,7 @@ impl StaticConfig {
     }
 }
 
-fn validate_id(id: &str) -> Result<()> {
+pub(crate) fn validate_id(id: &str) -> Result<()> {
     ensure!(
         !id.is_empty()
             && id.len() <= 80
