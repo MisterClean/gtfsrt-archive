@@ -608,6 +608,28 @@ impl Journal {
         write_state(&self.db, key, value)
     }
 
+    /// Commit read-back evidence and its raw coverage cursor together. The caller
+    /// must verify the remote object and manifest dependencies before this transition.
+    pub(crate) fn commit_upload(
+        &mut self,
+        receipt: &crate::storage::UploadReceipt,
+        raw_sequence: Option<i64>,
+    ) -> Result<()> {
+        let encoded = serde_json::to_string(receipt)?;
+        let transaction = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_state(&transaction, &format!("uploaded:{}", receipt.key), &encoded)?;
+        if let Some(sequence) = raw_sequence {
+            ensure!(sequence >= 0, "negative raw upload sequence");
+            let previous = read_sequence(&transaction, "raw_uploaded_sequence")?;
+            if sequence > previous {
+                write_state(&transaction, "raw_uploaded_sequence", &sequence.to_string())?;
+            }
+        }
+        transaction.commit().context("commit verified upload")
+    }
+
     pub fn evicted_partitions(&self, date: NaiveDate) -> Result<Vec<EvictedPartition>> {
         let mut statement = self
             .db
@@ -1163,6 +1185,72 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    fn upload_receipt(key: &str) -> crate::storage::UploadReceipt {
+        crate::storage::UploadReceipt {
+            key: key.to_owned(),
+            sha256: sha256(b"verified test object"),
+            bytes: 20,
+            verified_at: 1_000,
+            uploaded_at: Some(900),
+        }
+    }
+
+    #[test]
+    fn upload_commit_rolls_back_both_receipt_and_watermark_on_write_failure() -> Result<()> {
+        for rejected_key in ["uploaded:manifests/raw/v1/test", "raw_uploaded_sequence"] {
+            let data = tempfile::tempdir()?;
+            let mut journal = Journal::open(data.path())?;
+            journal.set_state("raw_uploaded_sequence", "7")?;
+            journal.db.execute_batch(&format!(
+                "CREATE TRIGGER reject_upload BEFORE INSERT ON state
+                 WHEN NEW.key = '{rejected_key}'
+                 BEGIN SELECT RAISE(ABORT, 'injected upload commit failure'); END;"
+            ))?;
+            let receipt = upload_receipt("manifests/raw/v1/test");
+            assert!(journal.commit_upload(&receipt, Some(12)).is_err());
+            drop(journal);
+
+            let journal = Journal::open(data.path())?;
+            assert_eq!(
+                journal.get_state("raw_uploaded_sequence")?.as_deref(),
+                Some("7")
+            );
+            assert!(
+                journal
+                    .get_state("uploaded:manifests/raw/v1/test")?
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upload_commit_is_durable_idempotent_and_never_regresses_raw_coverage() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut journal = Journal::open(data.path())?;
+        let receipt = upload_receipt("manifests/raw/v1/test");
+        journal.commit_upload(&receipt, Some(12))?;
+        journal.commit_upload(&receipt, Some(12))?;
+        let older = upload_receipt("manifests/raw/v1/older");
+        journal.commit_upload(&older, Some(7))?;
+        let artifact = upload_receipt("raw/v1/test");
+        journal.commit_upload(&artifact, None)?;
+        drop(journal);
+
+        let journal = Journal::open(data.path())?;
+        assert_eq!(
+            journal.get_state("raw_uploaded_sequence")?.as_deref(),
+            Some("12")
+        );
+        for receipt in [receipt, older, artifact] {
+            assert_eq!(
+                journal.get_state(&format!("uploaded:{}", receipt.key))?,
+                Some(serde_json::to_string(&receipt)?)
+            );
+        }
+        Ok(())
+    }
 
     thread_local! {
         static RECOVERY_WAITING: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };

@@ -146,6 +146,10 @@ GitHub Actions runs formatting, Clippy, tests and configuration validation.
 Railway follows `main` with **Wait for CI** enabled: a successful push builds
 the Dockerfile and deploys the collector. See [deployment details](docs/deployment.md).
 
+The [state-machine inventory](docs/state-machines.md) maps collection, publication,
+recovery and retention transitions to their owners and durable evidence. It also
+defines the per-feed `request_state` exposed by `status` and `/health`.
+
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
