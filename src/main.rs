@@ -680,7 +680,8 @@ fn maintenance_lock(data: &Path) -> Result<std::fs::File> {
     Ok(lock)
 }
 fn health(data: &Path) -> Result<serde_json::Value> {
-    let since = (Utc::now().timestamp_millis() - 86_400_000).div_euclid(60_000) * 60_000;
+    let now = Utc::now();
+    let since = (now.timestamp_millis() - 86_400_000).div_euclid(60_000) * 60_000;
     let journal = Journal::open_readonly(data)?;
     let stats = journal.capture_health(since)?;
     let spool = monitoring::cached_spool(&journal)?;
@@ -697,6 +698,9 @@ fn health(data: &Path) -> Result<serde_json::Value> {
         if let Some(object) = value.as_object_mut() {
             object.remove("snapshot");
         }
+        let requests: collector::RequestProgress = serde_json::from_value(value.clone())
+            .context("decode collector request progress for health")?;
+        value["request_state"] = serde_json::to_value(requests.state_at(now.timestamp_millis()))?;
         feeds.insert(
             key.trim_start_matches("collector.progress.").to_string(),
             value,
@@ -709,7 +713,7 @@ fn health(data: &Path) -> Result<serde_json::Value> {
         |r| r.get(0),
     )?;
     let backlog_age =
-        oldest_pending.map(|timestamp| (Utc::now().timestamp_millis() - timestamp).max(0) / 1000);
+        oldest_pending.map(|timestamp| (now.timestamp_millis() - timestamp).max(0) / 1000);
     let uploaded_bytes:i64=db.query_row("SELECT COALESCE(SUM(json_extract(value,'$.bytes')),0) FROM state WHERE key LIKE 'uploaded:%'",[],|r|r.get(0))?;
     let recovery_ranges: i64 = db.query_row(
         "SELECT COUNT(*) FROM state, json_each(CASE WHEN state.key GLOB 'collector.recovery.*' THEN state.value ELSE '[]' END) WHERE state.key GLOB 'collector.recovery.*'",
@@ -723,7 +727,7 @@ fn health(data: &Path) -> Result<serde_json::Value> {
     let free = fs2::available_space(data)?;
     let total = fs2::total_space(data)?;
     Ok(serde_json::json!({
-        "timestamp": Utc::now(),
+        "timestamp": now,
         "metrics_window_start_ms": since,
         "captures": stats.total_captures,
         "last_scheduled_at": stats.last_scheduled_at,
@@ -775,6 +779,43 @@ async fn serve_health(data: PathBuf, shutdown: CancellationToken) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_exposes_request_states_without_exposing_conditional_snapshots() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let journal = Journal::open(data.path())?;
+        let until = Utc::now().timestamp_millis() + 3_600_000;
+        for (feed, failures, retry_at, state) in [
+            ("ready", 0, None, "ready"),
+            ("backoff", 3, Some(until), "backoff"),
+            ("retrying", 1, Some(0), "retrying"),
+        ] {
+            let progress = serde_json::json!({
+                "consecutive_failures": failures,
+                "retry_at": retry_at,
+                "snapshot": { "etag": "private-validator" },
+                "last_valid": null,
+                "future_field": "preserved"
+            });
+            journal.set_state(&format!("collector.progress.{feed}"), &progress.to_string())?;
+            let report = health(data.path())?;
+            let actual = &report["feeds"][feed];
+            assert_eq!(actual["request_state"]["state"], state);
+            assert_eq!(actual["consecutive_failures"], failures);
+            assert_eq!(actual["retry_at"], progress["retry_at"]);
+            assert_eq!(actual["last_valid"], progress["last_valid"]);
+            assert_eq!(actual["future_field"], "preserved");
+            assert!(actual.get("snapshot").is_none());
+            if state == "backoff" {
+                assert_eq!(actual["request_state"]["until_ms"], until);
+            }
+            assert_eq!(
+                journal.get_state(&format!("collector.progress.{feed}"))?,
+                Some(progress.to_string())
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn skipped_slots_remain_in_the_on_time_denominator() -> Result<()> {

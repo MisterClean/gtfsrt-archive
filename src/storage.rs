@@ -521,22 +521,7 @@ pub async fn upload_outbox(data_dir: &Path, destination: Arc<UploadDestination>)
         let uploaded = upload_verified(destination.store.as_ref(), &key, &path).await?;
         let data = data_dir.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let journal = Journal::open(&data)?;
-            if let Some(sequence) = raw_sequence {
-                let previous = journal
-                    .get_state("raw_uploaded_sequence")?
-                    .map(|value| value.parse::<i64>())
-                    .transpose()?
-                    .unwrap_or(0);
-                if sequence > previous {
-                    journal.set_state("raw_uploaded_sequence", &sequence.to_string())?;
-                }
-            }
-            journal.set_state(
-                &format!("uploaded:{}", uploaded.key),
-                &serde_json::to_string(&uploaded)?,
-            )?;
-            Ok(())
+            Journal::open(&data)?.commit_upload(&uploaded, raw_sequence)
         })
         .await??;
         count += 1;

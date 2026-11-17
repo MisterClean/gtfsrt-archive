@@ -197,10 +197,41 @@ struct Runtime {
 
 #[derive(Default, Deserialize, Serialize)]
 struct Progress {
-    consecutive_failures: u32,
-    retry_at: Option<i64>,
+    #[serde(flatten)]
+    requests: RequestProgress,
     snapshot: Option<ConditionalSnapshot>,
     last_valid: Option<ObservationHealth>,
+}
+
+/// Durable request history. Flattened in collector progress to preserve existing journals.
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct RequestProgress {
+    consecutive_failures: u32,
+    retry_at: Option<i64>,
+}
+
+/// Request eligibility derived from the last committed attempt, not process
+/// liveness or publisher freshness. A ready feed may never have been observed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RequestState {
+    Ready,
+    Backoff { until_ms: i64 },
+    Retrying,
+}
+
+impl RequestProgress {
+    /// Evaluate against a scheduled slot for collection, or the observation time
+    /// for status. The first slot at the retry deadline is eligible again.
+    pub fn state_at(&self, at_ms: i64) -> RequestState {
+        if let Some(until_ms) = self.retry_at.filter(|retry_at| at_ms < *retry_at) {
+            RequestState::Backoff { until_ms }
+        } else if self.consecutive_failures > 0 {
+            RequestState::Retrying
+        } else {
+            RequestState::Ready
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -665,7 +696,10 @@ fn due_gaps(
 ) -> (Vec<Capture>, i64) {
     let mut captures = Vec::new();
     while slot <= now && captures.len() < GAP_BATCH_SIZE {
-        let category = if progress.retry_at.is_some_and(|retry_at| slot < retry_at) {
+        let category = if matches!(
+            progress.requests.state_at(slot),
+            RequestState::Backoff { .. }
+        ) {
             "backoff"
         } else if now > slot.saturating_add(endpoint.max_delay_ms()) {
             "scheduler_delay"
@@ -937,11 +971,11 @@ fn update_progress(
     progress: &mut Progress,
 ) -> Result<()> {
     if capture.is_valid() {
-        if progress.consecutive_failures >= 3 {
+        if progress.requests.consecutive_failures >= 3 {
             tracing::info!(feed_id = endpoint.feed_id, "feed recovered");
         }
-        progress.consecutive_failures = 0;
-        progress.retry_at = None;
+        progress.requests.consecutive_failures = 0;
+        progress.requests.retry_at = None;
         let vehicle_timestamps = if capture.outcome == "unchanged" {
             progress
                 .last_valid
@@ -972,8 +1006,9 @@ fn update_progress(
             }
         }
     } else {
-        progress.consecutive_failures = progress.consecutive_failures.saturating_add(1);
-        if progress.consecutive_failures == 3 {
+        progress.requests.consecutive_failures =
+            progress.requests.consecutive_failures.saturating_add(1);
+        if progress.requests.consecutive_failures == 3 {
             tracing::warn!(
                 feed_id = endpoint.feed_id,
                 status = capture.http_status,
@@ -983,11 +1018,11 @@ fn update_progress(
         }
         let local_delay = failure_backoff(
             endpoint.interval_ms,
-            progress.consecutive_failures,
+            progress.requests.consecutive_failures,
             capture.http_status == Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
         );
         let local_retry = local_delay.map(|delay| capture.completed_at.saturating_add(delay));
-        progress.retry_at = local_retry.max(server_retry_at);
+        progress.requests.retry_at = local_retry.max(server_retry_at);
     }
     Ok(())
 }
@@ -1205,7 +1240,10 @@ mod tests {
         let endpoint = endpoint();
         let retry_at = retry_after("60", 2_500);
         let progress = Progress {
-            retry_at,
+            requests: RequestProgress {
+                retry_at,
+                ..RequestProgress::default()
+            },
             ..Progress::default()
         };
         let (gaps, next) = due_gaps(&endpoint, &progress, 32_500, 62_500);
@@ -1222,6 +1260,62 @@ mod tests {
         assert_eq!(failure_backoff(30_000, 1, true), Some(60_000));
         assert_eq!(failure_backoff(30_000, 3, false), Some(60_000));
         assert_eq!(failure_backoff(30_000, 30, false), Some(MAX_BACKOFF_MS));
+    }
+
+    #[test]
+    fn request_states_follow_failures_deadlines_and_recovery_without_changing_journal_shape()
+    -> Result<()> {
+        let legacy = serde_json::json!({
+            "consecutive_failures": 2,
+            "retry_at": null,
+            "snapshot": null,
+            "last_valid": null
+        });
+        let mut progress: Progress = serde_json::from_value(legacy.clone())?;
+        assert_eq!(serde_json::to_value(&progress)?, legacy);
+        assert_eq!(RequestProgress::default().state_at(0), RequestState::Ready);
+        assert_eq!(progress.requests.state_at(0), RequestState::Retrying);
+
+        let endpoint = endpoint();
+        let failed = endpoint.pending_capture(2_500);
+        update_progress(&endpoint, &failed, None, None, &mut progress)?;
+        let deadline = failed.completed_at + 60_000;
+        assert_eq!(
+            progress.requests.state_at(deadline - 1),
+            RequestState::Backoff { until_ms: deadline }
+        );
+        // Expiry permits another attempt; it is not evidence of feed recovery.
+        assert_eq!(progress.requests.state_at(deadline), RequestState::Retrying);
+        let restored: Progress = serde_json::from_str(&serde_json::to_string(&progress)?)?;
+        assert_eq!(
+            restored.requests.state_at(deadline - 1),
+            progress.requests.state_at(deadline - 1)
+        );
+
+        let mut recovered = endpoint.pending_capture(deadline);
+        let (_, timestamps) = validate_body(&mut recovered, b"\x0a\x05\x0a\x032.0".to_vec(), 1024);
+        update_progress(&endpoint, &recovered, None, timestamps, &mut progress)?;
+        assert_eq!(progress.requests.state_at(deadline), RequestState::Ready);
+        assert_eq!(progress.requests.retry_at, None);
+        assert_eq!(progress.requests.consecutive_failures, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_backoff_still_classifies_historical_slots_before_scheduler_delay() {
+        let endpoint = endpoint();
+        let progress = Progress {
+            requests: RequestProgress {
+                consecutive_failures: 3,
+                retry_at: Some(62_500),
+            },
+            ..Progress::default()
+        };
+        let (gaps, next) = due_gaps(&endpoint, &progress, 32_500, 92_500);
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(gaps[0].error_category.as_deref(), Some("backoff"));
+        assert_eq!(gaps[1].error_category.as_deref(), Some("scheduler_delay"));
+        assert_eq!(next, 92_500);
     }
 
     #[test]
@@ -1342,7 +1436,7 @@ mod tests {
         assert_eq!(capture.outcome, "failed");
         assert_eq!(capture.validation_status, "not_attempted");
         assert_eq!(capture.payload_sha256, None);
-        assert_eq!(progress.consecutive_failures, 1);
+        assert_eq!(progress.requests.consecutive_failures, 1);
         assert!(progress.last_valid.is_none());
         Ok(())
     }
@@ -1371,7 +1465,10 @@ mod tests {
         assert_eq!(capture.error_category.as_deref(), Some("http_status"));
         assert!(!capture.is_valid());
         assert_eq!(capture.payload_sha256, None);
-        assert_eq!(progress.retry_at, Some(capture.completed_at + 95_000));
+        assert_eq!(
+            progress.requests.retry_at,
+            Some(capture.completed_at + 95_000)
+        );
         let first_skipped = capture.scheduled_at + 30_000;
         let last_skipped = capture.scheduled_at + 90_000;
         let (gaps, next) = due_gaps(&endpoint, &progress, first_skipped, last_skipped);
