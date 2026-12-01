@@ -165,20 +165,28 @@ export class ArchiveSync extends WorkflowEntrypoint {
       let pending = batches;
       for (let poll = 0; pending.length && poll < 45; poll += 1) {
         await step.sleep('wait for copies ' + poll, '1 minute');
-        const results = await step.do('inspect copies ' + poll, async () => {
-          const results = [];
-          for (const id of pending) {
-            const instance = await this.env.COPY.get(id);
-            const status = await instance.status();
-            if (['errored', 'terminated', 'canceled', 'cancelled'].includes(status.status)) {
-              throw new Error('Copy workflow ' + id + ' failed: ' + (status.error?.message ?? status.status));
+        const next = [];
+        // Each status lookup can make two subrequests. Bound each step for Workers Free.
+        for (let offset = 0; offset < pending.length; offset += 12) {
+          const ids = pending.slice(offset, offset + 12);
+          const results = await step.do('inspect copies ' + poll + ' group ' + offset, async () => {
+            const results = [];
+            for (const id of ids) {
+              const instance = await this.env.COPY.get(id);
+              const status = await instance.status();
+              if (['errored', 'terminated', 'canceled', 'cancelled'].includes(status.status)) {
+                throw new Error('Copy workflow ' + id + ' failed: ' + (status.error?.message ?? status.status));
+              }
+              results.push({id, status: status.status, output: status.output ?? []});
             }
-            results.push({id, status: status.status, output: status.output ?? []});
+            return results;
+          });
+          for (const result of results) {
+            if (result.status === 'complete') summaries.push(...result.output);
+            else next.push(result.id);
           }
-          return results;
-        });
-        pending = results.filter(result => result.status !== 'complete').map(result => result.id);
-        summaries.push(...results.filter(result => result.status === 'complete').flatMap(result => result.output));
+        }
+        pending = next;
       }
       if (pending.length) throw new Error('Timed out waiting for the mirror copies');
       await step.do('publish synchronized catalogs', async () => {
