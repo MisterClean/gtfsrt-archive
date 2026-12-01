@@ -166,8 +166,10 @@ export class ArchiveSync extends WorkflowEntrypoint {
       for (let poll = 0; pending.length && poll < 45; poll += 1) {
         await step.sleep('wait for copies ' + poll, '1 minute');
         const next = [];
-        // Each status lookup can make two subrequests. Bound each step for Workers Free.
+        // A status lookup can make two subrequests. A durable wait between groups
+        // gives the next set a fresh Workers Free invocation budget.
         for (let offset = 0; offset < pending.length; offset += 12) {
+          if (offset) await step.sleep('continue copy polling ' + poll + ' group ' + offset, '15 seconds');
           const ids = pending.slice(offset, offset + 12);
           const results = await step.do('inspect copies ' + poll + ' group ' + offset, async () => {
             const results = [];
