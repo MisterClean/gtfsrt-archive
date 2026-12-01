@@ -76,6 +76,17 @@ function scheduleRows(rows, policy) {
   });
 }
 
+// The array API can omit a failed creation without throwing. Duplicate IDs
+// are safe when a workflow step retries requests it already submitted.
+export async function enqueueWorkflows(workflow, instances) {
+  const {created, errors} = await workflow.createBatch({instances});
+  const failures = errors.filter(error => error.code !== 10405);
+  if (created.length + errors.length !== instances.length || failures.length) {
+    throw new Error('Cloudflare did not queue the workflow batch (codes: ' +
+      failures.map(error => error.code).join(', ') + ')');
+  }
+}
+
 function agencyDays(inventory) {
   const coverage = new Map();
   for (const row of inventory) {
