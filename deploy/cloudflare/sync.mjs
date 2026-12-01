@@ -6,6 +6,8 @@ import {
 } from './publication.mjs';
 
 const policy = publicationPolicy(approved);
+const feeds = [...policy.feeds.keys()];
+const feedIndex = new Map(feeds.map((key, index) => [key, index]));
 const copyOptions = {retries: {limit: 3, delay: '5 seconds', backoff: 'exponential'}, timeout: '10 minutes'};
 const leaseKey = 'archive-sync';
 const leaseDuration = 60 * 60 * 1000;
@@ -82,24 +84,43 @@ async function copySchedule(bucket, item) {
 
 export class CopyBatch extends WorkflowEntrypoint {
   async run(event, step) {
-    const batch = event.payload;
-    if (!Array.isArray(batch) || batch.length < 1 || batch.length > 4) throw new Error('Invalid copy batch');
-    const output = [];
-    for (const [index, item] of batch.entries()) {
-      const batchResult = await step.do('copy partition ' + index, copyOptions, async () => {
-        if (item.kind === 'schedule') {
-          await copySchedule(this.env.MIRROR, item);
-          return [];
-        }
-        if (item.kind !== 'day' || !policy.agencies.has(item.agency) || !/^\d{4}-\d{2}-\d{2}$/.test(item.date) ||
-            item.key !== ROOT + 'commits/agency=' + item.agency + '/date=' + item.date + '/manifest.json') {
-          throw new Error('Day falls outside the publication policy');
-        }
-        return copyDay(this.env.MIRROR, item);
-      });
-      output.push(...batchResult);
+    const {items, run, index} = event.payload;
+    if (!Array.isArray(items) || items.length < 1 || items.length > 3 || !/^[a-f0-9]{64}$/.test(run) ||
+        !Number.isSafeInteger(index) || index < 0 || event.instanceId !== 'copy-' + run + '-' + index) {
+      throw new Error('Invalid copy batch');
     }
-    return output;
+    const marker = 'runs/' + run + '/' + index;
+    const totals = new Map();
+    try {
+      for (const [itemIndex, item] of items.entries()) {
+        const results = await step.do('copy partition ' + itemIndex, copyOptions, async () => {
+          if (item.kind === 'schedule') {
+            await copySchedule(this.env.MIRROR, item);
+            return [];
+          }
+          if (item.kind !== 'day' || !policy.agencies.has(item.agency) || !/^\d{4}-\d{2}-\d{2}$/.test(item.date) ||
+              item.key !== ROOT + 'commits/agency=' + item.agency + '/date=' + item.date + '/manifest.json') {
+            throw new Error('Day falls outside the publication policy');
+          }
+          return copyDay(this.env.MIRROR, item);
+        });
+        for (const {feedKey, bytes, rows} of results) {
+          const feed = feedIndex.get(feedKey);
+          const total = totals.get(feed) ?? [feed, 0, 0];
+          total[1] += bytes;
+          total[2] += rows;
+          totals.set(feed, total);
+        }
+      }
+      await step.do('record verified copy', async () => {
+        await this.env.STATE.put(marker, '', {customMetadata: {totals: JSON.stringify([...totals.values()])}});
+      });
+    } catch (error) {
+      await step.do('record failed copy', async () => {
+        await this.env.STATE.put(marker, '', {customMetadata: {error: String(error.message ?? error).slice(0, 400)}});
+      });
+      throw error;
+    }
   }
 }
 
@@ -117,8 +138,11 @@ async function acquireLease(bucket, owner) {
 
 function verifyTotals(inventory, summaries) {
   const totals = new Map(inventory.map(row => [row.base64url, {bytes: 0, rows: 0}]));
-  for (const {feedKey, bytes, rows} of summaries) {
-    const total = totals.get(feedKey);
+  for (const [feed, bytes, rows] of summaries) {
+    const total = totals.get(feeds[feed]);
+    if (!total || !Number.isSafeInteger(bytes) || bytes < 0 || !Number.isSafeInteger(rows) || rows < 0) {
+      throw new Error('Invalid mirror copy receipt');
+    }
     total.bytes += bytes;
     total.rows += rows;
   }
@@ -130,12 +154,33 @@ function verifyTotals(inventory, summaries) {
   }
 }
 
+async function readReceipts(bucket, prefix, expected) {
+  const received = new Set();
+  const counts = [];
+  let cursor;
+  do {
+    const page = await bucket.list({prefix, cursor, include: ['customMetadata']});
+    for (const object of page.objects) {
+      const index = Number(object.key.slice(prefix.length));
+      if (!Number.isSafeInteger(index) || index < 0 || index >= expected || received.has(index) ||
+          object.key !== prefix + index) throw new Error('Invalid copy receipt index');
+      received.add(index);
+      if (object.customMetadata.error) return {error: object.customMetadata.error};
+      counts.push(...JSON.parse(object.customMetadata.totals));
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return received.size === expected ? {counts} : {};
+}
+
 export class ArchiveSync extends WorkflowEntrypoint {
   async run(event, step) {
     const mirror = this.env.MIRROR;
     const state = this.env.STATE;
     const lease = await step.do('acquire publication lease', () => acquireLease(state, event.instanceId));
     if (!lease) return {skipped: 'publication already in progress'};
+    const run = await sha256Hex(new TextEncoder().encode(event.instanceId));
+    const receipts = 'runs/' + run + '/';
     try {
       const {inventory, schedules} = await step.do('read source catalogs', async () => {
         const [inventory, schedules] = await Promise.all([
@@ -147,50 +192,28 @@ export class ArchiveSync extends WorkflowEntrypoint {
 
       const batches = await step.do('queue bounded copies', async () => {
         const days = agencyDays(inventory).map(day => ({...day, kind: 'day', feeds: [...day.feeds]}));
-        const versions = schedules.flatMap(row => row.versions.map(version => ({
-          kind: 'schedule', schedule: row.base64url, digest: version._feed_digest,
-        })));
         const requests = [];
-        for (let offset = 0; offset < days.length; offset += 4) requests.push(days.slice(offset, offset + 4));
-        for (let offset = 0; offset < versions.length; offset += 2) requests.push(versions.slice(offset, offset + 2));
-        const prefix = await sha256Hex(new TextEncoder().encode(event.instanceId));
-        const instances = requests.map((params, index) => ({id: 'copy-' + prefix + '-' + index, params}));
+        for (let offset = 0; offset < days.length; offset += 3) requests.push(days.slice(offset, offset + 3));
+        for (const row of schedules) {
+          for (const version of row.versions) {
+            requests.push([{kind: 'schedule', schedule: row.base64url, digest: version._feed_digest}]);
+          }
+        }
+        const instances = requests.map((items, index) => ({id: 'copy-' + run + '-' + index, params: {items, run, index}}));
         for (let offset = 0; offset < instances.length; offset += 25) {
           await this.env.COPY.createBatch(instances.slice(offset, offset + 25));
         }
-        return instances.map(({id}) => id);
+        return instances.length;
       });
 
-      const summaries = [];
-      let pending = batches;
-      for (let poll = 0; pending.length && poll < 45; poll += 1) {
+      let summaries;
+      for (let poll = 0; !summaries && poll < 45; poll += 1) {
         await step.sleep('wait for copies ' + poll, '1 minute');
-        const next = [];
-        // A status lookup can make two subrequests. A durable wait between groups
-        // gives the next set a fresh Workers Free invocation budget.
-        for (let offset = 0; offset < pending.length; offset += 12) {
-          if (offset) await step.sleep('continue copy polling ' + poll + ' group ' + offset, '15 seconds');
-          const ids = pending.slice(offset, offset + 12);
-          const results = await step.do('inspect copies ' + poll + ' group ' + offset, async () => {
-            const results = [];
-            for (const id of ids) {
-              const instance = await this.env.COPY.get(id);
-              const status = await instance.status();
-              if (['errored', 'terminated', 'canceled', 'cancelled'].includes(status.status)) {
-                throw new Error('Copy workflow ' + id + ' failed: ' + (status.error?.message ?? status.status));
-              }
-              results.push({id, status: status.status, output: status.output ?? []});
-            }
-            return results;
-          });
-          for (const result of results) {
-            if (result.status === 'complete') summaries.push(...result.output);
-            else next.push(result.id);
-          }
-        }
-        pending = next;
+        const result = await step.do('inspect copy receipts ' + poll, () => readReceipts(state, receipts, batches));
+        if (result.error) throw new Error('Archive copy failed: ' + result.error);
+        summaries = result.counts;
       }
-      if (pending.length) throw new Error('Timed out waiting for the mirror copies');
+      if (!summaries) throw new Error('Timed out waiting for the mirror copies');
       await step.do('publish synchronized catalogs', async () => {
         if ((await state.head(leaseKey))?.etag !== lease) throw new Error('Publication lease changed');
         verifyTotals(inventory, summaries);
@@ -205,6 +228,12 @@ export class ArchiveSync extends WorkflowEntrypoint {
           if (revoked.length) await mirror.delete(revoked);
           cursor = page.truncated ? page.cursor : undefined;
         } while (cursor);
+      });
+      await step.do('remove completed copy receipts', async () => {
+        for (let offset = 0; offset < batches; offset += 1000) {
+          const count = Math.min(1000, batches - offset);
+          await state.delete(Array.from({length: count}, (_, index) => receipts + (offset + index)));
+        }
       });
       return {feeds: inventory.length, agencyDays: agencyDays(inventory).length, scheduleSources: schedules.length};
     } finally {
