@@ -131,5 +131,28 @@
         "kind": "alerts"
       }
     ]
+  },
+  {
+    "id": "sbmtd",
+    "provider": "Santa Barbara Metropolitan Transit District",
+    "terms": "https://sbmtd.gov/gtfs/",
+    "schedule_url": "https://www.sbmtd.gov/google_transit/feed.zip",
+    "feeds": [
+      {
+        "id": "sbmtd-vp",
+        "url": "https://bustracker.sbmtd.gov/gtfsrt/vehicles",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "sbmtd-tu",
+        "url": "https://bustracker.sbmtd.gov/gtfsrt/trips",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "sbmtd-alerts",
+        "url": "https://bustracker.sbmtd.gov/gtfsrt/alerts",
+        "kind": "alerts"
+      }
+    ]
   }
 ]
