@@ -72,3 +72,26 @@ After authenticating to the archive route, register the source in Almanac's
 for a day you want to reanalyze with schedules. Verify an agency service day
 that spans two UTC files, an authenticated range response, and the resulting
 schedule selection and trip match in Data & methods.
+
+## Public archive
+
+Set `ARCHIVE_GATEWAY_PUBLIC_POLICY=config/public-archive.json` on the private
+reader to enable its separate `/public/compat/v1/` API. Caddy routes anonymous
+Almanac requests to this API and injects the reader token. The reader still
+requires the token, and the B2 bucket should remain private. Give the reader
+only bucket-scoped read access to `compat/v1/`.
+
+The policy names the exact reviewed realtime feed URLs, optional schedule URLs,
+providers, and terms. New or changed feed endpoints require an explicit policy
+entry before publication. The initial policy covers MBTA, CTtransit, Denver
+RTD, CDOT Bustang realtime, Sacramento RT and Santa Cruz METRO. For
+Pittsburgh, the published developer
+agreement requires each recipient to review and agree to its terms before
+receiving the data. This service is an anonymous download endpoint. Leave
+unreviewed feeds out of the policy.
+
+Public catalogs and commits return only selected metadata from the upstream
+objects. The route admits GET and HEAD on the catalog, approved commits,
+approved immutable realtime Parquet, and approved versioned schedule tables.
+Raw captures, private catalogs and storage manifests stay private. Responses
+support a single HTTP byte range and bound concurrent reads and object sizes.

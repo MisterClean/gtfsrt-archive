@@ -1,0 +1,365 @@
+use super::{
+    Body, HeaderValue, MAX_PUBLIC_OBJECT_BYTES, ObjectPath, ObjectStoreExt, Response,
+    SCHEDULE_TABLES, StatusCode, day_partition, feed_partition, header, hex_digest, identifier,
+    object_response, parse_range, read_error, read_object,
+};
+use crate::compat::{CompatManifest, base64url};
+use crate::config::FeedKind;
+use anyhow::{Context, Result, ensure};
+use axum::response::IntoResponse;
+use object_store::ObjectStore;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::HashMap, fs, path::Path};
+
+const ROOT: &str = "compat/v1";
+const MAX_JSON: u64 = 8 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Agency {
+    id: String,
+    provider: String,
+    terms: String,
+    schedule_url: Option<String>,
+    feeds: Vec<Feed>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Feed {
+    id: String,
+    kind: FeedKind,
+    url: String,
+}
+
+impl Feed {
+    fn table(&self) -> &'static str {
+        match self.kind {
+            FeedKind::VehiclePositions => "vehicle_positions",
+            FeedKind::TripUpdates => "trip_updates",
+            FeedKind::Alerts => "service_alerts",
+        }
+    }
+
+    fn partition(&self) -> String {
+        format!("base64url={}", base64url(&self.url))
+    }
+}
+
+pub(super) struct PublicArchive {
+    agencies: HashMap<String, Agency>,
+    feeds: HashMap<String, &'static str>,
+    schedules: HashMap<String, String>,
+}
+
+enum PublicObject<'a> {
+    Inventory,
+    Schedules,
+    Commit(&'a Agency),
+    Parquet,
+}
+
+impl PublicArchive {
+    pub(super) fn load(path: &Path) -> Result<Self> {
+        let data = fs::read(path).context("read public archive publication policy")?;
+        Self::parse(&data)
+    }
+
+    fn parse(data: &[u8]) -> Result<Self> {
+        let mut agencies = HashMap::new();
+        let mut feeds = HashMap::new();
+        let mut schedules = HashMap::new();
+        for agency in
+            serde_json::from_slice::<Vec<Agency>>(data).context("parse public archive policy")?
+        {
+            ensure!(
+                identifier(&agency.id, 128)
+                    && !agency.provider.trim().is_empty()
+                    && !agency.feeds.is_empty(),
+                "invalid public agency policy"
+            );
+            validate_public_url(&agency.terms)?;
+            if let Some(url) = &agency.schedule_url {
+                validate_public_url(url)?;
+                schedules.insert(format!("base64url={}", base64url(url)), url.clone());
+            }
+            for feed in &agency.feeds {
+                validate_public_url(&feed.url)?;
+                ensure!(identifier(&feed.id, 128), "invalid public feed ID");
+                ensure!(
+                    feeds.insert(feed.partition(), feed.table()).is_none(),
+                    "duplicate public feed route"
+                );
+            }
+            ensure!(
+                agencies.insert(agency.id.clone(), agency).is_none(),
+                "duplicate public agency"
+            );
+        }
+        ensure!(!agencies.is_empty(), "empty public archive policy");
+        Ok(Self {
+            agencies,
+            feeds,
+            schedules,
+        })
+    }
+
+    fn object<'a>(&'a self, key: &str) -> Option<PublicObject<'a>> {
+        if key.len() > 2300 {
+            return None;
+        }
+        let parts: Vec<_> = key.strip_prefix("compat/v1/")?.split('/').collect();
+        match parts.as_slice() {
+            ["inventory.json"] => Some(PublicObject::Inventory),
+            ["schedules.json"] => Some(PublicObject::Schedules),
+            ["commits", agency, date, "manifest.json"] if day_partition(date) => self
+                .agencies
+                .get(agency.strip_prefix("agency=")?)
+                .map(PublicObject::Commit),
+            ["generations", generation, table, date, feed, "data.parquet"]
+                if hex_digest(generation)
+                    && day_partition(date)
+                    && feed_partition(feed)
+                    && self.feeds.get(*feed) == Some(table) =>
+            {
+                Some(PublicObject::Parquet)
+            }
+            ["schedules", feed, digest, table]
+                if self.schedules.contains_key(*feed)
+                    && digest
+                        .strip_prefix("_feed_digest=v1:")
+                        .is_some_and(hex_digest)
+                    && table
+                        .strip_suffix(".parquet")
+                        .is_some_and(|table| SCHEDULE_TABLES.contains(&table)) =>
+            {
+                Some(PublicObject::Parquet)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) async fn response(
+        &self,
+        store: &dyn ObjectStore,
+        path: &str,
+        head: bool,
+        range: Option<&HeaderValue>,
+    ) -> Response {
+        let Some(path) = path.strip_prefix('/') else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let (Some(object), Ok(key)) = (self.object(path), ObjectPath::parse(path)) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let mut response = match object {
+            PublicObject::Parquet => {
+                read_object(store, &key, head, range, Some(MAX_PUBLIC_OBJECT_BYTES)).await
+            }
+            metadata => {
+                let data = match store.get(&key).await {
+                    Ok(data) if data.meta.size <= MAX_JSON => data,
+                    Ok(_) => return StatusCode::BAD_GATEWAY.into_response(),
+                    Err(error) => return read_error(error),
+                };
+                let bytes = match data.bytes().await {
+                    Ok(bytes) if bytes.len() as u64 <= MAX_JSON => bytes,
+                    Ok(_) => return StatusCode::BAD_GATEWAY.into_response(),
+                    Err(error) => return read_error(error),
+                };
+                let uri_key = key.as_ref();
+                match self.metadata(metadata, uri_key, &bytes) {
+                    Ok(bytes) => json_response(&key, bytes, head, range),
+                    Err(error) => {
+                        tracing::warn!(%error, "invalid public archive metadata");
+                        StatusCode::BAD_GATEWAY.into_response()
+                    }
+                }
+            }
+        };
+        if response.status().is_success() {
+            let cache = if path.ends_with(".parquet") {
+                "public, max-age=600, s-maxage=3600, no-transform"
+            } else {
+                "public, max-age=60, s-maxage=300, no-transform"
+            };
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        }
+        response
+    }
+
+    fn metadata(&self, object: PublicObject<'_>, key: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+        let value = match object {
+            PublicObject::Inventory => {
+                let inventory: Vec<Value> = serde_json::from_slice(bytes)?;
+                Value::Array(
+                    inventory
+                        .iter()
+                        .filter_map(|row| self.inventory_row(row))
+                        .collect(),
+                )
+            }
+            PublicObject::Schedules => {
+                let catalog: Vec<Value> = serde_json::from_slice(bytes)?;
+                Value::Array(catalog.iter().filter_map(|row| {
+                    let encoded = row["base64url"].as_str()?;
+                    let url = self.schedules.get(&format!("base64url={encoded}"))?;
+                    if row["schedule_url"].as_str()? != url {
+                        return None;
+                    }
+                    let versions: Vec<_> = row["versions"].as_array()?.iter().filter_map(|version| {
+                        if !version["_feed_digest"].as_str()?.strip_prefix("v1:").is_some_and(hex_digest) {
+                            return None;
+                        }
+                        Some(project(version, &["_feed_digest", "date_retrieved", "feed_start_date", "feed_end_date"]))
+                    }).collect();
+                    Some(json!({"schedule_url": url, "base64url": encoded, "versions": versions}))
+                }).collect())
+            }
+            PublicObject::Commit(agency) => public_manifest(agency, key, bytes)?,
+            PublicObject::Parquet => anyhow::bail!("unexpected Parquet metadata"),
+        };
+        Ok(serde_json::to_vec(&value)?)
+    }
+
+    fn inventory_row(&self, row: &Value) -> Option<Value> {
+        let agency = self.agencies.get(row["agency_id"].as_str()?)?;
+        let feed = agency.feeds.iter().find(|feed| {
+            row["url"].as_str() == Some(feed.url.as_str())
+                && row["feed_type"].as_str() == Some(feed.table())
+                && row["base64url"].as_str() == Some(base64url(&feed.url).as_str())
+        })?;
+        let mut row = project(
+            row,
+            &[
+                "agency_id",
+                "agency_name",
+                "base64url",
+                "date_min",
+                "date_max",
+                "system_id",
+                "system_name",
+                "total_bytes",
+                "total_records",
+            ],
+        );
+        row["url"] = json!(feed.url);
+        row["feed_type"] = json!(feed.table());
+        row["provider"] = json!(agency.provider);
+        row["terms"] = json!(agency.terms);
+        row["schedule_url"] = json!(agency.schedule_url);
+        Some(row)
+    }
+}
+
+fn validate_public_url(value: &str) -> Result<()> {
+    let url = reqwest::Url::parse(value).context("invalid public archive URL")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && value.len() <= 1500,
+        "public archive URLs must be credential-free HTTPS URLs"
+    );
+    Ok(())
+}
+
+fn project(value: &Value, fields: &[&str]) -> Value {
+    Value::Object(
+        fields
+            .iter()
+            .filter_map(|&field| {
+                value
+                    .get(field)
+                    .map(|value| (field.to_string(), value.clone()))
+            })
+            .collect(),
+    )
+}
+
+fn public_manifest(agency: &Agency, key: &str, bytes: &[u8]) -> Result<Value> {
+    let manifest: CompatManifest = serde_json::from_slice(bytes)?;
+    ensure!(
+        manifest.schema_version == 1
+            && manifest.agency == agency.id
+            && key
+                == format!(
+                    "{ROOT}/commits/agency={}/date={}/manifest.json",
+                    agency.id, manifest.date
+                )
+            && hex_digest(&manifest.generation),
+        "invalid public archive commit"
+    );
+    let files: Vec<_> = manifest
+        .files
+        .iter()
+        .filter_map(|file| {
+            let feed = agency
+                .feeds
+                .iter()
+                .find(|feed| file.feed_id == feed.id && file.table == feed.table())?;
+            let partition = format!(
+                "{}/date={}/{}/data.parquet",
+                feed.table(),
+                manifest.date,
+                feed.partition()
+            );
+            let canonical = format!("{ROOT}/{partition}");
+            let path = format!("{ROOT}/generations/{}/{partition}", manifest.generation);
+            if file.date != manifest.date
+                || file.canonical_key != canonical
+                || file.path != path
+                || !hex_digest(&file.sha256)
+                || file.bytes > MAX_PUBLIC_OBJECT_BYTES
+            {
+                return None;
+            }
+            Some(json!({
+                "table": file.table, "date": file.date, "path": path, "canonical_key": canonical,
+                "bytes": file.bytes, "sha256": file.sha256, "rows": file.rows,
+            }))
+        })
+        .collect();
+    Ok(json!({
+        "schema_version": 1, "agency": agency.id, "date": manifest.date,
+        "generation": manifest.generation, "files": files,
+    }))
+}
+
+fn json_response(
+    key: &ObjectPath,
+    bytes: Vec<u8>,
+    head: bool,
+    range: Option<&HeaderValue>,
+) -> Response {
+    let size = bytes.len() as u64;
+    let range = match range {
+        Some(value) => match parse_range(value, size) {
+            Some(range) => Some(range),
+            None => {
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, format!("bytes */{size}"))],
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    let body = if head {
+        Body::empty()
+    } else if let Some(range) = &range {
+        Body::from(bytes[range.start as usize..range.end as usize].to_vec())
+    } else {
+        Body::from(bytes)
+    };
+    object_response(key, size, range, body)
+}
+
+#[cfg(test)]
+mod tests;

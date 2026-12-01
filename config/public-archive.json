@@ -1,0 +1,135 @@
+[
+  {
+    "id": "bustang",
+    "provider": "Colorado Department of Transportation / Denver RTD",
+    "terms": "https://www.rtd-denver.com/open-records/open-spatial-information/gtfs-realtime-license-agreement",
+    "schedule_url": null,
+    "feeds": [
+      {
+        "id": "bustang-vp",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/cdot/Bustang_VehiclePosition.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "bustang-tu",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/cdot/Bustang_TripUpdate.pb",
+        "kind": "trip_updates"
+      }
+    ]
+  },
+  {
+    "id": "cttransit",
+    "provider": "CTtransit / Connecticut Department of Transportation",
+    "terms": "https://www.cttransit.com/about/developers/terms-of-use",
+    "schedule_url": "https://www.cttransit.com/sites/default/files/gtfs/googlect_transit.zip",
+    "feeds": [
+      {
+        "id": "cttransit-vp",
+        "url": "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "cttransit-tu",
+        "url": "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "cttransit-alerts",
+        "url": "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/Alert/Alerts.pb",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "mbta",
+    "provider": "MassDOT / MBTA",
+    "terms": "https://www.mass.gov/doc/developers-license-agreement-11132009/download",
+    "schedule_url": "https://cdn.mbta.com/MBTA_GTFS.zip",
+    "feeds": [
+      {
+        "id": "mbta-vp",
+        "url": "https://cdn.mbta.com/realtime/VehiclePositions.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "mbta-tu",
+        "url": "https://cdn.mbta.com/realtime/TripUpdates.pb",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "mbta-alerts",
+        "url": "https://cdn.mbta.com/realtime/Alerts.pb",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "rtd",
+    "provider": "Denver Regional Transportation District",
+    "terms": "https://www.rtd-denver.com/open-records/open-spatial-information/gtfs-realtime-license-agreement",
+    "schedule_url": "https://www.rtd-denver.com/files/gtfs/google_transit.zip",
+    "feeds": [
+      {
+        "id": "rtd-vp",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/VehiclePosition.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "rtd-tu",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/TripUpdate.pb",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "rtd-alerts",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/Alerts.pb",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "sacrt",
+    "provider": "Sacramento Regional Transit District",
+    "terms": "https://www.sacrt.com/transit-data-portal/",
+    "schedule_url": "https://apps.sacrt.com/GTFS/SRTD/google_transit.zip",
+    "feeds": [
+      {
+        "id": "sacrt-vp",
+        "url": "https://bustime.sacrt.com/gtfsrt/vehicles",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "sacrt-tu",
+        "url": "https://bustime.sacrt.com/gtfsrt/trips",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "sacrt-alerts",
+        "url": "https://bustime.sacrt.com/gtfsrt/alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "santa-cruz",
+    "provider": "Santa Cruz Metropolitan Transit District",
+    "terms": "https://developer.scmetro.org/#developer-license-agreement",
+    "schedule_url": "https://developer.scmetro.org/gtfs.zip",
+    "feeds": [
+      {
+        "id": "santa-cruz-vp",
+        "url": "https://rt.scmetro.org/gtfsrt/vehicles",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "santa-cruz-tu",
+        "url": "https://rt.scmetro.org/gtfsrt/trips",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "santa-cruz-alerts",
+        "url": "https://rt.scmetro.org/gtfsrt/alerts",
+        "kind": "alerts"
+      }
+    ]
+  }
+]

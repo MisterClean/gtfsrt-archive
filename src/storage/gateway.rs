@@ -12,25 +12,37 @@ use axum::{
     routing::get,
 };
 use chrono::NaiveDate;
+use futures_util::StreamExt;
 use object_store::{GetOptions, GetRange, ObjectStoreExt, path::Path as ObjectPath};
 use sha2::{Digest, Sha256};
-use std::{net::SocketAddr, ops::Range, sync::Arc};
+use std::{net::SocketAddr, ops::Range, path::Path, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+
+mod public;
+use public::PublicArchive;
+
+const PUBLIC_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PUBLIC_OBJECT_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Gateway {
     destination: Arc<UploadDestination>,
     token_hash: [u8; 32],
+    public: Option<Arc<PublicArchive>>,
+    public_slots: Arc<Semaphore>,
 }
 
 pub async fn serve_compatible(
     destination: Arc<UploadDestination>,
     bind: SocketAddr,
     token: &str,
+    public_policy: Option<&Path>,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let app = router(destination, token)?;
+    let public = public_policy.map(PublicArchive::load).transpose()?;
+    let app = router(destination, token, public)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(address = %listener.local_addr()?, "compatible archive gateway listening");
     axum::serve(listener, app)
@@ -39,7 +51,11 @@ pub async fn serve_compatible(
         .context("serve compatible archive")
 }
 
-fn router(destination: Arc<UploadDestination>, token: &str) -> Result<Router> {
+fn router(
+    destination: Arc<UploadDestination>,
+    token: &str,
+    public: Option<PublicArchive>,
+) -> Result<Router> {
     ensure!(
         token.len() >= 32 && token.bytes().all(|byte| byte.is_ascii_graphic()),
         "ARCHIVE_GATEWAY_TOKEN must contain at least 32 non-whitespace ASCII characters"
@@ -50,6 +66,8 @@ fn router(destination: Arc<UploadDestination>, token: &str) -> Result<Router> {
         .with_state(Gateway {
             destination,
             token_hash: Sha256::digest(token.as_bytes()).into(),
+            public: public.map(Arc::new),
+            public_slots: Arc::new(Semaphore::new(16)),
         }))
 }
 
@@ -203,20 +221,60 @@ async fn serve_object(State(gateway): State<Gateway>, request: Request) -> Respo
         )
             .into_response();
     }
-    let Some(key) = object_key(request.uri().path()) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
     if request.uri().query().is_some() {
         return StatusCode::NOT_FOUND.into_response();
     }
-
-    let store = gateway.destination.store.as_ref();
     let head = request.method() == Method::HEAD;
-    if let Some(value) = request.headers().get(header::RANGE) {
-        let meta = match store.head(&key).await {
+    let range = request.headers().get(header::RANGE);
+    if let Some(path) = request.uri().path().strip_prefix("/public") {
+        let Some(archive) = gateway.public.as_deref() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let Ok(slot) = gateway.public_slots.clone().try_acquire_owned() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "2")],
+            )
+                .into_response();
+        };
+        let result = tokio::time::timeout(
+            PUBLIC_TIMEOUT,
+            archive.response(gateway.destination.store.as_ref(), path, head, range),
+        )
+        .await;
+        let response = result.unwrap_or_else(|_| StatusCode::GATEWAY_TIMEOUT.into_response());
+        let (parts, body) = response.into_parts();
+        // Hold capacity until the download completes or the client disconnects.
+        return Response::from_parts(
+            parts,
+            Body::from_stream(body.into_data_stream().map(move |chunk| {
+                let _held = &slot;
+                chunk
+            })),
+        );
+    }
+    let Some(key) = object_key(request.uri().path()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    read_object(gateway.destination.store.as_ref(), &key, head, range, None).await
+}
+
+async fn read_object(
+    store: &dyn object_store::ObjectStore,
+    key: &ObjectPath,
+    head: bool,
+    range_header: Option<&HeaderValue>,
+    max_bytes: Option<u64>,
+) -> Response {
+    let too_large = |size| max_bytes.is_some_and(|max| size > max);
+    if let Some(value) = range_header {
+        let meta = match store.head(key).await {
             Ok(meta) => meta,
             Err(error) => return read_error(error),
         };
+        if too_large(meta.size) {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
         let Some(range) = parse_range(value, meta.size) else {
             return (
                 StatusCode::RANGE_NOT_SATISFIABLE,
@@ -227,16 +285,16 @@ async fn serve_object(State(gateway): State<Gateway>, request: Request) -> Respo
         // DuckDB-WASM probes HTTP files with a ranged HEAD. Mirror the
         // range headers it would receive on GET, without fetching a body.
         if head {
-            return object_response(&key, meta.size, Some(range), Body::empty());
+            return object_response(key, meta.size, Some(range), Body::empty());
         }
         let options = GetOptions {
             range: Some(GetRange::Bounded(range.clone())),
             if_match: meta.e_tag,
             ..Default::default()
         };
-        return match store.get_opts(&key, options).await {
+        return match store.get_opts(key, options).await {
             Ok(object) if object.range == range => object_response(
-                &key,
+                key,
                 meta.size,
                 Some(range),
                 Body::from_stream(object.into_stream()),
@@ -247,18 +305,22 @@ async fn serve_object(State(gateway): State<Gateway>, request: Request) -> Respo
     }
 
     if head {
-        return match store.head(&key).await {
-            Ok(meta) => object_response(&key, meta.size, None, Body::empty()),
+        return match store.head(key).await {
+            Ok(meta) if !too_large(meta.size) => {
+                object_response(key, meta.size, None, Body::empty())
+            }
+            Ok(_) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
             Err(error) => read_error(error),
         };
     }
-    match store.get(&key).await {
-        Ok(object) => object_response(
-            &key,
+    match store.get(key).await {
+        Ok(object) if !too_large(object.meta.size) => object_response(
+            key,
             object.meta.size,
             None,
             Body::from_stream(object.into_stream()),
         ),
+        Ok(_) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(error) => read_error(error),
     }
 }
