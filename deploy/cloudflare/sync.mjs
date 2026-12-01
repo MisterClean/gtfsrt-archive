@@ -2,7 +2,7 @@ import {WorkflowEntrypoint} from 'cloudflare:workers';
 import approved from '../../config/public-archive.json';
 import {
   ROOT, METADATA_CACHE, DATA_CACHE, publicationPolicy, inventoryRows,
-  scheduleRows, scheduleReceipts, agencyDays, publicCommit, stillApproved, origin, sourceJson, objectSize,
+  scheduleRows, scheduleReceipts, enqueueWorkflows, agencyDays, publicCommit, stillApproved, origin, sourceJson, objectSize,
 } from './publication.mjs';
 
 const policy = publicationPolicy(approved);
@@ -195,7 +195,7 @@ export class ArchiveSync extends WorkflowEntrypoint {
         return {inventory, schedules};
       });
 
-      const batches = await step.do('queue bounded copies', async () => {
+      const batches = await step.do('queue bounded copies', copyOptions, async () => {
         const days = agencyDays(inventory).map(day => ({...day, kind: 'day', feeds: [...day.feeds]}));
         const requests = [];
         for (let offset = 0; offset < days.length; offset += 3) requests.push(days.slice(offset, offset + 3));
@@ -206,7 +206,7 @@ export class ArchiveSync extends WorkflowEntrypoint {
         }
         const instances = requests.map((items, index) => ({id: 'copy-' + run + '-' + index, params: {items, run, index, lease}}));
         for (let offset = 0; offset < instances.length; offset += 25) {
-          await this.env.COPY.createBatch(instances.slice(offset, offset + 25));
+          await enqueueWorkflows(this.env.COPY, instances.slice(offset, offset + 25));
         }
         return instances.length;
       });
@@ -267,8 +267,7 @@ export class RevokeArchive extends WorkflowEntrypoint {
 export default {
   async scheduled(event, env) {
     const instance = {id: 'scheduled-' + event.scheduledTime, params: {}};
-    if (event.cron === '7 * * * *') await env.REVOKE.createBatch([instance]);
-    else await env.SYNC.createBatch([instance]);
+    await enqueueWorkflows(event.cron === '7 * * * *' ? env.REVOKE : env.SYNC, [instance]);
   },
   fetch() {
     return new Response(null, {status: 404});

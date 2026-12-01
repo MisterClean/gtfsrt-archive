@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {ROOT, agencyDays, inventoryRows, origin, publicationPolicy, publicCommit, scheduleReceipts, scheduleRows, stillApproved} from './publication.mjs';
+import {ROOT, agencyDays, enqueueWorkflows, inventoryRows, origin, publicationPolicy, publicCommit, scheduleReceipts, scheduleRows, stillApproved} from './publication.mjs';
 
 const date = '2026-11-25';
 const url = 'https://transit.example/public.pb';
@@ -73,4 +73,18 @@ test('schedule receipts require the approved version and a complete set of bound
   assert.throws(() => scheduleReceipts({...receipt, tables: tables.slice(1)}, prefix, digest), /Incomplete/);
   assert.throws(() => scheduleReceipts({...receipt, tables: [...tables, {...tables[0], key: ROOT + 'raw'}]}, prefix, digest), /Invalid/);
   assert.equal(stillApproved('unknown.bin', policy), null);
+});
+
+test('workflow retries accept existing copy IDs but surface dropped submissions', async () => {
+  const instances = [{id: 'first'}, {id: 'second'}];
+  const workflow = result => ({createBatch: async options => {
+    assert.deepEqual(options, {instances});
+    return result;
+  }});
+  await enqueueWorkflows(workflow({created: [{id: 'first'}], errors: [{id: 'second', code: 10405}]}), instances);
+  await assert.rejects(
+    enqueueWorkflows(workflow({created: [{id: 'first'}], errors: [{id: 'second', code: 10002}]}), instances),
+    /10002/,
+  );
+  await assert.rejects(enqueueWorkflows(workflow({created: [{id: 'first'}], errors: []}), instances), /did not queue/);
 });
