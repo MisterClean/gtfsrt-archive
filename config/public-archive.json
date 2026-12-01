@@ -1,0 +1,94 @@
+[
+  {
+    "id": "mbta",
+    "provider": "MassDOT / MBTA",
+    "terms": "https://www.mass.gov/doc/developers-license-agreement-11132009/download",
+    "schedule_url": "https://cdn.mbta.com/MBTA_GTFS.zip",
+    "feeds": [
+      {
+        "id": "mbta-vp",
+        "url": "https://cdn.mbta.com/realtime/VehiclePositions.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "mbta-tu",
+        "url": "https://cdn.mbta.com/realtime/TripUpdates.pb",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "mbta-alerts",
+        "url": "https://cdn.mbta.com/realtime/Alerts.pb",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "rtd",
+    "provider": "Denver Regional Transportation District",
+    "terms": "https://www.rtd-denver.com/open-records/open-spatial-information/gtfs-realtime-license-agreement",
+    "schedule_url": null,
+    "feeds": [
+      {
+        "id": "rtd-vp",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/VehiclePosition.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "rtd-tu",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/TripUpdate.pb",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "rtd-alerts",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/Alerts.pb",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "sacrt",
+    "provider": "Sacramento Regional Transit District",
+    "terms": "https://www.sacrt.com/transit-data-portal/",
+    "schedule_url": "https://apps.sacrt.com/GTFS/SRTD/google_transit.zip",
+    "feeds": [
+      {
+        "id": "sacrt-vp",
+        "url": "https://bustime.sacrt.com/gtfsrt/vehicles",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "sacrt-tu",
+        "url": "https://bustime.sacrt.com/gtfsrt/trips",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "sacrt-alerts",
+        "url": "https://bustime.sacrt.com/gtfsrt/alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "santa-cruz",
+    "provider": "Santa Cruz Metropolitan Transit District",
+    "terms": "https://developer.scmetro.org/#developer-license-agreement",
+    "schedule_url": "https://developer.scmetro.org/gtfs.zip",
+    "feeds": [
+      {
+        "id": "santa-cruz-vp",
+        "url": "https://rt.scmetro.org/gtfsrt/vehicles",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "santa-cruz-tu",
+        "url": "https://rt.scmetro.org/gtfsrt/trips",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "santa-cruz-alerts",
+        "url": "https://rt.scmetro.org/gtfsrt/alerts",
+        "kind": "alerts"
+      }
+    ]
+  }
+]

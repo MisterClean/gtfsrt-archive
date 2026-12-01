@@ -26,6 +26,7 @@ async fn app() -> Result<Router> {
             fingerprint: "fixture".into(),
         }),
         TOKEN,
+        None,
     )
 }
 

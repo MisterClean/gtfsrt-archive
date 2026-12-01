@@ -73,6 +73,9 @@ enum Commands {
     ServeCompatible {
         #[arg(long, env = "ARCHIVE_GATEWAY_BIND")]
         bind: Option<SocketAddr>,
+        /// Serve the reviewed public archive through the authenticated reader.
+        #[arg(long, env = "ARCHIVE_GATEWAY_PUBLIC_POLICY")]
+        public_policy: Option<PathBuf>,
     },
     Validate {
         manifest: PathBuf,
@@ -279,7 +282,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 bail!("one or more schedule versions failed to publish");
             }
         }
-        Commands::ServeCompatible { bind } => {
+        Commands::ServeCompatible {
+            bind,
+            public_policy,
+        } => {
             let bind = match bind {
                 Some(bind) => *bind,
                 None => {
@@ -289,8 +295,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
             };
             let token = std::env::var("ARCHIVE_GATEWAY_TOKEN")
                 .context("ARCHIVE_GATEWAY_TOKEN is required")?;
-            storage::serve_compatible(storage::require_store()?, bind, &token, shutdown_token())
-                .await?;
+            storage::serve_compatible(
+                storage::require_store()?,
+                bind,
+                &token,
+                public_policy.as_deref(),
+                shutdown_token(),
+            )
+            .await?;
         }
         Commands::Validate { manifest } => {
             let result = archive::validate(manifest)?;
