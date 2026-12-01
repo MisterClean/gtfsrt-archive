@@ -95,3 +95,8 @@ objects. The route admits GET and HEAD on the catalog, approved commits,
 approved immutable realtime Parquet, and approved versioned schedule tables.
 Raw captures, private catalogs and storage manifests stay private. Responses
 support a single HTTP byte range and bound concurrent reads and object sizes.
+
+The [Cloudflare mirror](../deploy/cloudflare/README.md) copies this approved
+namespace to the public download hostname. It reads through the filtered
+endpoint and uses R2 bindings for writes. Transit Almanac uses R2 for its
+public archive page and analysis.
