@@ -83,8 +83,9 @@ only bucket-scoped read access to `compat/v1/`.
 
 The policy names the exact reviewed realtime feed URLs, optional schedule URLs,
 providers, and terms. New or changed feed endpoints require an explicit policy
-entry before publication. The initial policy covers MBTA, Denver RTD realtime,
-Sacramento RT and Santa Cruz METRO. For Pittsburgh, the published developer
+entry before publication. The initial policy covers MBTA, CTtransit, Denver
+RTD, CDOT Bustang realtime, Sacramento RT and Santa Cruz METRO. For
+Pittsburgh, the published developer
 agreement requires each recipient to review and agree to its terms before
 receiving the data. This service is an anonymous download endpoint. Leave
 unreviewed feeds out of the policy.

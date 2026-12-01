@@ -1,5 +1,46 @@
 [
   {
+    "id": "bustang",
+    "provider": "Colorado Department of Transportation / Denver RTD",
+    "terms": "https://www.rtd-denver.com/open-records/open-spatial-information/gtfs-realtime-license-agreement",
+    "schedule_url": null,
+    "feeds": [
+      {
+        "id": "bustang-vp",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/cdot/Bustang_VehiclePosition.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "bustang-tu",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/cdot/Bustang_TripUpdate.pb",
+        "kind": "trip_updates"
+      }
+    ]
+  },
+  {
+    "id": "cttransit",
+    "provider": "CTtransit / Connecticut Department of Transportation",
+    "terms": "https://www.cttransit.com/about/developers/terms-of-use",
+    "schedule_url": "https://www.cttransit.com/sites/default/files/gtfs/googlect_transit.zip",
+    "feeds": [
+      {
+        "id": "cttransit-vp",
+        "url": "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "cttransit-tu",
+        "url": "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "cttransit-alerts",
+        "url": "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/Alert/Alerts.pb",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
     "id": "mbta",
     "provider": "MassDOT / MBTA",
     "terms": "https://www.mass.gov/doc/developers-license-agreement-11132009/download",
@@ -26,7 +67,7 @@
     "id": "rtd",
     "provider": "Denver Regional Transportation District",
     "terms": "https://www.rtd-denver.com/open-records/open-spatial-information/gtfs-realtime-license-agreement",
-    "schedule_url": null,
+    "schedule_url": "https://www.rtd-denver.com/files/gtfs/google_transit.zip",
     "feeds": [
       {
         "id": "rtd-vp",
