@@ -4,9 +4,9 @@ use anyhow::{Context, Result, ensure};
 use protobuf::{Enum, EnumOrUnknown, Message};
 
 use crate::{
-    model::{Capture, sha256},
+    model::{Capture, inspect_feed, sha256},
     proto::gtfs_realtime::{
-        Alert, FeedEntity, FeedMessage, TripDescriptor, VehicleDescriptor, trip_update,
+        Alert, FeedEntity, FeedHeader, FeedMessage, TripDescriptor, VehicleDescriptor, trip_update,
     },
 };
 
@@ -36,8 +36,40 @@ pub(super) struct Input {
     pub(super) payload: Option<Vec<u8>>,
 }
 
+/// Projections need complete messages. Replay-only readers need validated header metadata.
+pub(super) trait ReplayFeed: Sized {
+    fn decode(payload: &[u8]) -> Result<Self>;
+    fn header_and_count(&self) -> (&FeedHeader, u64);
+}
+
+impl ReplayFeed for FeedMessage {
+    fn decode(payload: &[u8]) -> Result<Self> {
+        parse_body(payload)
+    }
+
+    fn header_and_count(&self) -> (&FeedHeader, u64) {
+        (&self.header, self.entity.len() as u64)
+    }
+}
+
+pub(super) struct ReplayHeader {
+    header: FeedHeader,
+    entities: u64,
+}
+
+impl ReplayFeed for ReplayHeader {
+    fn decode(payload: &[u8]) -> Result<Self> {
+        let (header, entities) = inspect_feed(payload, |_| {})?;
+        Ok(Self { header, entities })
+    }
+
+    fn header_and_count(&self) -> (&FeedHeader, u64) {
+        (&self.header, self.entities)
+    }
+}
+
 impl Input {
-    pub(super) fn parse(&self) -> Result<Option<FeedMessage>> {
+    fn parse<M: ReplayFeed>(&self) -> Result<Option<M>> {
         ensure!(
             self.capture.is_valid() == self.payload.is_some(),
             "body availability differs from validation status for {}",
@@ -46,17 +78,18 @@ impl Input {
         let Some(payload) = &self.payload else {
             return Ok(None);
         };
-        let feed = parse_body(payload)
+        let feed = M::decode(payload)
             .with_context(|| format!("parse valid capture {}", self.capture.attempt_id))?;
+        let (header, entity_count) = feed.header_and_count();
         let hash = sha256(payload);
         ensure!(
             self.capture.payload_length == Some(payload.len() as u64)
                 && self.capture.payload_sha256.as_deref() == Some(hash.as_str())
-                && self.capture.entity_count == Some(feed.entity.len() as u64)
-                && self.capture.feed_timestamp == feed.header.timestamp
+                && self.capture.entity_count == Some(entity_count)
+                && self.capture.feed_timestamp == header.timestamp
                 && self.capture.gtfs_rt_version.as_deref()
-                    == feed.header.gtfs_realtime_version.as_deref()
-                && self.capture.incrementality == enum_number(feed.header.incrementality),
+                    == header.gtfs_realtime_version.as_deref()
+                && self.capture.incrementality == enum_number(header.incrementality),
             "journal metadata differs from body for {}",
             self.capture.attempt_id
         );
@@ -135,14 +168,20 @@ pub(super) fn write_inputs(
     };
     let parsed = inputs
         .iter()
-        .map(Input::parse)
+        .map(Input::parse::<FeedMessage>)
         .collect::<Result<Vec<_>>>()?;
     let mut bodies = HashMap::<&[u8], i64>::new();
     let mut distinct = HashMap::<Vec<u8>, State<'_>>::new();
     let mut states = Vec::new();
 
     for (input, feed) in inputs.iter().zip(&parsed) {
-        write_replay_capture(tables, input, first.sequence, &mut bodies, feed.as_ref())?;
+        write_replay_capture(
+            tables,
+            input,
+            first.sequence,
+            &mut bodies,
+            feed.as_ref().map(|f| &*f.header),
+        )?;
 
         let Some(feed) = feed else {
             continue;
@@ -209,8 +248,14 @@ pub(super) fn write_replay_inputs(tables: &mut Tables, inputs: &[Input]) -> Resu
     };
     let mut bodies = HashMap::new();
     for input in inputs {
-        let feed = input.parse()?;
-        write_replay_capture(tables, input, first.sequence, &mut bodies, feed.as_ref())?;
+        let feed = input.parse::<ReplayHeader>()?;
+        write_replay_capture(
+            tables,
+            input,
+            first.sequence,
+            &mut bodies,
+            feed.as_ref().map(|f| &f.header),
+        )?;
     }
     Ok(())
 }
@@ -220,7 +265,7 @@ fn write_replay_capture<'a>(
     input: &'a Input,
     batch_id: i64,
     bodies: &mut HashMap<&'a [u8], i64>,
-    feed: Option<&FeedMessage>,
+    header: Option<&FeedHeader>,
 ) -> Result<()> {
     let body_id = if let Some(payload) = input.payload.as_deref() {
         let id = match bodies.entry(payload) {
@@ -254,8 +299,7 @@ fn write_replay_capture<'a>(
             c.feed_timestamp.into(),
             c.gtfs_rt_version.as_deref().into(),
             c.incrementality.into(),
-            feed.and_then(|feed| feed.header.feed_version.as_deref())
-                .into(),
+            header.and_then(|h| h.feed_version.as_deref()).into(),
             c.etag.as_deref().into(),
             c.last_modified.as_deref().into(),
             c.content_type.as_deref().into(),

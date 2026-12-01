@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 COPY --from=build /usr/local/bin/gtfsrt-archive /usr/local/bin/gtfsrt-archive
 COPY config ./config
-ENV ARCHIVE_DATA_DIR=/data ARCHIVE_PROFILE=canary RUST_LOG=info
+# Bound glibc arenas in the collector as well as its supervised worker.
+ENV ARCHIVE_DATA_DIR=/data ARCHIVE_PROFILE=canary RUST_LOG=info MALLOC_ARENA_MAX=2
 STOPSIGNAL SIGTERM
 CMD ["gtfsrt-archive", "run"]

@@ -118,34 +118,13 @@ pub fn export_page(journal: &Journal, outbox: &Path) -> Result<usize> {
         let mut object = Vec::new();
         // Separate valid and quarantined bodies, but retain all observation records.
         for chunk in captures.chunks(4) {
-            let mut block = Vec::new();
-            let mut hashes = BTreeMap::new();
-            for capture in chunk {
-                let hash = capture
-                    .payload_sha256
-                    .as_deref()
-                    .context("payload reference missing")?;
-                let body = journal.read_payload(hash)?;
-                if let Some(previous) = hashes.get(hash) {
-                    ensure!(previous == &body, "SHA-256 collision in raw batch");
-                    continue;
-                }
-                ensure!(
-                    block.len() + body.len() + 40 <= MAX_BLOCK,
-                    "raw block exceeds safety bound"
-                );
-                block.extend_from_slice(&hex::decode(hash)?);
-                block.extend_from_slice(&(body.len() as u64).to_le_bytes());
-                block.extend_from_slice(&body);
-                hashes.insert(hash, body);
-            }
-            let compressed = zstd::stream::encode_all(block.as_slice(), 9)?;
+            let (plain_size, compressed) = compress_block(journal, chunk)?;
             if !object.is_empty() && object.len() + compressed.len() + 24 > 32 * 1024 * 1024 {
                 files.push(publish_pack(outbox, prefix, feed, &date, &object)?);
                 object.clear();
             }
             object.extend_from_slice(MAGIC);
-            object.extend_from_slice(&(block.len() as u64).to_le_bytes());
+            object.extend_from_slice(&(plain_size as u64).to_le_bytes());
             object.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
             object.extend_from_slice(&compressed);
         }
@@ -157,7 +136,7 @@ pub fn export_page(journal: &Journal, outbox: &Path) -> Result<usize> {
         schema_version: 1,
         first_sequence: first,
         last_sequence: last,
-        captures: rows.iter().map(|(_, c)| c.clone()).collect(),
+        captures: rows.into_iter().map(|(_, capture)| capture).collect(),
         files,
     };
     let bytes = serde_json::to_vec(&manifest)?;
@@ -168,7 +147,40 @@ pub fn export_page(journal: &Journal, outbox: &Path) -> Result<usize> {
     );
     durable_write(&outbox.join(key), &compressed)?;
     journal.set_state(EXPORT_CURSOR, &last.to_string())?;
-    Ok(rows.len())
+    Ok(manifest.captures.len())
+}
+
+fn compress_block(journal: &Journal, captures: &[&Capture]) -> Result<(usize, Vec<u8>)> {
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 9)?;
+    let mut plain_size = 0;
+    let mut repeated = BTreeMap::new();
+    for (index, capture) in captures.iter().enumerate() {
+        let hash = capture
+            .payload_sha256
+            .as_deref()
+            .context("payload reference missing")?;
+        let needed_again = captures[index + 1..]
+            .iter()
+            .any(|later| later.payload_sha256.as_deref() == Some(hash));
+        let body = if needed_again {
+            journal.read_payload(hash)?
+        } else {
+            journal.read_payload_for_export(hash)?
+        };
+        if let Some(previous) = repeated.get(hash) {
+            ensure!(previous == &body, "SHA-256 collision in raw batch");
+            continue;
+        }
+        plain_size += body.len() + 40;
+        ensure!(plain_size <= MAX_BLOCK, "raw block exceeds safety bound");
+        encoder.write_all(&hex::decode(hash)?)?;
+        encoder.write_all(&(body.len() as u64).to_le_bytes())?;
+        encoder.write_all(&body)?;
+        if needed_again {
+            repeated.insert(hash, body);
+        }
+    }
+    Ok((plain_size, encoder.finish()?))
 }
 
 fn sequence_state(journal: &Journal, key: &str) -> Result<i64> {
@@ -334,6 +346,66 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(1, 1), (2, 2)]
         );
+    }
+
+    #[test]
+    fn streamed_raw_block_matches_the_original_content_addressed_frame() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut journal = Journal::open(dir.path())?;
+        let mut captures = Vec::new();
+        let mut plain = Vec::new();
+        // Cross multiple Zstd compression blocks and repeat a body within the frame.
+        for (index, size) in [141_031_usize, 3, 141_031, 812_929].into_iter().enumerate() {
+            let body: Vec<_> = (0..size).map(|i| (i ^ (i >> 11)) as u8).collect();
+            let hash = sha256(&body);
+            let mut capture = skipped_capture();
+            capture.attempt_id = index.to_string();
+            capture.scheduled_at += 30_000 * index as i64;
+            capture.payload_sha256 = Some(hash.clone());
+            capture.payload_length = Some(size as u64);
+            journal.commit(&capture, Some(&body))?;
+            if index != 2 {
+                plain.extend_from_slice(&hex::decode(hash)?);
+                plain.extend_from_slice(&(size as u64).to_le_bytes());
+                plain.extend_from_slice(&body);
+            }
+            captures.push(capture);
+        }
+        let (size, encoded) = compress_block(&journal, &captures.iter().collect::<Vec<_>>())?;
+        assert_eq!(size, plain.len());
+        assert_eq!(encoded, zstd::stream::encode_all(plain.as_slice(), 9)?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn small_raw_block_keeps_its_original_compressed_hash() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut journal = Journal::open(dir.path())?;
+        // Two valid feeds containing an unknown field and two repeat observations.
+        let mut small = Vec::new();
+        for (i, body) in [
+            b"\x0a\x05\x0a\x032.0\xa2\x06\x00".as_slice(),
+            b"\x0a\x05\x0a\x032.0\xa2\x06\x01\x0d",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut capture = skipped_capture();
+            capture.attempt_id = format!("small-{i}");
+            capture.payload_sha256 = Some(sha256(body));
+            capture.payload_length = Some(body.len() as u64);
+            journal.commit(&capture, Some(body))?;
+            small.push(capture);
+        }
+        let (size, encoded) =
+            compress_block(&journal, &[&small[0], &small[1], &small[0], &small[0]])?;
+        assert_eq!(size, 101);
+        assert_eq!(
+            sha256(&encoded),
+            "51e738dfc2819d33368dd23aff098db9d876b8f9b8557750c525ddf3c80587e6"
+        );
+        Ok(())
     }
 
     #[test]

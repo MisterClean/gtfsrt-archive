@@ -1,5 +1,4 @@
 use anyhow::{Result, ensure};
-use protobuf::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::model::Capture;
@@ -172,17 +171,16 @@ impl<'a> Stop<'a> {
 pub(super) fn visit(
     capture: &Capture,
     sequence: i64,
-    body: &[u8],
+    feed: &FeedMessage,
     mut emit: impl FnMut(Reference, &Observation<'_>) -> Result<()>,
 ) -> Result<()> {
-    let feed = FeedMessage::parse_from_bytes(body)?;
     let observation = Observation {
         at: capture.completed_at,
         sequence,
         attempt_id: &capture.attempt_id,
     };
     let mut references = 0;
-    for entity in feed.entity {
+    for entity in &feed.entity {
         let mut record = |source, trip: &Trip<'_>, stop: Option<Stop<'_>>| {
             references += 1;
             ensure!(

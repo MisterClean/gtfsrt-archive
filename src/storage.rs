@@ -177,6 +177,7 @@ async fn upload_verified(
         }
         Err(error) => return Err(error.into()),
     };
+    crate::release_file_cache(&file);
     let (actual, actual_size) = remote_hash(store, &path)
         .await
         .context("read back uploaded object")?;

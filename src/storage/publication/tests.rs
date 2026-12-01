@@ -4,6 +4,7 @@ use object_store::memory::InMemory;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use protobuf::{Message, MessageField};
 
+use crate::archive::ArchiveManifest;
 use crate::model::{Capture, SCHEMA_VERSION};
 use crate::proto::gtfs_realtime::{FeedEntity, FeedHeader, FeedMessage, VehiclePosition};
 use crate::storage::{UploadReceipt, require_store, upload_outbox};
@@ -374,6 +375,37 @@ async fn repairs_unuploaded_manifest_encoding_and_preserves_receipted_bytes() ->
 }
 
 #[tokio::test]
+async fn replacement_inventory_preserves_commit_order_and_counts_each_day_once() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.capture("position", 1_000, 1_001)?;
+    fixture.compact()?;
+    let (_, mut first) = fixture.prepare(fixture.day).await?;
+    let mut later = first.clone();
+    later.date = first.date.succ_opt().unwrap();
+    later.feeds[0].agency_name = "Later name".into();
+    later.files[0].rows = 10;
+
+    let key = format!("{PUBLISHED_PREFIX}{AGENCY}:{}", first.date);
+    let later_key = format!("{PUBLISHED_PREFIX}{AGENCY}:{}", later.date);
+    fixture
+        .journal
+        .set_state(&key, &serde_json::to_string(&first)?)?;
+    fixture
+        .journal
+        .set_state(&later_key, &serde_json::to_string(&later)?)?;
+
+    first.feeds[0].agency_name = "Earliest name".into();
+    first.files[0].rows = 20;
+    let rows = inventory_with_commit(fixture.data(), &key, &serde_json::to_string(&first)?)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["agency_name"], "Earliest name");
+    assert_eq!(rows[0]["date_min"], first.date.to_string());
+    assert_eq!(rows[0]["date_max"], later.date.to_string());
+    assert_eq!(rows[0]["total_records"], 30);
+    Ok(())
+}
+
+#[tokio::test]
 async fn empty_replacement_removes_the_stale_alias_and_preserves_the_immutable_generation()
 -> Result<()> {
     let mut fixture = Fixture::new()?;
@@ -639,7 +671,14 @@ async fn live_b2_publication() -> Result<()> {
     let key = ObjectPath::from("compat/v1/inventory.json");
     let bytes = destination.store.get(&key).await?.bytes().await?;
     let remote_inventory: Vec<serde_json::Value> = serde_json::from_slice(&bytes)?;
-    assert_eq!(remote_inventory, inventory(manifests_by_commit.values())?);
+    let mut expected_inventory = BTreeMap::new();
+    for manifest in manifests_by_commit.values() {
+        add_to_inventory(&mut expected_inventory, manifest)?;
+    }
+    assert_eq!(
+        remote_inventory,
+        expected_inventory.into_values().collect::<Vec<_>>()
+    );
     let key = ObjectPath::from("compat/v1/feeds.parquet");
     let bytes = destination.store.get(&key).await?.bytes().await?;
     let catalog = SerializedFileReader::new(bytes)?;

@@ -5,14 +5,15 @@ use arrow_array::{
 };
 use arrow_schema::TimeUnit;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use protobuf::{EnumOrUnknown, MessageField};
+use protobuf::{EnumOrUnknown, Message, MessageField};
 
-use crate::archive::compact_test_day;
+use crate::archive::{compact_test_day, visit_snapshots};
 use crate::journal::Journal;
 use crate::model::{Capture, SCHEMA_VERSION as CAPTURE_SCHEMA, sha256};
 use crate::proto::gtfs_realtime::{
-    Alert, EntitySelector, FeedEntity, FeedHeader, Shape, Stop, TimeRange, TranslatedString,
-    TripDescriptor, TripModifications, TripUpdate, VehicleDescriptor, VehiclePosition,
+    Alert, EntitySelector, FeedEntity, FeedHeader, FeedMessage, Shape, Stop, TimeRange,
+    TranslatedString, TripDescriptor, TripModifications, TripUpdate, VehicleDescriptor,
+    VehiclePosition,
     feed_header::Incrementality,
     translated_string::Translation,
     trip_modifications::{Modification, SelectedTrips},

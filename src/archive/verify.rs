@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
+    io::BufReader,
     path::{Path, PathBuf},
 };
 
@@ -21,7 +22,7 @@ use crate::{
 
 use super::{
     ArchiveFile, ArchiveManifest, day_bounds,
-    encode::{INPUT_BATCH_BYTES, INPUT_BATCH_ROWS, parse_body},
+    encode::{INPUT_BATCH_BYTES, INPUT_BATCH_ROWS, ReplayFeed, ReplayHeader},
     hash_file, manifest_path,
     schema::{Table, reader, shard_path},
     table_base, valid_agency,
@@ -155,9 +156,9 @@ impl Rows {
 }
 
 fn read_manifest(path: &Path) -> Result<(&Path, ArchiveManifest)> {
-    let manifest: ArchiveManifest = serde_json::from_reader(
+    let manifest: ArchiveManifest = serde_json::from_reader(BufReader::new(
         File::open(path).with_context(|| format!("open {}", path.display()))?,
-    )?;
+    ))?;
     let expected = Path::new(&manifest_path(&manifest)).to_owned();
     ensure!(
         path.ends_with(&expected),
@@ -224,12 +225,12 @@ fn check_hash(root: &Path, file: &ArchiveFile) -> Result<()> {
     Ok(())
 }
 
-struct Snapshot<'a> {
+struct Snapshot<'a, M> {
     sequence: i64,
     batch_id: i64,
     capture: Capture,
     payload: Option<&'a [u8]>,
-    feed: Option<FeedMessage>,
+    feed: Option<M>,
 }
 
 struct Snapshots<'a> {
@@ -237,7 +238,8 @@ struct Snapshots<'a> {
     scheduled_range: std::ops::Range<i64>,
     captures: Rows,
     bodies: Rows,
-    body_cache: HashMap<i64, Vec<u8>>,
+    // The body reader yields one row per batch. Keep its Arrow buffer for repeat references.
+    body_cache: HashMap<i64, LargeBinaryArray>,
     batch_id: i64,
     batch_rows: usize,
     batch_bytes: usize,
@@ -266,7 +268,7 @@ impl<'a> Snapshots<'a> {
         })
     }
 
-    fn next(&mut self) -> Result<Option<Snapshot<'_>>> {
+    fn next<M: ReplayFeed>(&mut self) -> Result<Option<Snapshot<'_, M>>> {
         if !self.captures.next()? {
             ensure!(!self.bodies.next()?, "unreferenced body rows");
             ensure!(
@@ -334,33 +336,36 @@ impl<'a> Snapshots<'a> {
                 self.bodies.int("body_id")? == Some(body_id),
                 "out-of-order body {body_id}"
             );
-            let body = self.bodies.bytes("payload")?;
+            let column = self.bodies.column::<LargeBinaryArray>("payload")?;
+            ensure!(column.is_valid(self.bodies.row), "missing bytes in payload");
+            let body = column.slice(self.bodies.row, 1);
             ensure!(
                 self.batch_rows == 1
-                    || self.batch_bytes.saturating_add(body.len()) <= INPUT_BATCH_BYTES,
+                    || self.batch_bytes.saturating_add(body.value(0).len()) <= INPUT_BATCH_BYTES,
                 "archive batch exceeds byte limit"
             );
-            self.body_cache.insert(body_id, body.to_vec());
+            self.body_cache.insert(body_id, body);
         }
         let payload = self
             .body_cache
             .get(&body_id)
-            .with_context(|| format!("invalid body reference {body_id}"))?;
+            .with_context(|| format!("invalid body reference {body_id}"))?
+            .value(0);
         self.batch_bytes += payload.len();
         ensure!(
             self.batch_rows == 1 || self.batch_bytes <= INPUT_BATCH_BYTES,
             "archive batch exceeds byte limit"
         );
         let hash = verify_payload(&self.captures, payload)?;
-        let feed = parse_body(payload).with_context(|| format!("parse archived body {hash}"))?;
+        let feed = M::decode(payload).with_context(|| format!("parse archived body {hash}"))?;
+        let (header, entity_count) = feed.header_and_count();
         let capture = &snapshot.capture;
         ensure!(
-            capture.entity_count == Some(feed.entity.len() as u64)
-                && capture.feed_timestamp == feed.header.timestamp
-                && capture.gtfs_rt_version.as_deref()
-                    == feed.header.gtfs_realtime_version.as_deref()
-                && self.captures.text("feed_version")? == feed.header.feed_version.as_deref()
-                && capture.incrementality == feed.header.incrementality.map(|v| v.value()),
+            capture.entity_count == Some(entity_count)
+                && capture.feed_timestamp == header.timestamp
+                && capture.gtfs_rt_version.as_deref() == header.gtfs_realtime_version.as_deref()
+                && self.captures.text("feed_version")? == header.feed_version.as_deref()
+                && capture.incrementality == header.incrementality.map(|v| v.value()),
             "capture metadata differs from replay at sequence {sequence}"
         );
         snapshot.payload = Some(payload);
@@ -395,14 +400,33 @@ pub fn visit_snapshots(
     path: &Path,
     mut visit: impl FnMut(i64, &Capture, Option<&[u8]>) -> Result<()>,
 ) -> Result<ArchiveManifest> {
+    visit_verified::<ReplayHeader>(path, |snapshot| {
+        visit(snapshot.sequence, &snapshot.capture, snapshot.payload)
+    })
+}
+
+/// Visit the same verified captures with their already-decoded protobuf messages.
+pub(crate) fn visit_parsed_snapshots(
+    path: &Path,
+    mut visit: impl FnMut(i64, &Capture, Option<&FeedMessage>) -> Result<()>,
+) -> Result<ArchiveManifest> {
+    visit_verified(path, |snapshot| {
+        visit(snapshot.sequence, &snapshot.capture, snapshot.feed.as_ref())
+    })
+}
+
+fn visit_verified<M: ReplayFeed>(
+    path: &Path,
+    mut visit: impl FnMut(Snapshot<'_, M>) -> Result<()>,
+) -> Result<ArchiveManifest> {
     let (root, manifest) = read_manifest(path)?;
     let files = file_index(&manifest)?;
     for file in files[&Table::Captures].iter().chain(&files[&Table::Bodies]) {
         check_hash(root, file)?;
     }
     let mut snapshots = Snapshots::open(root, &manifest, &files)?;
-    while let Some(snapshot) = snapshots.next()? {
-        visit(snapshot.sequence, &snapshot.capture, snapshot.payload)?;
+    while let Some(snapshot) = snapshots.next::<M>()? {
+        visit(snapshot)?;
     }
     snapshots.check_row_counts(&files)?;
     Ok(manifest)
@@ -437,7 +461,7 @@ pub fn rehydrate_partition(
         check_hash(root, file)?;
     }
     let mut snapshots = Snapshots::open(root, &manifest, &files)?;
-    while let Some(snapshot) = snapshots.next()? {
+    while let Some(snapshot) = snapshots.next::<ReplayHeader>()? {
         journal.rehydrate_capture(
             partition,
             snapshot.sequence,
@@ -509,7 +533,7 @@ pub(super) fn validate_with_stops(
     }
     let mut snapshots = Snapshots::open(root, manifest, &files)?;
     if !manifest.layout.is_legacy_full() {
-        while snapshots.next()?.is_some() {}
+        while snapshots.next::<ReplayHeader>()?.is_some() {}
         return snapshots.check_row_counts(&files);
     }
     let mut membership = Rows::open(root, &files[&Table::Membership], Table::Membership);
@@ -518,7 +542,7 @@ pub(super) fn validate_with_stops(
     let mut expected_typed_rows = BTreeMap::new();
     let mut current_batch = 0;
 
-    while let Some(snapshot) = snapshots.next()? {
+    while let Some(snapshot) = snapshots.next::<FeedMessage>()? {
         let sequence = snapshot.sequence;
         if snapshot.batch_id != current_batch {
             current_batch = snapshot.batch_id;

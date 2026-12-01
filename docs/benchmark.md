@@ -205,3 +205,93 @@ details. A restarted worker marks a previously running ID as interrupted.
 Use a new ID to retry after correcting the failure. The next eligible run
 clears abandoned benchmark scratch. Remove all three variables to disable
 further requests.
+
+## Production memory investigation, December 1, 2026
+
+Railway's five-minute collector samples from November 24 to December 1 averaged
+2.10 GB and ranged from 1.24 to 3.00 GB under a 3.00 GB limit. The hour starting
+at 2 a.m. Central, when daily compaction becomes eligible, averaged 2.76–2.84 GB
+on each of the seven days. The latest five-minute health report counted 195,847
+attempts and 9.33 GB of observed payloads over 24 hours, with 268,984 files in
+the local payload spool. The separate schedule-publisher service recorded zero
+resource usage in this window.
+
+The December 1 runtime logs recorded 22 local Parquet commits in 332 seconds,
+followed by 22 verified compatible publications and a daily report. Between
+09:27 and 10:25 UTC the worker also logged 13 retries for an older date whose
+evicted agency partitions required restoration before recompaction. The guard
+retained the prior generation.
+
+At 16:59 UTC the collector's Linux cgroup used 2.81 GB. File cache occupied
+1.77 GB, including 0.69 GB for the SQLite database and 0.08 GB for its WAL.
+Kernel memory occupied 0.51 GB, almost all of it reclaimable slab. Anonymous
+memory occupied 0.45 GB. The collector and maintenance worker had recorded
+process peak RSS of 299 MB and 308 MB respectively. These peaks can occur at
+different times. The cgroup had recorded zero OOM kills.
+
+At Railway's listed $10 per average GB-month, sustaining the measured average
+would cost approximately $21/month for RAM before included usage. Each 0.1 GB
+reduction in the monthly average is worth about $1. Post-deployment savings
+require a comparable window including compaction, upload and cache cleanup.
+[Railway container pricing](https://docs.railway.com/pricing/plans)
+
+### Local release comparisons
+
+The baseline was production commit `5732cb2`. The following are median
+process peaks from three fresh arm64 macOS runs per build.
+
+| Operation and fixture | Baseline RSS | Updated RSS |
+| --- | ---: | ---: |
+| Collect four 1.30 MB trip updates, each with 1,200 trips × 30 stops | 37.50 MiB | 28.39 MiB |
+| Export those four captures from identical copies of their journal | 40.56 MiB | 30.81 MiB |
+| Validate 432 archived observations from three MBTA feeds | 40.59 MiB | 31.03 MiB |
+| Read health for a 195,840-capture mixed-outcome journal | 18.61 MiB | 16.17 MiB |
+| Scan 660 already-published agency-days (30 days × 22 agencies) | 26.14 MiB | 18.45 MiB |
+| Scan 8,030 already-published agency-days (365 days × 22 agencies) | 116.83 MiB | 23.94 MiB |
+
+The collection and raw export trials matched capture metadata, body hashes and
+complete outbox files. The replay fixture repeated 12 archived observations
+with new capture times. It produced identical validation results and identical
+compatible Parquet files containing 3,387,132 rows. Reusing the verified
+protobuf reduced median compatible-export CPU time from 6.21 to 5.74 seconds.
+Health counts matched across live and evicted rows. Eliminating two SQLite
+sorts reduced temporary writes from 253.2 MiB to zero and median `status`
+runtime from 1.25 to 0.73 seconds. Publication used synthetic local history
+with zero pending uploads. Its memory benefit grows with retained history.
+
+On Debian Bookworm with glibc 2.36, two paired 62-second runs isolated the
+effect of `MALLOC_ARENA_MAX=2` on the updated collector binary. Each collector
+had its own journal and polled the same 68 loopback feeds on 30-second
+intervals with the production concurrency settings. Across the two pairs,
+mean RSS after warm-up fell from 45.89 to 26.83 MiB (42%) and the highest
+recorded process peak fell from 52.95 to 29.12 MiB. Both configurations
+captured the same 277 slots, matched every body hash and recorded zero late
+starts. Their combined CPU times across the two trials were 1.71 and 1.69
+seconds respectively. The image now uses the same two-arena default for the
+collector that the maintenance worker already used.
+
+The Linux cache trial ran the before-and-after release binaries on a local
+arm64 VM with a native disk filesystem. Each `export` processed the same 1,024
+synthetic captures with unique 64 KiB protobuf extensions. Before each run,
+the fixture warmed every compressed input file. Linux `mincore` reported 68
+MiB of resident spool pages. After export, the baseline retained all 68 MiB
+and the updated binary retained zero in all three trials. Each of the four
+output files matched its baseline SHA-256. Median wall time was 0.70 s before
+and 0.90 s after. A later pass over an evicted file can incur a disk read.
+The hint applies to bulk spool reads and the final local read of an uploaded
+artifact. SQLite and its WAL retain their normal cache policy.
+[Linux file-cache advice](https://man7.org/linux/man-pages/man2/posix_fadvise.2.html)
+
+### Other options measured
+
+| Compatible Parquet export alternative | Local result on the same MBTA fixture |
+| --- | --- |
+| Process feed writers serially | Roughly 40% lower peak RSS and 47% more CPU from repeated scans. Output hashes matched. |
+| Use Zstandard level 3 | Peak RSS fell to 116 MiB and output grew 2.3%. |
+| Reduce writer row groups to 2 MiB | Peak RSS rose to 149 MiB and output grew 133%. |
+
+The implementation keeps the single-pass writers and their existing encodings.
+The next production comparison should include average container RAM, the nightly
+peak, poll timeliness, upload backlog, and successful daily publication and
+restore. The process and file-cache measurements cover different resources and
+their percentage reductions cannot be added together.
