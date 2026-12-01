@@ -8,7 +8,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::Utc;
 use flate2::read::{MultiGzDecoder, ZlibDecoder};
-use protobuf::Message;
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue,
     IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER,
@@ -23,8 +22,7 @@ use uuid::Uuid;
 
 use crate::config::{CollectorConfig, Config, redirect_policy};
 use crate::journal::{Journal, create_directory};
-use crate::model::{Capture, SCHEMA_VERSION, sha256};
-use crate::proto::gtfs_realtime::FeedMessage;
+use crate::model::{Capture, SCHEMA_VERSION, inspect_feed, sha256};
 
 const MAX_START_DELAY_MS: i64 = 5_000;
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
@@ -250,25 +248,29 @@ struct VehicleTimestamps {
     count: u64,
 }
 
-impl VehicleTimestamps {
-    fn from_feed(feed: &FeedMessage) -> Option<Self> {
-        let mut values = feed
-            .entity
-            .iter()
-            .filter_map(|entity| entity.vehicle.as_ref()?.timestamp);
-        let first = values.next()?;
-        let mut timestamps = Self {
-            oldest: first,
-            newest: first,
-            count: 1,
-        };
-        for value in values {
-            timestamps.oldest = timestamps.oldest.min(value);
-            timestamps.newest = timestamps.newest.max(value);
-            timestamps.count += 1;
+fn record_feed_summary(capture: &mut Capture, bytes: &[u8]) -> Result<Option<VehicleTimestamps>> {
+    let mut timestamps = None;
+    let (header, count) = inspect_feed(bytes, |entity| {
+        if let Some(time) = entity
+            .vehicle
+            .as_ref()
+            .and_then(|vehicle| vehicle.timestamp)
+        {
+            let values = timestamps.get_or_insert(VehicleTimestamps {
+                oldest: time,
+                newest: time,
+                count: 0,
+            });
+            values.oldest = values.oldest.min(time);
+            values.newest = values.newest.max(time);
+            values.count += 1;
         }
-        Some(timestamps)
-    }
+    })?;
+    capture.feed_timestamp = header.timestamp;
+    capture.gtfs_rt_version = header.gtfs_realtime_version;
+    capture.incrementality = header.incrementality.map(|value| value.value());
+    capture.entity_count = Some(count);
+    Ok(timestamps)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -872,17 +874,11 @@ fn validate_body(
             body
         }
         Ok(body) => {
-            match FeedMessage::parse_from_bytes(&body) {
-                Ok(message) => {
+            match record_feed_summary(capture, &body) {
+                Ok(vehicle_timestamps) => {
                     capture.outcome = "success".to_owned();
                     capture.validation_status = "valid".to_owned();
-                    capture.feed_timestamp = message.header.timestamp;
-                    capture.gtfs_rt_version =
-                        Some(message.header.gtfs_realtime_version().to_owned());
-                    capture.incrementality =
-                        message.header.incrementality.map(|value| value.value());
-                    capture.entity_count = Some(message.entity.len() as u64);
-                    timestamps = VehicleTimestamps::from_feed(&message);
+                    timestamps = vehicle_timestamps;
                 }
                 Err(_) => {
                     capture.validation_status = "invalid".to_owned();
@@ -1090,6 +1086,7 @@ mod tests {
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use protobuf::Message;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -1379,7 +1376,7 @@ mod tests {
 
     #[test]
     fn observation_health_distinguishes_vehicle_age_from_feed_header_age() {
-        use crate::proto::gtfs_realtime::FeedEntity;
+        use crate::proto::gtfs_realtime::{FeedEntity, FeedMessage};
 
         let mut feed = FeedMessage::new();
         let header = feed.header.mut_or_insert_default();

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use crate::archive::{self, ArchiveManifest};
+use crate::archive;
 use crate::compat::{self, CompatManifest};
 use crate::config::Config;
 use crate::journal::Journal;
@@ -41,8 +41,25 @@ struct ExportJob {
 
 struct Source {
     path: PathBuf,
-    manifest: ArchiveManifest,
+    generation: String,
+    last_sequence: i64,
     hash: String,
+}
+
+struct PublishedDay {
+    generation: String,
+    sources: Vec<compat::CompatSource>,
+    cleanup_key: String,
+}
+
+impl From<CompatManifest> for PublishedDay {
+    fn from(manifest: CompatManifest) -> Self {
+        Self {
+            generation: manifest.generation,
+            sources: manifest.sources,
+            cleanup_key: format!("compat_cleaned:{}:{}", manifest.agency, manifest.date),
+        }
+    }
 }
 
 /// Old local preparations used compact JSON while fixture exports used pretty
@@ -114,9 +131,13 @@ impl SourceStage {
         let target = self.0.join(source.path.strip_prefix(&outbox)?);
         fs::create_dir_all(target.parent().context("source manifest parent missing")?)?;
         fs::copy(&source.path, &target)?;
+        ensure!(
+            archive::hash_file(&target)?.1 == source.hash,
+            "staged source manifest differs from the export signature"
+        );
+        let manifest = archive::read_manifest_metadata(&target)?;
         let journal = Journal::open(data)?;
-        for file in source
-            .manifest
+        for file in manifest
             .files
             .iter()
             .filter(|file| matches!(file.table.as_str(), "captures" | "snapshot_bodies"))
@@ -174,15 +195,27 @@ impl Drop for SourceStage {
     }
 }
 
-fn state_rows(data: &Path, prefix: &str) -> Result<Vec<(String, String)>> {
+fn readonly(data: &Path) -> Result<rusqlite::Connection> {
     let db = rusqlite::Connection::open_with_flags(
         data.join("archive.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    let mut statement = db.prepare("SELECT key,value FROM state WHERE key LIKE ?1 ORDER BY key")?;
-    let rows = statement.query_map([format!("{prefix}%")], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    Ok(db)
+}
+
+fn visit_state(
+    data: &Path,
+    prefix: &str,
+    mut visit: impl FnMut(&str, &str) -> Result<()>,
+) -> Result<()> {
+    let db = readonly(data)?;
+    let mut statement = db.prepare("SELECT key,value FROM state WHERE key GLOB ?1 ORDER BY key")?;
+    let mut rows = statement.query([format!("{prefix}*")])?;
+    while let Some(row) = rows.next()? {
+        visit(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?)?;
+    }
+    Ok(())
 }
 
 fn latest_sources(data: &Path) -> Result<BTreeMap<(String, NaiveDate), Source>> {
@@ -195,16 +228,17 @@ fn latest_sources(data: &Path) -> Result<BTreeMap<(String, NaiveDate), Source>> 
         let key = (manifest.agency.clone(), manifest.date);
         if result
             .get(&key)
-            .is_some_and(|old| old.manifest.last_sequence >= manifest.last_sequence)
+            .is_some_and(|old| old.last_sequence >= manifest.last_sequence)
         {
             continue;
         }
-        let hash = sha256(&fs::read(&path)?);
+        let (_, hash) = archive::hash_file(&path)?;
         result.insert(
             key,
             Source {
                 path,
-                manifest,
+                generation: manifest.generation,
+                last_sequence: manifest.last_sequence,
                 hash,
             },
         );
@@ -400,58 +434,82 @@ async fn canonical_copy(destination: &UploadDestination, file: &compat::CompatFi
     Ok(())
 }
 
-fn inventory<'a>(
-    manifests: impl IntoIterator<Item = &'a CompatManifest>,
-) -> Result<Vec<serde_json::Value>> {
-    let mut entries: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    for manifest in manifests {
-        for feed in &manifest.feeds {
-            let files: Vec<_> = manifest
-                .files
-                .iter()
-                .filter(|file| file.feed_id == feed.feed_id && file.table == feed.feed_type)
-                .collect();
-            if files.is_empty() {
-                continue;
-            }
-            let entry = entries.entry(feed.url.clone()).or_insert_with(|| {
-                serde_json::json!({
-                    "url": feed.url, "base64url": feed.base64url,
-                    "agency_id": feed.agency_id, "agency_name": feed.agency_name,
-                    "system_id": feed.system_id, "system_name": feed.system_name,
-                    "feed_type": feed.feed_type, "date_min": manifest.date,
-                    "date_max": manifest.date, "total_records": 0_u64, "total_bytes": 0_u64,
-                })
-            });
-            let day = manifest.date.to_string();
-            for field in ["date_min", "date_max"] {
-                let old = entry[field].as_str().context("invalid inventory date")?;
-                if (field == "date_min" && day.as_str() < old)
-                    || (field == "date_max" && day.as_str() > old)
-                {
-                    entry[field] = day.clone().into();
-                }
-            }
-            for (field, amount) in [
-                (
-                    "total_records",
-                    files.iter().map(|file| file.rows).sum::<u64>(),
-                ),
-                (
-                    "total_bytes",
-                    files.iter().map(|file| file.bytes).sum::<u64>(),
-                ),
-            ] {
-                let total = entry[field]
-                    .as_u64()
-                    .context("invalid inventory count")?
-                    .checked_add(amount)
-                    .context("inventory count overflow")?;
-                entry[field] = total.into();
+fn add_to_inventory(
+    entries: &mut BTreeMap<String, serde_json::Value>,
+    manifest: &CompatManifest,
+) -> Result<()> {
+    for feed in &manifest.feeds {
+        let files: Vec<_> = manifest
+            .files
+            .iter()
+            .filter(|file| file.feed_id == feed.feed_id && file.table == feed.feed_type)
+            .collect();
+        if files.is_empty() {
+            continue;
+        }
+        let entry = entries.entry(feed.url.clone()).or_insert_with(|| {
+            serde_json::json!({
+                "url": feed.url, "base64url": feed.base64url,
+                "agency_id": feed.agency_id, "agency_name": feed.agency_name,
+                "system_id": feed.system_id, "system_name": feed.system_name,
+                "feed_type": feed.feed_type, "date_min": manifest.date,
+                "date_max": manifest.date, "total_records": 0_u64, "total_bytes": 0_u64,
+            })
+        });
+        let day = manifest.date.to_string();
+        for field in ["date_min", "date_max"] {
+            let old = entry[field].as_str().context("invalid inventory date")?;
+            if (field == "date_min" && day.as_str() < old)
+                || (field == "date_max" && day.as_str() > old)
+            {
+                entry[field] = day.clone().into();
             }
         }
+        for (field, amount) in [
+            (
+                "total_records",
+                files.iter().map(|file| file.rows).sum::<u64>(),
+            ),
+            (
+                "total_bytes",
+                files.iter().map(|file| file.bytes).sum::<u64>(),
+            ),
+        ] {
+            let total = entry[field]
+                .as_u64()
+                .context("invalid inventory count")?
+                .checked_add(amount)
+                .context("inventory count overflow")?;
+            entry[field] = total.into();
+        }
+    }
+    Ok(())
+}
+
+fn inventory_with_commit(data: &Path, key: &str, value: &str) -> Result<Vec<serde_json::Value>> {
+    let db = readonly(data)?;
+    // Fold in the candidate in the original commit-key order. Its journal state
+    // can advance only after the replacement inventory is verified remotely.
+    let mut query = db.prepare(
+        "SELECT key,value FROM state WHERE key GLOB ?1 AND key != ?2
+         UNION ALL SELECT ?2,?3 ORDER BY 1",
+    )?;
+    let mut rows = query.query([&format!("{PUBLISHED_PREFIX}*"), key, value])?;
+    let mut entries = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        add_to_inventory(
+            &mut entries,
+            &serde_json::from_str(row.get_ref(1)?.as_str()?)?,
+        )?;
     }
     Ok(entries.into_values().collect())
+}
+
+fn published_manifest(journal: &Journal, key: &str) -> Result<CompatManifest> {
+    let value = journal
+        .get_state(key)?
+        .context("published generation missing")?;
+    Ok(serde_json::from_str(&value)?)
 }
 
 /// Copy verified immutable files to familiar upstream names, then commit discovery.
@@ -475,17 +533,25 @@ pub async fn publish_compatibility(
         journal.set_state("compat_catalog_signature", &catalog_signature)?;
     }
     let mut published = BTreeMap::new();
-    for (key, value) in state_rows(data, PUBLISHED_PREFIX)? {
-        published.insert(key, serde_json::from_str::<CompatManifest>(&value)?);
-    }
+    visit_state(data, PUBLISHED_PREFIX, |key, value| {
+        let manifest = serde_json::from_str::<CompatManifest>(value)?;
+        published.insert(key.to_owned(), PublishedDay::from(manifest));
+        Ok(())
+    })?;
     let mut count = 0;
     let sources = latest_sources(data)?;
     let mut last_error = None;
-    for (_, value) in state_rows(data, JOB_PREFIX)? {
+    let mut jobs = Vec::new();
+    visit_state(data, JOB_PREFIX, |_, value| {
+        jobs.push(value.to_owned());
+        Ok(())
+    })?;
+    for value in jobs {
         let result: Result<bool> = async {
             let job: ExportJob = serde_json::from_str(&value)?;
             let path = data.join("outbox").join(&job.manifest_key);
-            let manifest: CompatManifest = serde_json::from_slice(&fs::read(&path)?)?;
+            let bytes = fs::read(&path)?;
+            let manifest: CompatManifest = serde_json::from_slice(&bytes)?;
             let key = format!("{PUBLISHED_PREFIX}{}:{}", manifest.agency, manifest.date);
             if published
                 .get(&key)
@@ -493,7 +559,6 @@ pub async fn publish_compatibility(
             {
                 return Ok(false);
             }
-            let bytes = fs::read(&path)?;
             if !super::checks_match(
                 &journal,
                 std::iter::once((
@@ -517,11 +582,13 @@ pub async fn publish_compatibility(
             let previous_day = manifest.date.pred_opt().context("fetch date underflow")?;
             let required: Vec<_> = [previous_day, manifest.date]
                 .into_iter()
-                .filter_map(|date| sources.get(&(manifest.agency.clone(), date)))
-                .map(|source| compat::CompatSource {
-                    date: source.manifest.date,
-                    generation: source.manifest.generation.clone(),
-                    last_sequence: source.manifest.last_sequence,
+                .filter_map(|date| {
+                    let source = sources.get(&(manifest.agency.clone(), date))?;
+                    Some(compat::CompatSource {
+                        date,
+                        generation: source.generation.clone(),
+                        last_sequence: source.last_sequence,
+                    })
                 })
                 .collect();
             if required.is_empty() || manifest.sources != required {
@@ -533,8 +600,8 @@ pub async fn publish_compatibility(
                     source_ready = false;
                     break;
                 };
-                if current.manifest.generation != source.generation
-                    || current.manifest.last_sequence != source.last_sequence
+                if current.generation != source.generation
+                    || current.last_sequence != source.last_sequence
                 {
                     source_ready = false;
                     break;
@@ -559,7 +626,8 @@ pub async fn publish_compatibility(
             for file in &manifest.files {
                 canonical_copy(&destination, file).await?;
             }
-            if let Some(old) = published.get(&key) {
+            if published.contains_key(&key) {
+                let old = published_manifest(&journal, &key)?;
                 for old_file in &old.files {
                     if manifest
                         .files
@@ -588,25 +656,16 @@ pub async fn publish_compatibility(
                 manifest.agency, manifest.date
             );
             replace_bytes(&destination, &commit, bytes).await?;
-            let previous = published.insert(key.clone(), manifest);
-            let committed: Result<()> = async {
-                let inventory_bytes = serde_json::to_vec(&inventory(published.values())?)?;
-                replace_bytes(&destination, "compat/v1/inventory.json", inventory_bytes).await?;
-                let manifest = published
-                    .get(&key)
-                    .context("published generation missing")?;
-                journal.set_state(&key, &serde_json::to_string(manifest)?)?;
-                Ok(())
-            }
-            .await;
-            if let Err(error) = committed {
-                if let Some(previous) = previous {
-                    published.insert(key, previous);
-                } else {
-                    published.remove(&key);
-                }
-                return Err(error);
-            }
+            let serialized = serde_json::to_string(&manifest)?;
+            let inventory = inventory_with_commit(data, &key, &serialized)?;
+            replace_bytes(
+                &destination,
+                "compat/v1/inventory.json",
+                serde_json::to_vec(&inventory)?,
+            )
+            .await?;
+            journal.set_state(&key, &serialized)?;
+            published.insert(key, PublishedDay::from(manifest));
             Ok(true)
         }
         .await;
@@ -621,32 +680,22 @@ pub async fn publish_compatibility(
     }
     // A scheduled day's very last request can start on the next UTC day. Both
     // fetch-day commits must include the exact source generation before eviction.
-    for source in sources.into_values() {
-        let next = source
-            .manifest
-            .date
-            .succ_opt()
-            .context("source date overflow")?;
-        let covered = [source.manifest.date, next].into_iter().all(|date| {
+    for ((agency, source_date), source) in sources {
+        let next = source_date.succ_opt().context("source date overflow")?;
+        let covered = [source_date, next].into_iter().all(|date| {
             published
-                .get(&format!(
-                    "{PUBLISHED_PREFIX}{}:{date}",
-                    source.manifest.agency
-                ))
+                .get(&format!("{PUBLISHED_PREFIX}{agency}:{date}"))
                 .is_some_and(|manifest| {
                     manifest.sources.iter().any(|input| {
-                        input.date == source.manifest.date
-                            && input.generation == source.manifest.generation
-                            && input.last_sequence == source.manifest.last_sequence
+                        input.date == source_date
+                            && input.generation == source.generation
+                            && input.last_sequence == source.last_sequence
                     })
                 })
         });
         if covered {
-            let key = format!(
-                "compat_published_source:{}:{}",
-                source.manifest.agency, source.manifest.date
-            );
-            let value = source.manifest.last_sequence.to_string();
+            let key = format!("compat_published_source:{agency}:{source_date}");
+            let value = source.last_sequence.to_string();
             if journal.get_state(&key)?.as_deref() != Some(value.as_str()) {
                 journal.set_state(&key, &value)?;
             }
@@ -654,11 +703,11 @@ pub async fn publish_compatibility(
     }
     // Export files are reproducible replicas. Keep commit metadata for discovery,
     // but free local generations once both immutable and canonical copies verify.
-    for manifest in published.values() {
-        let cleanup_key = format!("compat_cleaned:{}:{}", manifest.agency, manifest.date);
-        if journal.get_state(&cleanup_key)?.as_deref() == Some(manifest.generation.as_str()) {
+    for (key, day) in published {
+        if journal.get_state(&day.cleanup_key)?.as_deref() == Some(day.generation.as_str()) {
             continue;
         }
+        let manifest = published_manifest(&journal, &key)?;
         for file in &manifest.files {
             let path = data.join("outbox").join(&file.path);
             match fs::remove_file(path) {
@@ -667,7 +716,7 @@ pub async fn publish_compatibility(
                 Err(error) => return Err(error.into()),
             }
         }
-        journal.set_state(&cleanup_key, &manifest.generation)?;
+        journal.set_state(&day.cleanup_key, &manifest.generation)?;
     }
     if count == 0
         && let Some(error) = last_error

@@ -283,9 +283,9 @@ fn report(data_dir: &Path, manifest_path: &Path, reserve: u64) -> Result<StaticL
     {
         let take = index.references()?;
         let mut scanned = 0_u64;
-        archive::visit_snapshots(manifest_path, |sequence, capture, body| {
-            if let Some(body) = body {
-                refs::visit(capture, sequence, body, |reference, observation| {
+        archive::visit_parsed_snapshots(manifest_path, |sequence, capture, feed| {
+            if let Some(feed) = feed {
+                refs::visit(capture, sequence, feed, |reference, observation| {
                     take.insert(reference, observation)
                 })?;
             }

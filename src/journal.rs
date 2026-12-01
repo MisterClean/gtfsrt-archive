@@ -28,13 +28,13 @@ const HEALTH_GROUPS: &str = "
     COALESCE(CASE WHEN json_extract(record, '$.outcome') = 'skipped'
                   THEN json_extract(record, '$.error_category') END, '') AS gap";
 const HEALTH_COUNTS: &str = "
-    COUNT(*) AS attempts,
-    COUNT(json_extract(record, '$.started_at')) AS starts,
-    COUNT(CASE WHEN json_extract(record, '$.started_at') - scheduled_at BETWEEN 0 AND 5000 THEN 1 END) AS on_time,
-    COUNT(CASE WHEN json_extract(record, '$.started_at') - scheduled_at > 5000 THEN 1 END) AS late,
-    COUNT(CASE WHEN json_extract(record, '$.validation_status') = 'valid'
-                AND json_extract(record, '$.entity_count') = 0 THEN 1 END) AS empty,
-    COALESCE(SUM(json_extract(record, '$.payload_length')), 0) AS payload_bytes";
+    1 AS attempts,
+    json_extract(record, '$.started_at') IS NOT NULL AS starts,
+    CASE WHEN json_extract(record, '$.started_at') - scheduled_at BETWEEN 0 AND 5000 THEN 1 ELSE 0 END AS on_time,
+    CASE WHEN json_extract(record, '$.started_at') - scheduled_at > 5000 THEN 1 ELSE 0 END AS late,
+    CASE WHEN json_extract(record, '$.validation_status') = 'valid'
+          AND json_extract(record, '$.entity_count') = 0 THEN 1 ELSE 0 END AS empty,
+    COALESCE(json_extract(record, '$.payload_length'), 0) AS payload_bytes";
 const LIVE_HEALTH_ROWS: &str = "
     NOT EXISTS (
         SELECT 1 FROM evicted_partitions AS marker
@@ -516,11 +516,22 @@ impl Journal {
     }
 
     pub fn read_payload(&self, hash: &str) -> Result<Vec<u8>> {
+        self.read_payload_inner(hash, false)
+    }
+
+    pub(crate) fn read_payload_for_export(&self, hash: &str) -> Result<Vec<u8>> {
+        self.read_payload_inner(hash, true)
+    }
+
+    fn read_payload_inner(&self, hash: &str, release_after_read: bool) -> Result<Vec<u8>> {
         let file =
             File::open(self.payload_path(hash)?).with_context(|| format!("open payload {hash}"))?;
-        let payload =
-            zstd::stream::decode_all(file).with_context(|| format!("decompress payload {hash}"))?;
+        let payload = zstd::stream::decode_all(&file)
+            .with_context(|| format!("decompress payload {hash}"))?;
         ensure!(sha256(&payload) == hash, "corrupt payload {hash}");
+        if release_after_read {
+            crate::release_file_cache(&file);
+        }
         Ok(payload)
     }
 
@@ -979,18 +990,15 @@ impl Journal {
             ..CaptureHealth::default()
         };
         {
+            // Fold rows directly into the small outcome/gap maps. Grouping live
+            // captures in SQLite can spill a full day's JSON records to temporary files.
             let mut statement = transaction.prepare(&format!(
-                "SELECT outcome, gap, SUM(attempts), SUM(starts), SUM(on_time),
-                        SUM(late), SUM(empty), SUM(payload_bytes)
-                 FROM (
-                     SELECT {HEALTH_GROUPS}, {HEALTH_COUNTS} FROM captures AS c
-                     WHERE scheduled_at >= ?1 AND (?2 IS NULL OR scheduled_at < ?2)
-                       AND {LIVE_HEALTH_ROWS}
-                     GROUP BY outcome, gap
-                     UNION ALL
-                     SELECT outcome, gap, attempts, starts, on_time, late, empty, payload_bytes
-                     FROM evicted_health WHERE minute_at >= ?1 AND (?2 IS NULL OR minute_at < ?2)
-                 ) GROUP BY outcome, gap"
+                "SELECT {HEALTH_GROUPS}, {HEALTH_COUNTS} FROM captures AS c
+                 WHERE scheduled_at >= ?1 AND (?2 IS NULL OR scheduled_at < ?2)
+                   AND {LIVE_HEALTH_ROWS}
+                 UNION ALL
+                 SELECT outcome, gap, attempts, starts, on_time, late, empty, payload_bytes
+                 FROM evicted_health WHERE minute_at >= ?1 AND (?2 IS NULL OR minute_at < ?2)"
             ))?;
             let mut rows = statement.query(params![since_ms, end_ms])?;
             while let Some(row) = rows.next()? {
@@ -1086,9 +1094,13 @@ fn write_health_rollups(
         &format!(
             "INSERT INTO evicted_health (date, agency, minute_at, outcome, gap, attempts, starts,
                                          on_time, late, empty, payload_bytes)
-             SELECT ?1, agency_id, scheduled_at - ((scheduled_at % {MINUTE_MS} + {MINUTE_MS}) % {MINUTE_MS}) AS minute_at,
-                    {HEALTH_GROUPS}, {HEALTH_COUNTS}
-             FROM captures WHERE agency_id = ?2 AND scheduled_at >= ?3 AND scheduled_at < ?4
+             SELECT ?1, ?2, minute_at, outcome, gap, SUM(attempts), SUM(starts),
+                    SUM(on_time), SUM(late), SUM(empty), SUM(payload_bytes)
+             FROM (
+                 SELECT scheduled_at - ((scheduled_at % {MINUTE_MS} + {MINUTE_MS}) % {MINUTE_MS}) AS minute_at,
+                        {HEALTH_GROUPS}, {HEALTH_COUNTS}
+                 FROM captures WHERE agency_id = ?2 AND scheduled_at >= ?3 AND scheduled_at < ?4
+             )
              GROUP BY minute_at, outcome, gap"
         ),
         params![date, agency, start, end],
@@ -1658,6 +1670,12 @@ mod tests {
         assert_eq!(following_day.request_starts, 1);
         assert_eq!(following_day.on_time_starts, 0);
         assert_eq!(following_day.late_starts, 0);
+        let both_days = reader.capture_health_range(0, 86_460_000)?;
+        assert_eq!(both_days.attempts, 4);
+        assert_eq!(both_days.outcomes["success"], 2);
+        assert_eq!(both_days.outcomes["failed"], 1);
+        assert_eq!(both_days.outcomes["skipped"], 1);
+        assert_eq!(both_days.gap_categories["offline"], 1);
         Ok(())
     }
 

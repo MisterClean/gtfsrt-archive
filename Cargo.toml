@@ -43,7 +43,7 @@ zip = { version = "4.6", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["resource", "signal"] }
+nix = { version = "0.31", features = ["fs", "resource", "signal"] }
 
 [build-dependencies]
 protobuf-codegen = "3.7.2"

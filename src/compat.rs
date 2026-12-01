@@ -20,14 +20,12 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use arrow_schema::{DataType, Field, Schema};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
-use protobuf::Message;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::archive::{DiskReserve, read_manifest_metadata, visit_snapshots};
+use crate::archive::{DiskReserve, read_manifest_metadata, visit_parsed_snapshots};
 use crate::config::{AgencyConfig, Config, FeedConfig, FeedKind};
-use crate::proto::gtfs_realtime::FeedMessage;
 use rows::{Row, project};
 use schema::Table;
 use writer::{Cell, Writer};
@@ -203,8 +201,8 @@ fn export_with_reserve(
     let mut writers = BTreeMap::<(Table, &str), Writer>::new();
 
     for (input, source) in by_day.into_values() {
-        let visited = visit_snapshots(input, |seq, capture, body| {
-            let Some(body) = body else {
+        let visited = visit_parsed_snapshots(input, |seq, capture, message| {
+            let Some(message) = message else {
                 return Ok(());
             };
             let fetch = capture
@@ -217,10 +215,8 @@ fn export_with_reserve(
             let (kind, feed) = feeds_by_id.get(capture.feed_id.as_str()).with_context(|| {
                 format!("capture {seq} has unconfigured feed {}", capture.feed_id)
             })?;
-            let message = FeedMessage::parse_from_bytes(body)
-                .with_context(|| format!("decode compatibility snapshot {seq}"))?;
             let source_file = source_file(feed, fetch);
-            project(*kind, &message, |table, row: Row<'_>| {
+            project(*kind, message, |table, row: Row<'_>| {
                 let writer = match writers.entry((table, feed.feed_id.as_str())) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {

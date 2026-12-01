@@ -30,10 +30,10 @@ pub use live_benchmark::{
     benchmark_live, benchmark_live_range, benchmark_trial, prepare_benchmark_input,
     prepare_snapshot_input,
 };
-pub(crate) use verify::sample_capture;
 pub use verify::{
     read_manifest_metadata, reconstruct, rehydrate_partition, validate, visit_snapshots,
 };
+pub(crate) use verify::{sample_capture, visit_parsed_snapshots};
 
 const COMPRESSION_LEVEL: i32 = 3;
 const PAGE_ROWS: usize = 512;
@@ -389,7 +389,7 @@ fn write_partition(
                     .context("valid capture has no hash")?;
                 Some(
                     journal
-                        .read_payload(hash)
+                        .read_payload_for_export(hash)
                         .with_context(|| format!("read valid capture {}", capture.attempt_id))?,
                 )
             } else {
@@ -473,7 +473,7 @@ fn table_paths(root: &Path, manifest: &ArchiveManifest) -> BTreeMap<Table, PathB
         .collect()
 }
 
-fn hash_file(path: &Path) -> Result<(u64, String)> {
+pub(crate) fn hash_file(path: &Path) -> Result<(u64, String)> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hash = Sha256::new();
     let bytes = std::io::copy(&mut file, &mut hash)?;

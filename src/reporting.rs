@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, Utc};
-use protobuf::Message;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use tokio::task::spawn_blocking;
@@ -232,7 +231,7 @@ impl Observations {
         })
     }
 
-    fn record(&mut self, capture: &Capture, body: Option<&[u8]>) -> Result<()> {
+    fn record(&mut self, capture: &Capture, payload: Option<&FeedMessage>) -> Result<()> {
         let feed = self
             .feeds
             .entry(capture.feed_id.clone())
@@ -261,16 +260,18 @@ impl Observations {
         } else {
             feed.outside_configured_schedule += 1;
         }
-        if let Some(body) = body {
+        if let Some(payload) = payload {
             feed.empty_valid_observations += u64::from(capture.entity_count == Some(0));
-            feed.valid_observed_payload_bytes += body.len() as u64;
+            feed.valid_observed_payload_bytes += capture
+                .payload_length
+                .context("verified payload length missing")?;
             feed.header_age.record(
                 capture.completed_at,
                 capture.feed_timestamp,
                 HEADER_STALE_SECONDS,
             );
             if vehicle_feed {
-                for entity in &FeedMessage::parse_from_bytes(body)?.entity {
+                for entity in &payload.entity {
                     if let Some(vehicle) = entity.vehicle.as_ref() {
                         feed.vehicle_observation_age.record(
                             capture.completed_at,
@@ -511,7 +512,7 @@ pub async fn write_daily_report(
         let worker_lock = lock.try_clone()?;
         let (scanned, static_report) = spawn_blocking(move || {
             let _lock = worker_lock;
-            archive::visit_snapshots(&prepared, |_, capture, body| observations.record(capture, body))?;
+            archive::visit_parsed_snapshots(&prepared, |_, capture, feed| observations.record(capture, feed))?;
             let static_report = match static_gtfs::report_static_linkage(&data, &prepared) {
                 Ok(report) => Some(report),
                 Err(error) => {
@@ -1189,6 +1190,7 @@ mod tests {
     use super::*;
     use crate::journal::EvictedPartition;
     use crate::model::SCHEMA_VERSION;
+    use protobuf::Message;
 
     const HOUR_MS: i64 = 3_600_000;
     const DAY_MS: i64 = 24 * HOUR_MS;
@@ -1253,7 +1255,10 @@ mod tests {
         assert_eq!(observations.feeds[&feed.id].gap_categories["offline"], 24);
         let mut conflicting = observation(&config, "duplicate", first, Some(EMPTY_FEED));
         conflicting.config_version = "different".to_owned();
-        observations.record(&conflicting, Some(EMPTY_FEED))?;
+        observations.record(
+            &conflicting,
+            Some(&FeedMessage::parse_from_bytes(EMPTY_FEED)?),
+        )?;
         assert!(!observations.full_schedule());
         assert_eq!(observations.feeds[&feed.id].outside_configured_schedule, 1);
         assert!(
