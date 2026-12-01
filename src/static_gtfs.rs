@@ -15,7 +15,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use fs2::FileExt;
 use futures_util::{StreamExt, stream};
 use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zip::ZipArchive;
 
-use crate::config::{AgencyConfig, Config, redirect_policy};
+use crate::config::{AgencyConfig, Config, publisher_client, redirect_policy};
 use crate::model::sha256;
 
 const STATIC_SCHEMA_VERSION: u32 = 1;
@@ -162,19 +162,26 @@ struct AgencyPaths {
 
 impl Clients {
     fn new(config: &Config) -> Result<Self> {
-        let build = |same_origin_only| {
-            Client::builder()
+        let mut allowed = Vec::new();
+        for agency in config.active_agencies() {
+            let source = &agency.static_gtfs;
+            for destination in &source.redirect_origins {
+                allowed.push((Url::parse(&source.url)?, Url::parse(destination)?));
+            }
+        }
+        let build = |allowed| {
+            publisher_client()
                 .connect_timeout(Duration::from_secs(
                     config.collector.connect_timeout_seconds,
                 ))
                 .timeout(Duration::from_secs(120))
                 .user_agent(&config.collector.user_agent)
-                .redirect(redirect_policy(same_origin_only))
+                .redirect(redirect_policy(allowed))
                 .build()
         };
         Ok(Self {
-            public: build(false)?,
-            authenticated: build(true)?,
+            public: build(allowed)?,
+            authenticated: build(Vec::new())?,
         })
     }
 }
@@ -1064,8 +1071,14 @@ mod tests {
                     agency.static_gtfs.url = format!("http://{address}/static");
                 }
             }
+            let clients = Clients {
+                public: Client::builder().no_proxy().build().unwrap(),
+                authenticated: Client::builder().no_proxy().build().unwrap(),
+            };
             for _ in 0..4 {
-                fetch_static(&config, data.path()).await.unwrap();
+                fetch_batch(&config, data.path(), &clients, true, &CancellationToken::new())
+                    .await
+                    .unwrap();
             }
             server.await.unwrap();
 

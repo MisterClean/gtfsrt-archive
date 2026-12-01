@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::Read,
+    io::{BufRead, BufReader, Read},
     path::Path,
     sync::Arc,
 };
@@ -43,6 +43,10 @@ const EXPANDED_LIMIT: u64 = 1024 * 1024 * 1024;
 // Keep this in sync with Almanac's per-table download limit.
 const TABLE_LIMIT: u64 = 64 * 1024 * 1024;
 const BATCH_ROWS: usize = 8192;
+const BATCH_BYTES: usize = 4 * 1024 * 1024;
+const CSV_ROW_BYTES: usize = 256 * 1024;
+const CSV_FIELD_BYTES: usize = 64 * 1024;
+const CSV_COLUMNS: usize = 128;
 
 #[derive(Debug, Default, Serialize)]
 pub struct SchedulePublication {
@@ -271,10 +275,65 @@ async fn download_zip(
     Ok(())
 }
 
+struct ScheduleCsv<R> {
+    input: BufReader<R>,
+    reader: csv_core::Reader,
+    bytes: Vec<u8>,
+    ends: [usize; CSV_COLUMNS + 1],
+}
+
+impl<R: Read> ScheduleCsv<R> {
+    fn new(input: R) -> Self {
+        Self {
+            input: BufReader::new(input),
+            reader: csv_core::Reader::new(),
+            bytes: vec![0; CSV_ROW_BYTES + 1],
+            ends: [0; CSV_COLUMNS + 1],
+        }
+    }
+
+    fn record(&mut self) -> Result<Option<Vec<&str>>> {
+        use csv_core::ReadRecordResult::{End, InputEmpty, OutputEndsFull, OutputFull, Record};
+        let (mut wire, mut written, mut columns) = (0, 0, 0);
+        loop {
+            let (result, read, bytes, ends) = self.reader.read_record(
+                self.input.fill_buf()?,
+                &mut self.bytes[written..],
+                &mut self.ends[columns..],
+            );
+            self.input.consume(read);
+            wire += read;
+            written += bytes;
+            columns += ends;
+            ensure!(wire <= CSV_ROW_BYTES, "schedule CSV row exceeds byte limit");
+            match result {
+                InputEmpty => continue,
+                End => return Ok(None),
+                OutputFull => anyhow::bail!("schedule CSV row exceeds byte limit"),
+                OutputEndsFull => anyhow::bail!("schedule CSV has too many columns"),
+                Record => {
+                    ensure!(columns <= CSV_COLUMNS, "schedule CSV has too many columns");
+                    let mut start = 0;
+                    let mut fields = Vec::with_capacity(columns);
+                    for &end in &self.ends[..columns] {
+                        ensure!(
+                            end - start <= CSV_FIELD_BYTES,
+                            "schedule CSV field exceeds byte limit"
+                        );
+                        fields.push(std::str::from_utf8(&self.bytes[start..end])?);
+                        start = end;
+                    }
+                    return Ok(Some(fields));
+                }
+            }
+        }
+    }
+}
+
 fn write_table(input: impl Read, output: &Path) -> Result<()> {
-    let mut csv = csv::Reader::from_reader(input);
-    let headers = csv.headers()?;
-    let fields: BTreeSet<_> = headers.iter().collect();
+    let mut csv = ScheduleCsv::new(input);
+    let headers = csv.record()?.context("schedule CSV has no headers")?;
+    let fields: BTreeSet<_> = headers.iter().copied().collect();
     ensure!(
         !headers.is_empty() && !fields.contains("") && fields.len() == headers.len(),
         "schedule CSV has missing or duplicate headers"
@@ -282,7 +341,7 @@ fn write_table(input: impl Read, output: &Path) -> Result<()> {
     let schema = Arc::new(Schema::new(
         headers
             .iter()
-            .map(|column| Field::new(column, DataType::Utf8, false))
+            .map(|column| Field::new(*column, DataType::Utf8, false))
             .collect::<Vec<_>>(),
     ));
     let properties = WriterProperties::builder()
@@ -292,15 +351,21 @@ fn write_table(input: impl Read, output: &Path) -> Result<()> {
     let mut writer = ArrowWriter::try_new(File::create(output)?, schema.clone(), Some(properties))?;
     let mut columns: Vec<_> = (0..fields.len()).map(|_| StringBuilder::new()).collect();
     let mut buffered = 0;
-    for row in csv.records() {
-        let row = row?;
-        for (column, value) in columns.iter_mut().zip(row.iter()) {
+    let mut batch_bytes = 0;
+    while let Some(row) = csv.record()? {
+        ensure!(
+            row.len() == columns.len(),
+            "schedule CSV row does not match the header"
+        );
+        batch_bytes += row.iter().map(|field| field.len()).sum::<usize>();
+        for (column, value) in columns.iter_mut().zip(row) {
             column.append_value(value);
         }
         buffered += 1;
-        if buffered == BATCH_ROWS {
+        if buffered == BATCH_ROWS || batch_bytes >= BATCH_BYTES {
             flush_table(&mut writer, &schema, &mut columns)?;
             buffered = 0;
+            batch_bytes = 0;
         }
     }
     if buffered != 0 {
@@ -324,6 +389,11 @@ fn flush_table(
         .map(|column| Arc::new(column.finish()) as ArrayRef)
         .collect();
     writer.write(&RecordBatch::try_new(schema.clone(), arrays)?)?;
+    writer.flush()?;
+    ensure!(
+        writer.bytes_written() as u64 <= TABLE_LIMIT,
+        "schedule Parquet exceeds Almanac's 64 MiB table limit"
+    );
     Ok(())
 }
 

@@ -120,22 +120,26 @@ canary = true
 # The legacy URL redirects through HTTP; this is its verified HTTPS destination.
 url = "https://ripta.com/system/files/gtfs_file/RIPTA-GTFS.zip"
 
+# Legacy realtime transport. The agency endpoint has no verified modern TLS replacement.
 [[agencies.feeds]]
 id = "ripta-vp"
 kind = "vehicle_positions"
 url = "http://realtime.ripta.com:81/api/vehiclepositions?format=gtfs.proto"
+allow_insecure_http = true
 interval_seconds = 30
 
 [[agencies.feeds]]
 id = "ripta-tu"
 kind = "trip_updates"
 url = "http://realtime.ripta.com:81/api/tripupdates?format=gtfs.proto"
+allow_insecure_http = true
 interval_seconds = 30
 
 [[agencies.feeds]]
 id = "ripta-alerts"
 kind = "alerts"
 url = "http://realtime.ripta.com:81/api/servicealerts?format=gtfs.proto"
+allow_insecure_http = true
 interval_seconds = 30
 
 [[agencies]]
@@ -145,6 +149,7 @@ canary = false
 
 [agencies.static_gtfs]
 url = "https://www.rtd-denver.com/files/gtfs/google_transit.zip"
+redirect_origins = ["https://nodejs-prod.rtd-denver.com"]
 
 [[agencies.feeds]]
 id = "rtd-vp"
@@ -171,6 +176,7 @@ canary = false
 
 [agencies.static_gtfs]
 url = "https://www.rtd-denver.com/files/gtfs/bustang-co-us.zip"
+redirect_origins = ["https://nodejs-prod.rtd-denver.com"]
 
 [[agencies.feeds]]
 id = "bustang-vp"
@@ -375,7 +381,7 @@ name = "Akron METRO"
 canary = false
 
 [agencies.static_gtfs]
-url = "http://realtimemetro.availtec.com/infopoint/gtfs-zip.ashx"
+url = "https://realtimemetro.availtec.com/infopoint/gtfs-zip.ashx"
 
 [[agencies.feeds]]
 id = "akron-metro-vp"

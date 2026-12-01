@@ -3,8 +3,8 @@
 The scheduled Cloudflare Workflow reads the approved compatibility archive from
 `https://transitalmanac.app/archives/gtfsrt-archive/compat/v1/` every three hours.
 It applies [the publication policy](../../config/public-archive.json) again,
-copies the referenced realtime Parquet with length and SHA-256 checks, and copies
-the published schedule tables. A daily manifest follows its files. The schedule
+copies the referenced realtime and schedule Parquet with length and SHA-256
+checks. The reader provides an approved receipt for each schedule version. A daily manifest follows its files. The schedule
 and inventory catalogs follow all files and verified per-feed totals. Previously
 stored generation files are reused, so a rerun only transfers new objects.
 
@@ -18,6 +18,12 @@ The sync does not receive Backblaze credentials. The Backblaze bucket and
 the Railway reader stay private.
 
 ## Deploy and verify
+
+Deploy the Railway reader first so the public same-origin route serves the
+approved per-version schedule receipt at
+`schedules/base64url=.../_feed_digest=v1:.../metadata.json`. The mirror checks
+these records before copying or reusing Parquet.
+
 
 From this directory, with the intended account selected in `cf`:
 
@@ -36,7 +42,13 @@ read from a listed Parquet object with the production origin header before
 changing the dashboard's delivery setting. The Worker itself has no public
 route. Its Workflows use the account's `workers.dev` registration.
 
-When changing the public policy, update the reader and redeploy the sync.
-The sync removes generated objects for revoked feeds, schedules, and agencies
-from the mirror. For prompt access revocation, purge Cloudflare's cached URLs
-for those objects after removal.
+When changing the public policy, regenerate the four R2 hostname WAF rules
+with `node edge-policy.mjs`, replace the rules with matching refs in the zone's
+custom WAF ruleset, update the reader, and redeploy the sync. The rules are
+scoped to `data.transitalmanac.app` and only cover the public R2 namespace.
+The independent `transitalmanac-r2-revoke` workflow removes generated objects
+for revoked feeds, schedules, and agencies every hour. It reports unexpected
+keys for review. For immediate revocation, run this workflow after updating the
+policy, then purge the removed URLs in Cloudflare. Keep the revocation and
+cache purge separate from the copy workflow so an origin error cannot delay them.
+Use a URL-targeted cache purge for the removed public objects and catalogs.

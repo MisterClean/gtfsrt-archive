@@ -1,13 +1,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io;
+use std::net::IpAddr;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use reqwest::Url;
 use reqwest::header::{
     AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH,
     PROXY_AUTHORIZATION, RANGE,
+};
+use reqwest::{
+    ClientBuilder, Url,
+    dns::{Name, Resolve, Resolving},
 };
 use serde::Deserialize;
 
@@ -71,6 +76,8 @@ pub struct FeedConfig {
     pub id: String,
     pub kind: FeedKind,
     pub url: String,
+    #[serde(default)]
+    allow_insecure_http: bool,
     #[serde(default = "enabled")]
     pub enabled: bool,
     #[serde(default = "poll_interval")]
@@ -95,6 +102,8 @@ pub enum FeedKind {
 #[serde(deny_unknown_fields)]
 pub struct StaticConfig {
     pub url: String,
+    #[serde(default)]
+    pub(crate) redirect_origins: Vec<String>,
     #[serde(default = "enabled")]
     pub enabled: bool,
     #[serde(default = "daily")]
@@ -222,6 +231,10 @@ impl CollectorConfig {
 impl FeedConfig {
     fn validate(&self) -> Result<Url> {
         let url = validate_url(&self.url)?;
+        ensure!(
+            url.scheme() == "https" || self.allow_insecure_http,
+            "realtime feeds require HTTPS unless explicitly configured for legacy HTTP"
+        );
         validate_interval(self.interval_seconds)?;
         validate_headers(&self.headers, &self.headers_from_env, &url)?;
         Ok(url)
@@ -235,6 +248,18 @@ impl FeedConfig {
 impl StaticConfig {
     fn validate(&self) -> Result<()> {
         let url = validate_url(&self.url)?;
+        ensure!(url.scheme() == "https", "static feeds require HTTPS");
+        for origin in &self.redirect_origins {
+            let origin = validate_url(origin)?;
+            ensure!(
+                origin.scheme() == "https" && origin.path() == "/" && origin.query().is_none(),
+                "static redirect origins must be bare HTTPS origins"
+            );
+        }
+        ensure!(
+            self.headers_from_env.is_empty() || self.redirect_origins.is_empty(),
+            "static feeds with credentials cannot use cross-origin redirects"
+        );
         validate_interval(self.check_interval_seconds)?;
         ensure!(
             (1..=256 * 1024 * 1024).contains(&self.max_download_bytes)
@@ -274,11 +299,11 @@ fn validate_url(value: &str) -> Result<Url> {
     let url = Url::parse(value).context("invalid URL")?;
     ensure!(
         matches!(url.scheme(), "http" | "https")
-            && url.host().is_some()
+            && named_publisher(&url)
             && url.username().is_empty()
             && url.password().is_none()
             && url.fragment().is_none(),
-        "URL must be HTTP or HTTPS without credentials or a fragment"
+        "URL must use a hostname and HTTP or HTTPS without credentials or a fragment"
     );
     Ok(url)
 }
@@ -346,8 +371,62 @@ fn request_headers(headers: &Headers, from_env: &Headers) -> Result<HeaderMap> {
     Ok(request)
 }
 
-/// Allows publisher redirects while keeping environment-backed headers within the original origin.
-pub(crate) fn redirect_policy(same_origin_only: bool) -> reqwest::redirect::Policy {
+fn named_publisher(url: &Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| !host.starts_with('[') && host.parse::<IpAddr>().is_err())
+}
+
+fn public_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && a > 0
+                && a < 224
+                && (a != 100 || !(64..=127).contains(&b))
+                && (a != 192 || b != 0 || c != 0)
+                && (a != 198 || !matches!(b, 18 | 19))
+        }
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return public_address(IpAddr::V4(mapped));
+            }
+            let [a, b, ..] = ip.segments();
+            (0x2000..=0x3fff).contains(&a)
+                && !matches!(a, 0x2002 | 0x3fff)
+                && (a != 0x2001 || !matches!(b, 0..=0x01ff | 0x0db8))
+        }
+    }
+}
+
+struct PublisherDns;
+
+impl Resolve for PublisherDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let answers: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|addr| public_address(addr.ip()))
+                .collect();
+            if answers.is_empty() {
+                return Err(io::Error::other("publisher DNS has no public addresses").into());
+            }
+            Ok(Box::new(answers.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+pub(crate) fn publisher_client() -> ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(PublisherDns))
+}
+
+/// Keep credentials inside their original origin and approve CDN redirects per publisher.
+pub(crate) fn redirect_policy(allowed: Vec<(Url, Url)>) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
         let Some(origin) = attempt.previous().first() else {
             return attempt.stop();
@@ -355,8 +434,14 @@ pub(crate) fn redirect_policy(same_origin_only: bool) -> reqwest::redirect::Poli
         if attempt.previous().len() >= 10 {
             return attempt.error("too many publisher redirects");
         }
-        if (same_origin_only && attempt.url().origin() != origin.origin())
-            || (origin.scheme() == "https" && attempt.url().scheme() != "https")
+        let destination = attempt.url();
+        let approved = destination.origin() == origin.origin()
+            || allowed
+                .iter()
+                .any(|(from, to)| from == origin && to.origin() == destination.origin());
+        if !approved
+            || !named_publisher(destination)
+            || (origin.scheme() == "https" && destination.scheme() != "https")
             || !attempt.url().username().is_empty()
             || attempt.url().password().is_some()
         {
@@ -391,6 +476,28 @@ mod tests {
     use super::*;
 
     const MANIFEST: &str = include_str!("../config/feeds.toml");
+
+    #[test]
+    fn publisher_dns_refuses_internal_and_special_use_addresses() {
+        for address in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "100.64.0.1",
+            "198.18.1.1",
+            "192.0.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(!public_address(address.parse().unwrap()), "{address}");
+        }
+        for address in ["8.8.8.8", "2606:4700::1111"] {
+            assert!(public_address(address.parse().unwrap()), "{address}");
+        }
+        assert!(Config::from_toml(&MANIFEST.replace("allow_insecure_http = true", "")).is_err());
+    }
 
     #[test]
     fn checked_in_manifest_selects_canary_without_removing_any_endpoints() {
