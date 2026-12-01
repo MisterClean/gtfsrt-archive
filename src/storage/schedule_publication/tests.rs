@@ -196,3 +196,16 @@ async fn one_malformed_version_does_not_advertise_partial_tables_or_hide_previou
     );
     Ok(())
 }
+
+#[test]
+fn schedule_csv_bounds_fields_and_columns_and_reads_quoted_newlines() {
+    let mut csv = ScheduleCsv::new("trip_id,description\n42,\"line 1\nline 2\"\n".as_bytes());
+    assert_eq!(csv.record().unwrap().unwrap(), ["trip_id", "description"]);
+    assert_eq!(csv.record().unwrap().unwrap(), ["42", "line 1\nline 2"]);
+    assert!(csv.record().unwrap().is_none());
+
+    let long = "x".repeat(CSV_FIELD_BYTES + 1);
+    assert!(ScheduleCsv::new(long.as_bytes()).record().is_err());
+    let wide = "x,".repeat(CSV_COLUMNS);
+    assert!(ScheduleCsv::new(wide.as_bytes()).record().is_err());
+}

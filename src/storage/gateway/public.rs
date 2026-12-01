@@ -57,6 +57,7 @@ enum PublicObject<'a> {
     Inventory,
     Schedules,
     Commit(&'a Agency),
+    ScheduleReceipt(&'a str),
     Parquet,
 }
 
@@ -124,6 +125,15 @@ impl PublicArchive {
                     && self.feeds.get(*feed) == Some(table) =>
             {
                 Some(PublicObject::Parquet)
+            }
+            ["schedules", feed, digest, "metadata.json"]
+                if digest
+                    .strip_prefix("_feed_digest=v1:")
+                    .is_some_and(hex_digest) =>
+            {
+                self.schedules
+                    .get(*feed)
+                    .map(|url| PublicObject::ScheduleReceipt(url))
             }
             ["schedules", feed, digest, table]
                 if self.schedules.contains_key(*feed)
@@ -220,6 +230,7 @@ impl PublicArchive {
                 }).collect())
             }
             PublicObject::Commit(agency) => public_manifest(agency, key, bytes)?,
+            PublicObject::ScheduleReceipt(url) => public_schedule_receipt(url, key, bytes)?,
             PublicObject::Parquet => anyhow::bail!("unexpected Parquet metadata"),
         };
         Ok(serde_json::to_vec(&value)?)
@@ -253,6 +264,55 @@ impl PublicArchive {
         row["schedule_url"] = json!(agency.schedule_url);
         Some(row)
     }
+}
+
+// Forward only the immutable table receipts the mirror needs to verify its copies.
+fn public_schedule_receipt(url: &str, key: &str, bytes: &[u8]) -> Result<Value> {
+    let receipt: Value = serde_json::from_slice(bytes)?;
+    let (prefix, _) = key
+        .rsplit_once('/')
+        .context("invalid schedule receipt key")?;
+    let digest = prefix
+        .rsplit_once("_feed_digest=")
+        .context("missing schedule digest")?
+        .1;
+    ensure!(
+        receipt["schema_version"].as_u64() == Some(1)
+            && receipt["schedule_url"].as_str() == Some(url)
+            && receipt["_feed_digest"].as_str() == Some(digest),
+        "schedule receipt does not match the requested version"
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut tables = Vec::new();
+    for file in receipt["tables"]
+        .as_array()
+        .context("missing schedule tables")?
+    {
+        let path = file["key"].as_str().context("missing schedule table key")?;
+        let table = path
+            .strip_prefix(prefix)
+            .and_then(|path| path.strip_prefix('/'))
+            .and_then(|path| path.strip_suffix(".parquet"))
+            .context("invalid schedule table path")?;
+        ensure!(
+            SCHEDULE_TABLES.contains(&table)
+                && seen.insert(table)
+                && file["sha256"].as_str().is_some_and(hex_digest)
+                && file["bytes"]
+                    .as_u64()
+                    .is_some_and(|size| (1..=MAX_PUBLIC_OBJECT_BYTES).contains(&size)),
+            "invalid schedule table receipt"
+        );
+        tables.push(project(file, &["key", "sha256", "bytes"]));
+    }
+    ensure!(
+        ["agency", "routes", "stops", "trips", "stop_times"]
+            .into_iter()
+            .all(|table| seen.contains(table))
+            && (seen.contains("calendar") || seen.contains("calendar_dates")),
+        "incomplete schedule receipt"
+    );
+    Ok(json!({"schema_version": 1, "_feed_digest": digest, "tables": tables}))
 }
 
 fn validate_public_url(value: &str) -> Result<()> {
@@ -363,3 +423,46 @@ fn json_response(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod schedule_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn schedule_receipts_project_only_tables_bound_to_the_requested_version() {
+        let digest = format!("v1:{}", "1".repeat(64));
+        let url = "https://example.com/schedule.zip";
+        let prefix = format!(
+            "{ROOT}/schedules/base64url={}/_feed_digest={digest}",
+            base64url(url)
+        );
+        let key = format!("{prefix}/metadata.json");
+        let tables: Vec<_> = [
+            "agency",
+            "routes",
+            "stops",
+            "trips",
+            "stop_times",
+            "calendar",
+        ]
+        .into_iter()
+        .map(|table| {
+            json!({
+                "key": format!("{prefix}/{table}.parquet"), "bytes": 15, "sha256": "2".repeat(64),
+                "provenance": "internal"
+            })
+        })
+        .collect();
+        let mut source = json!({
+            "schema_version": 1, "schedule_url": url, "_feed_digest": digest, "zip_sha256": "internal",
+            "tables": tables
+        });
+        let public =
+            public_schedule_receipt(url, &key, &serde_json::to_vec(&source).unwrap()).unwrap();
+        assert_eq!(public["tables"].as_array().unwrap().len(), 6);
+        assert!(public["zip_sha256"].is_null());
+        assert!(public["tables"][0]["provenance"].is_null());
+        source["tables"][0]["key"] = json!("compat/v1/private.parquet");
+        assert!(public_schedule_receipt(url, &key, &serde_json::to_vec(&source).unwrap()).is_err());
+    }
+}

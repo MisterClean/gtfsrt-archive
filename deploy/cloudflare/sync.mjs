@@ -1,8 +1,8 @@
 import {WorkflowEntrypoint} from 'cloudflare:workers';
 import approved from '../../config/public-archive.json';
 import {
-  ROOT, REQUIRED, OPTIONAL, METADATA_CACHE, DATA_CACHE, publicationPolicy, inventoryRows,
-  scheduleRows, agencyDays, publicCommit, stillApproved, origin, sourceJson, objectSize,
+  ROOT, METADATA_CACHE, DATA_CACHE, publicationPolicy, inventoryRows,
+  scheduleRows, scheduleReceipts, agencyDays, publicCommit, stillApproved, origin, sourceJson, objectSize,
 } from './publication.mjs';
 
 const policy = publicationPolicy(approved);
@@ -28,16 +28,13 @@ async function saveJson(bucket, key, value) {
   });
 }
 
-async function copyObject(bucket, key, {bytes, sha256, name, optional = false}) {
+async function copyObject(bucket, key, {bytes, sha256, name}) {
   const previous = await bucket.head(key);
-  if (previous && (!sha256 || (previous.size === bytes && previous.customMetadata?.sha256 === sha256))) return;
+  const checksum = previous?.checksums.sha256;
+  if (previous?.size === bytes && checksum && Array.from(new Uint8Array(checksum), byte => byte.toString(16).padStart(2, '0')).join('') === sha256) return;
   const response = await origin(key);
-  if (optional && response.status === 404) {
-    await response.body?.cancel();
-    return;
-  }
   const length = Number(response.headers.get('content-length'));
-  if (!response.ok || !response.body || !objectSize(length) || (bytes !== undefined && length !== bytes)) {
+  if (!response.ok || !response.body || !objectSize(length) || length !== bytes) {
     await response.body?.cancel();
     throw new Error('Unexpected source status or size for ' + key);
   }
@@ -45,7 +42,7 @@ async function copyObject(bucket, key, {bytes, sha256, name, optional = false}) 
   const [stored] = await Promise.all([
     bucket.put(key, stream.readable, {
       sha256,
-      customMetadata: sha256 ? {sha256} : undefined,
+      customMetadata: {sha256},
       httpMetadata: {
         contentType: 'application/octet-stream',
         contentDisposition: 'attachment; filename="' + name + '"',
@@ -57,7 +54,7 @@ async function copyObject(bucket, key, {bytes, sha256, name, optional = false}) 
   if (!stored || stored.size !== length) throw new Error('R2 did not verify ' + key);
 }
 
-async function copyDay(bucket, item) {
+async function copyDay(bucket, item, holdLease) {
   const day = {...item, feeds: new Set(item.feeds)};
   const source = await sourceJson(day.key, true);
   if (!source) return [];
@@ -67,6 +64,7 @@ async function copyDay(bucket, item) {
       bytes: data.bytes, sha256: data.sha256, name: day.agency + '-' + day.date + '-' + data.table + '.parquet',
     });
   }
+  await holdLease();
   await saveJson(bucket, day.key, manifest);
   return files.map(({feedKey, data}) => ({feedKey, bytes: data.bytes, rows: data.rows}));
 }
@@ -76,24 +74,31 @@ async function copySchedule(bucket, item) {
     throw new Error('Schedule falls outside the publication policy');
   }
   const prefix = ROOT + 'schedules/base64url=' + item.schedule + '/_feed_digest=' + item.digest + '/';
-  for (const table of [...REQUIRED, ...OPTIONAL]) {
-    const name = table + '.parquet';
-    await copyObject(bucket, prefix + name, {name, optional: OPTIONAL.includes(table)});
+  const receipt = await sourceJson(prefix + 'metadata.json');
+  for (const table of scheduleReceipts(receipt, prefix, item.digest)) {
+    await copyObject(bucket, table.key, table);
   }
 }
 
 export class CopyBatch extends WorkflowEntrypoint {
   async run(event, step) {
-    const {items, run, index} = event.payload;
+    const {items, run, index, lease} = event.payload;
     if (!Array.isArray(items) || items.length < 1 || items.length > 3 || !/^[a-f0-9]{64}$/.test(run) ||
-        !Number.isSafeInteger(index) || index < 0 || event.instanceId !== 'copy-' + run + '-' + index) {
+        typeof lease !== 'string' || !lease || !Number.isSafeInteger(index) || index < 0 || event.instanceId !== 'copy-' + run + '-' + index) {
       throw new Error('Invalid copy batch');
     }
     const marker = 'runs/' + run + '/' + index;
     const totals = new Map();
+    const holdLease = async () => {
+      const current = await this.env.STATE.head(leaseKey);
+      if (current?.etag !== lease || Number(current?.customMetadata?.until) <= Date.now()) {
+        throw new Error('Publication lease expired or changed');
+      }
+    };
     try {
       for (const [itemIndex, item] of items.entries()) {
         const results = await step.do('copy partition ' + itemIndex, copyOptions, async () => {
+          await holdLease();
           if (item.kind === 'schedule') {
             await copySchedule(this.env.MIRROR, item);
             return [];
@@ -102,7 +107,7 @@ export class CopyBatch extends WorkflowEntrypoint {
               item.key !== ROOT + 'commits/agency=' + item.agency + '/date=' + item.date + '/manifest.json') {
             throw new Error('Day falls outside the publication policy');
           }
-          return copyDay(this.env.MIRROR, item);
+          return copyDay(this.env.MIRROR, item, holdLease);
         });
         for (const {feedKey, bytes, rows} of results) {
           const feed = feedIndex.get(feedKey);
@@ -199,7 +204,7 @@ export class ArchiveSync extends WorkflowEntrypoint {
             requests.push([{kind: 'schedule', schedule: row.base64url, digest: version._feed_digest}]);
           }
         }
-        const instances = requests.map((items, index) => ({id: 'copy-' + run + '-' + index, params: {items, run, index}}));
+        const instances = requests.map((items, index) => ({id: 'copy-' + run + '-' + index, params: {items, run, index, lease}}));
         for (let offset = 0; offset < instances.length; offset += 25) {
           await this.env.COPY.createBatch(instances.slice(offset, offset + 25));
         }
@@ -220,15 +225,6 @@ export class ArchiveSync extends WorkflowEntrypoint {
         await saveJson(mirror, ROOT + 'schedules.json', schedules);
         await saveJson(mirror, ROOT + 'inventory.json', inventory);
       });
-      await step.do('remove records revoked from the public mirror', async () => {
-        let cursor;
-        do {
-          const page = await mirror.list({prefix: ROOT, cursor});
-          const revoked = page.objects.map(object => object.key).filter(key => !stillApproved(key, policy));
-          if (revoked.length) await mirror.delete(revoked);
-          cursor = page.truncated ? page.cursor : undefined;
-        } while (cursor);
-      });
       await step.do('remove completed copy receipts', async () => {
         for (let offset = 0; offset < batches; offset += 1000) {
           const count = Math.min(1000, batches - offset);
@@ -244,9 +240,35 @@ export class ArchiveSync extends WorkflowEntrypoint {
   }
 }
 
+export class RevokeArchive extends WorkflowEntrypoint {
+  async run(_event, step) {
+    const mirror = this.env.MIRROR;
+    let cursor;
+    let page = 0;
+    let revoked = 0;
+    let unknown = 0;
+    do {
+      const result = await step.do('inspect public objects ' + page++, async () => {
+        const listed = await mirror.list({cursor});
+        const denied = listed.objects.filter(({key}) => stillApproved(key, policy) === false).map(({key}) => key);
+        const unexpected = listed.objects.filter(({key}) => stillApproved(key, policy) === null).length;
+        if (denied.length) await mirror.delete(denied);
+        return {cursor: listed.truncated ? listed.cursor : null, revoked: denied.length, unknown: unexpected};
+      });
+      cursor = result.cursor ?? undefined;
+      revoked += result.revoked;
+      unknown += result.unknown;
+    } while (cursor);
+    if (unknown) console.warn('Unexpected public archive keys require review', {count: unknown});
+    return {revoked, unknown};
+  }
+}
+
 export default {
   async scheduled(event, env) {
-    await env.SYNC.createBatch([{id: 'scheduled-' + event.scheduledTime, params: {}}]);
+    const instance = {id: 'scheduled-' + event.scheduledTime, params: {}};
+    if (event.cron === '7 * * * *') await env.REVOKE.createBatch([instance]);
+    else await env.SYNC.createBatch([instance]);
   },
   fetch() {
     return new Response(null, {status: 404});

@@ -20,7 +20,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::config::{CollectorConfig, Config, redirect_policy};
+use crate::config::{CollectorConfig, Config, publisher_client, redirect_policy};
 use crate::journal::{Journal, create_directory};
 use crate::model::{Capture, SCHEMA_VERSION, inspect_feed, sha256};
 
@@ -155,12 +155,12 @@ fn minimum_spool_space(capacity: u64, max_response_bytes: usize, max_in_flight: 
 }
 
 fn client(config: &CollectorConfig) -> Result<Client> {
-    Client::builder()
+    publisher_client()
         .connect_timeout(Duration::from_secs(config.connect_timeout_seconds))
         .timeout(Duration::from_secs(config.request_timeout_seconds))
         .user_agent(&config.user_agent)
         // The origin's hostname owns the request permit and any configured credentials.
-        .redirect(redirect_policy(true))
+        .redirect(redirect_policy(Vec::new()))
         .retry(reqwest::retry::never())
         .no_gzip()
         .no_deflate()
@@ -911,13 +911,29 @@ fn decode_content(
     let Some(encoding) = encoding else {
         return Ok(wire_body);
     };
+    const MAX_CODINGS: usize = 4;
+    let codings = encoding.rsplit(',').map(str::trim);
+    if codings.clone().take(MAX_CODINGS + 1).count() > MAX_CODINGS {
+        return Err(DecodeError {
+            category: "invalid_content_encoding",
+            wire_body,
+        });
+    }
     let mut decoded = None;
-    for coding in encoding.rsplit(',').map(str::trim) {
+    let mut work_budget = limit.saturating_mul(2);
+    for coding in codings {
         if coding.eq_ignore_ascii_case("identity") {
             continue;
         }
-        match decode_layer(coding, decoded.as_deref().unwrap_or(&wire_body), limit) {
-            Ok(Some(next)) => decoded = Some(next),
+        match decode_layer(
+            coding,
+            decoded.as_deref().unwrap_or(&wire_body),
+            limit.min(work_budget),
+        ) {
+            Ok(Some(next)) => {
+                work_budget -= next.len();
+                decoded = Some(next);
+            }
             Ok(None) => {
                 return Err(DecodeError {
                     category: "payload_too_large",

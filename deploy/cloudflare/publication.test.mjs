@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {ROOT, agencyDays, inventoryRows, origin, publicationPolicy, publicCommit, scheduleRows, stillApproved} from './publication.mjs';
+import {ROOT, agencyDays, inventoryRows, origin, publicationPolicy, publicCommit, scheduleReceipts, scheduleRows, stillApproved} from './publication.mjs';
 
 const date = '2026-11-25';
 const url = 'https://transit.example/public.pb';
@@ -60,4 +60,17 @@ test('origin rejects other hosts and keys outside the public namespace before ma
   for (const path of ['raw/file', 'https://elsewhere.example/compat/v1/inventory.json', ROOT + '../raw', ROOT + 'inventory.json?secret=1']) {
     await assert.rejects(origin(path), /Invalid origin key/);
   }
+});
+
+test('schedule receipts require the approved version and a complete set of bounded table hashes', () => {
+  const digest = 'v1:' + hash;
+  const prefix = ROOT + 'schedules/base64url=' + scheduleKey + '/_feed_digest=' + digest + '/';
+  const tables = ['agency', 'routes', 'stops', 'trips', 'stop_times', 'calendar']
+    .map(table => ({key: prefix + table + '.parquet', bytes: 116, sha256: hash, internal: 'removed'}));
+  const receipt = {schema_version: 1, _feed_digest: digest, tables};
+  assert.equal(scheduleReceipts(receipt, prefix, digest).length, tables.length);
+  assert.equal(scheduleReceipts(receipt, prefix, digest)[0].internal, undefined);
+  assert.throws(() => scheduleReceipts({...receipt, tables: tables.slice(1)}, prefix, digest), /Incomplete/);
+  assert.throws(() => scheduleReceipts({...receipt, tables: [...tables, {...tables[0], key: ROOT + 'raw'}]}, prefix, digest), /Invalid/);
+  assert.equal(stillApproved('unknown.bin', policy), null);
 });
