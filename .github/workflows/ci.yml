@@ -17,4 +17,4 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo run --locked -- validate-config
-      - run: node --test deploy/cloudflare/publication.test.mjs
+      - run: node --test deploy/cloudflare/*.test.mjs
