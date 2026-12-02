@@ -42,9 +42,12 @@ read from a listed Parquet object with the production origin header before
 changing the dashboard's delivery setting. The Worker itself has no public
 route. Its Workflows use the account's `workers.dev` registration.
 
-When changing the public policy, regenerate the four R2 hostname WAF rules
-with `node edge-policy.mjs`, replace the rules with matching refs in the zone's
-custom WAF ruleset, update the reader, and redeploy the sync. The rules are
+When changing the public policy, regenerate the five R2 hostname WAF rules
+with `node edge-policy.mjs`, replace the archive rules in the zone's custom WAF
+ruleset as one update, update the reader, and redeploy the sync. Preserve any
+unrelated rules. When migrating from the earlier four-rule policy, remove its
+`almanac_archive_commits` and `almanac_archive_realtime` rules as part of that
+same update; they would otherwise continue blocking the expanded policy. The rules are
 scoped to `data.transitalmanac.app` and only cover the public R2 namespace.
 The independent `transitalmanac-r2-revoke` workflow removes generated objects
 for revoked feeds, schedules, and agencies every hour. It reports unexpected

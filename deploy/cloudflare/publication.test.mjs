@@ -40,6 +40,16 @@ test('projects approved catalog rows and drops other feeds and source fields', (
   assert.equal(catalogs[0].versions[0].internal, undefined);
 });
 
+test('does not invent a public terms link when publication is covered by a private agreement', () => {
+  const withoutTerms = publicationPolicy([{
+    id: 'test', provider: 'Transit Example', terms: null, schedule_url: null,
+    feeds: [{kind: 'vehicle_positions', url}],
+  }]);
+  const [published] = inventoryRows([row], withoutTerms);
+  assert.equal(published.provider, 'Transit Example');
+  assert.equal(Object.hasOwn(published, 'terms'), false);
+});
+
 test('a commit only copies validated generated keys for approved feeds', () => {
   const safe = publicCommit({...commit, files: [file, {canonical_key: ROOT + 'other/foo'}]}, day, policy);
   assert.deepEqual(safe.manifest.files, [file]);

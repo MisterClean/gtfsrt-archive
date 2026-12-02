@@ -55,7 +55,8 @@ function inventoryRows(rows, policy) {
     const agency = policy.agencies.get(feed.agency);
     selected.push({
       ...keepFields(row, ['agency_id', 'agency_name', 'base64url', 'date_min', 'date_max', 'system_id', 'system_name', 'total_bytes', 'total_records']),
-      url: feed.url, feed_type: feed.table, provider: agency.provider, terms: agency.terms, schedule_url: agency.schedule_url,
+      url: feed.url, feed_type: feed.table, provider: agency.provider,
+      ...(agency.terms ? {terms: agency.terms} : {}), schedule_url: agency.schedule_url,
     });
   }
   if (!selected.length) throw new Error('Origin has no approved inventory');

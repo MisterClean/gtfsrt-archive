@@ -1,0 +1,28 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {test} from 'node:test';
+import {edgeRules, generationFeedOffset} from './edge-policy.mjs';
+import {publicationPolicy} from './publication.mjs';
+
+const config = JSON.parse(readFileSync(new URL('../../config/public-archive.json', import.meta.url), 'utf8'));
+
+test('full policy fits the zone limits and protects each configured feed type separately', () => {
+  const policy = publicationPolicy(config);
+  const rules = edgeRules(config);
+  assert.equal(rules.length, 5);
+  assert(rules.every(rule => rule.action === 'block' && rule.expression.length <= 4096));
+  for (const [key, feed] of policy.feeds) {
+    const selected = rules.find(rule => rule.ref === `almanac_archive_${feed.table}`);
+    assert(selected, `missing ${feed.table} rule`);
+    assert(selected.expression.includes(`"${key}"`), `missing ${feed.agency} feed`);
+    const path = `/compat/v1/generations/${'a'.repeat(64)}/${feed.table}/date=2026-11-25/base64url=${key}/data.parquet`;
+    assert.equal(path.slice(generationFeedOffset(feed.table), -13), key);
+    for (const other of rules.filter(rule => rule.ref.startsWith('almanac_archive_') &&
+      ['almanac_archive_vehicle_positions', 'almanac_archive_trip_updates', 'almanac_archive_service_alerts'].includes(rule.ref) && rule !== selected)) {
+      assert(!other.expression.includes(`"${key}"`), `${feed.agency} is admitted as another feed type`);
+    }
+  }
+  const schedules = rules.find(rule => rule.ref === 'almanac_archive_schedules');
+  for (const key of policy.schedules.keys()) assert(schedules.expression.includes(`${key}/_feed_digest=v1:*`));
+  assert(!rules.some(rule => rule.expression.includes('unapproved-feed-key')));
+});

@@ -81,14 +81,15 @@ Almanac requests to this API and injects the reader token. The reader still
 requires the token, and the B2 bucket should remain private. Give the reader
 only bucket-scoped read access to `compat/v1/`.
 
-The policy names the exact reviewed realtime feed URLs, optional schedule URLs,
-providers, and terms. New or changed feed endpoints require an explicit policy
-entry before publication. The initial policy covers MBTA, CTtransit, Denver
-RTD, CDOT Bustang realtime, Sacramento RT and Santa Cruz METRO. For
-Pittsburgh, the published developer
-agreement requires each recipient to review and agree to its terms before
-receiving the data. This service is an anonymous download endpoint. Leave
-unreviewed feeds out of the policy.
+The policy names the exact realtime feed URLs, schedule URLs, providers, and
+public terms links where available. New or changed feed endpoints require an
+explicit policy entry before publication. The owner confirmed on 2026-12-02
+that direct permissions cover all configured agencies, including anonymous
+downloads of Pittsburgh data. A missing public terms link does not imply that
+the data is unrestricted; consult the relevant agreement before reuse. The
+reader permits the precise query-bearing Avail and legacy HTTP identifiers in
+this policy as catalog metadata, while continuing to reject other query strings
+and HTTP URLs. It never fetches those identifiers.
 
 Public catalogs and commits return only selected metadata from the upstream
 objects. The route admits GET and HEAD on the catalog, approved commits,

@@ -20,7 +20,7 @@ const MAX_JSON: u64 = 8 * 1024 * 1024;
 struct Agency {
     id: String,
     provider: String,
-    terms: String,
+    terms: Option<String>,
     schedule_url: Option<String>,
     feeds: Vec<Feed>,
 }
@@ -31,6 +31,8 @@ struct Feed {
     id: String,
     kind: FeedKind,
     url: String,
+    system_id: Option<String>,
+    system_name: Option<String>,
 }
 
 impl Feed {
@@ -80,14 +82,28 @@ impl PublicArchive {
                     && !agency.feeds.is_empty(),
                 "invalid public agency policy"
             );
-            validate_public_url(&agency.terms)?;
+            if let Some(terms) = &agency.terms {
+                validate_public_url(terms)?;
+            }
             if let Some(url) = &agency.schedule_url {
-                validate_public_url(url)?;
+                validate_public_source_url(url)?;
                 schedules.insert(format!("base64url={}", base64url(url)), url.clone());
             }
             for feed in &agency.feeds {
-                validate_public_url(&feed.url)?;
+                validate_public_feed_url(&agency.id, feed)?;
                 ensure!(identifier(&feed.id, 128), "invalid public feed ID");
+                ensure!(
+                    match (&feed.system_id, &feed.system_name) {
+                        (None, None) => true,
+                        (Some(id), Some(name)) =>
+                            identifier(id, 128)
+                                && !name.trim().is_empty()
+                                && name.len() <= 128
+                                && !name.chars().any(char::is_control),
+                        _ => false,
+                    },
+                    "invalid public feed system"
+                );
                 ensure!(
                     feeds.insert(feed.partition(), feed.table()).is_none(),
                     "duplicate public feed route"
@@ -260,7 +276,13 @@ impl PublicArchive {
         row["url"] = json!(feed.url);
         row["feed_type"] = json!(feed.table());
         row["provider"] = json!(agency.provider);
-        row["terms"] = json!(agency.terms);
+        if let Some(terms) = &agency.terms {
+            row["terms"] = json!(terms);
+        }
+        if let (Some(id), Some(name)) = (&feed.system_id, &feed.system_name) {
+            row["system_id"] = json!(id);
+            row["system_name"] = json!(name);
+        }
         row["schedule_url"] = json!(agency.schedule_url);
         Some(row)
     }
@@ -325,6 +347,59 @@ fn validate_public_url(value: &str) -> Result<()> {
             && url.query().is_none()
             && value.len() <= 1500,
         "public archive URLs must be credential-free HTTPS URLs"
+    );
+    Ok(())
+}
+
+// These source URLs are public identifiers in catalog metadata; the gateway
+// never fetches them. Permit only the exact legacy/query-bearing identifiers
+// already used by the collector, so API keys cannot leak through a query.
+fn validate_public_feed_url(agency: &str, feed: &Feed) -> Result<()> {
+    let label = match agency {
+        "akron-metro" => Some("AkronMETRO"),
+        "camtran" => Some("CAMTRAN"),
+        "cata-sc" => Some("CATA-SC"),
+        "gopasco" => Some("GoPasco"),
+        "indygo" => Some("IndyGo"),
+        "kmetro" => Some("KMetro"),
+        "lextran" => Some("LexTran"),
+        "sportran" => Some("SporTran"),
+        "the-wave" => Some("TheWave"),
+        "wcta-gb" => Some("WCTA-GB"),
+        _ => None,
+    };
+    if let Some(label) = label {
+        let feed_type = match feed.kind {
+            FeedKind::VehiclePositions => "VehiclePositions",
+            FeedKind::TripUpdates => "TripUpdates",
+            FeedKind::Alerts => "Alerts",
+        };
+        if feed.url
+            == format!(
+                "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel={label}&FeedType={feed_type}"
+            )
+        {
+            return Ok(());
+        }
+    }
+    if agency == "ripta" {
+        let endpoint = match feed.kind {
+            FeedKind::VehiclePositions => "vehiclepositions",
+            FeedKind::TripUpdates => "tripupdates",
+            FeedKind::Alerts => "servicealerts",
+        };
+        if feed.url == format!("http://realtime.ripta.com:81/api/{endpoint}?format=gtfs.proto") {
+            return Ok(());
+        }
+    }
+    validate_public_source_url(&feed.url)
+}
+
+fn validate_public_source_url(value: &str) -> Result<()> {
+    validate_public_url(value)?;
+    ensure!(
+        reqwest::Url::parse(value)?.fragment().is_none(),
+        "public source URL must not contain a fragment"
     );
     Ok(())
 }

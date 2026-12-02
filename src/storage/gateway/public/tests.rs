@@ -143,3 +143,86 @@ fn published_policy_parses_and_rejects_credentials() -> Result<()> {
     assert!(PublicArchive::parse(secret.as_bytes()).is_err());
     Ok(())
 }
+
+#[test]
+fn public_policy_covers_the_configured_agencies_and_exact_feed_urls() -> Result<()> {
+    let config = crate::config::Config::from_toml(include_str!("../../../../config/feeds.toml"))?;
+    let policy: Vec<Agency> =
+        serde_json::from_slice(include_bytes!("../../../../config/public-archive.json"))?;
+    assert_eq!(policy.len(), config.agencies.len());
+    for configured in &config.agencies {
+        let published = policy
+            .iter()
+            .find(|agency| agency.id == configured.id)
+            .with_context(|| format!("missing agency {}", configured.id))?;
+        assert_eq!(
+            published.schedule_url.as_deref(),
+            Some(configured.static_gtfs.url.as_str())
+        );
+        assert_eq!(
+            published.feeds.len(),
+            configured.feeds.len(),
+            "{}",
+            configured.id
+        );
+        for feed in &configured.feeds {
+            assert!(
+                published.feeds.iter().any(|candidate| {
+                    candidate.id == feed.id
+                        && candidate.kind == feed.kind
+                        && candidate.url == feed.url
+                }),
+                "{} is missing or changed",
+                feed.id
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn public_inventory_labels_pittsburgh_bus_and_rail_separately() -> Result<()> {
+    let archive = PublicArchive::parse(include_bytes!("../../../../config/public-archive.json"))?;
+    for (mode, url) in [
+        ("Bus", "https://truetime.rideprt.org/gtfsrt-bus/vehicles"),
+        ("Rail", "https://truetime.rideprt.org/gtfsrt-train/vehicles"),
+    ] {
+        let row = json!({
+            "agency_id": "prt", "feed_type": "vehicle_positions",
+            "url": url, "base64url": base64url(url), "system_name": null,
+        });
+        assert_eq!(archive.inventory_row(&row).unwrap()["system_name"], mode);
+    }
+    Ok(())
+}
+
+#[test]
+fn public_query_and_legacy_urls_are_exact_allowlisted_identifiers() {
+    let feed = |kind, url: &str| Feed {
+        id: "test".into(),
+        kind,
+        url: url.into(),
+        system_id: None,
+        system_name: None,
+    };
+    let indygo =
+        "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=IndyGo&FeedType=VehiclePositions";
+    assert!(validate_public_feed_url("indygo", &feed(FeedKind::VehiclePositions, indygo)).is_ok());
+    assert!(validate_public_feed_url("indygo", &feed(FeedKind::TripUpdates, indygo)).is_err());
+    assert!(validate_public_feed_url("other", &feed(FeedKind::VehiclePositions, indygo)).is_err());
+    assert!(
+        validate_public_feed_url(
+            "indygo",
+            &feed(
+                FeedKind::VehiclePositions,
+                &format!("{indygo}&token=secret")
+            )
+        )
+        .is_err()
+    );
+    let ripta = "http://realtime.ripta.com:81/api/vehiclepositions?format=gtfs.proto";
+    assert!(validate_public_feed_url("ripta", &feed(FeedKind::VehiclePositions, ripta)).is_ok());
+    assert!(validate_public_feed_url("other", &feed(FeedKind::VehiclePositions, ripta)).is_err());
+    assert!(validate_public_source_url("http://agency.example/schedule.zip").is_err());
+    assert!(validate_public_source_url("https://agency.example/feed#token").is_err());
+}
