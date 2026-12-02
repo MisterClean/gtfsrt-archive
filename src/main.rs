@@ -709,17 +709,14 @@ fn compact_pending_days(data: &Path, compact_before: NaiveDate) -> Result<bool> 
                 date = next;
                 continue;
             }
-            let db = rusqlite::Connection::open(data.join("archive.sqlite"))?;
-            let watermark:i64=db.query_row("SELECT COALESCE(MAX(sequence),0) FROM captures WHERE scheduled_at>=?1 AND scheduled_at<?2",[start,end],|r|r.get(0))?;
-            let state = format!("compacted:{date}");
-            if journal.get_state(&state)?.as_deref() != Some(&watermark.to_string()) {
+            if let Some(watermark) = journal.pending_compaction_sequence(date)? {
                 if !maintenance_has_space(data)? {
                     tracing::error!("disk pressure: compaction paused to protect collection");
                     break;
                 }
                 let started = Instant::now();
                 let manifests = archive::compact_day(&journal, &data.join("outbox"), date)?;
-                journal.set_state(&state, &watermark.to_string())?;
+                journal.set_state(&format!("compacted:{date}"), &watermark.to_string())?;
                 worked = true;
                 tracing::info!(%date,count=manifests.len(),elapsed_seconds=started.elapsed().as_secs_f64(),"daily Parquet committed locally");
             }

@@ -641,6 +641,21 @@ impl Journal {
         transaction.commit().context("commit verified upload")
     }
 
+    /// Find captures beyond the last completed compaction for this UTC date.
+    /// Evicting covered rows can lower the largest local sequence.
+    pub fn pending_compaction_sequence(&self, date: NaiveDate) -> Result<Option<i64>> {
+        let (start, end) = partition_bounds(date)?;
+        let covered = read_sequence(&self.db, &format!("compacted:{date}"))?;
+        self.db
+            .query_row(
+                "SELECT MAX(sequence) FROM captures
+                 WHERE scheduled_at >= ?1 AND scheduled_at < ?2 AND sequence > ?3",
+                params![start, end, covered],
+                |row| row.get(0),
+            )
+            .with_context(|| format!("read pending compaction captures for {date}"))
+    }
+
     pub fn evicted_partitions(&self, date: NaiveDate) -> Result<Vec<EvictedPartition>> {
         let mut statement = self
             .db
@@ -1583,6 +1598,47 @@ mod tests {
         assert!(!journal.evict_partition(&marker)?);
         assert!(journal.evicted_partitions(marker.date)?.is_empty());
         assert_eq!(journal.capture_health(0)?.total_captures, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_ignores_partial_eviction_and_still_detects_late_captures() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut journal = Journal::open(data.path())?;
+        let marker = test_partition(2, 1);
+        let date = marker.date;
+        let mut local = capture(1_000, None);
+        local.agency_id = "local".into();
+        local.feed_id = "local-vehicles".into();
+        let archived = b"verified archive bytes";
+        let evicted = capture(2_000, Some(archived));
+        journal.commit(&local, None)?;
+        journal.commit(&evicted, Some(archived))?;
+        assert_eq!(journal.pending_compaction_sequence(date)?, Some(2));
+        let key = format!("compacted:{date}");
+        journal.set_state(&key, "2")?;
+        set_raw_cursors(&journal, 2)?;
+        assert!(journal.evict_partition(&marker)?);
+
+        assert_eq!(journal.pending_compaction_sequence(date)?, None);
+        assert!(journal.evicted_partitions_needing_restore(None)?.is_empty());
+        assert_eq!(journal.get_state(&key)?.as_deref(), Some("2"));
+
+        let mut late = capture(3_000, None);
+        late.agency_id = local.agency_id;
+        late.feed_id = local.feed_id;
+        journal.commit(&late, None)?;
+        assert_eq!(journal.pending_compaction_sequence(date)?, Some(3));
+        assert_eq!(
+            journal.evicted_partitions_needing_restore(None)?.as_slice(),
+            std::slice::from_ref(&marker),
+        );
+
+        journal.allow_test_restore_space();
+        journal.rehydrate_capture(&marker, 2, &evicted, Some(archived))?;
+        journal.finish_rehydrating(&marker)?;
+        assert!(journal.evicted_partitions(date)?.is_empty());
+        assert_eq!(journal.pending_compaction_sequence(date)?, Some(3));
         Ok(())
     }
 
