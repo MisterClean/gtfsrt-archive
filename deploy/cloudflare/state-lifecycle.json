@@ -1,0 +1,16 @@
+{
+  "rules": [
+    {
+      "id": "Default Multipart Abort Rule",
+      "enabled": true,
+      "conditions": {},
+      "abortMultipartUploadsTransition": {"condition": {"type": "Age", "maxAge": 604800}}
+    },
+    {
+      "id": "Expire completed or abandoned sync receipts",
+      "enabled": true,
+      "conditions": {"prefix": "runs/"},
+      "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 86400}}
+    }
+  ]
+}

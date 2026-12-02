@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-11-15 01:00:07 UTC",
+  "source": "railway usage projects --project 6410b689-95bf-47b7-953c-0a3292ac1474 --period current --json",
+  "billing_period": {
+    "start": "2026-11-01T06:17:38+00:00",
+    "end": "2026-12-01T06:17:38+00:00"
+  },
+  "project_id": "6410b689-95bf-47b7-953c-0a3292ac1474",
+  "service_id": "731c9723-a18f-4dc4-a379-5782592b8af7",
+  "reported_current_usage_usd": 0.013431042888824386,
+  "components_usd": {
+    "cpu": 0.00191195387345679,
+    "memory": 0.004556873386666667,
+    "egress": 0.0068439693,
+    "volume": 0.00011824632870092999,
+    "backup": 0
+  },
+  "limitations": [
+    "Partial 12-endpoint canary only; source billing aggregates can lag runtime events.",
+    "Not an end-of-period estimate or final invoice.",
+    "Does not include account subscription minimum, taxes, other projects, or B2 charges.",
+    "Do not scale a short canary and one-time benchmark directly to the all-agency monthly bill."
+  ]
+}

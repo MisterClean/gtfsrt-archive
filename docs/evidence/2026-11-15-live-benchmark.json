@@ -1,0 +1,299 @@
+{
+  "schema_version": 1,
+  "source_commit": "0b97253dcfe65323b8014b4900af380ca2c67393",
+  "deployment_id": "da59fbcc-1af9-4037-9d94-ddd70515420a",
+  "source": "Railway runtime benchmark summary and following upload/health events",
+  "scope": "Four canary agencies, 1,250 attempts from the partial UTC day 2026-11-14; 1,248 valid observations",
+  "benchmark_id": "canary-20261114-a",
+  "completed_event_at": "2026-11-15T00:50:08.545451057Z",
+  "report_key": "validation/benchmarks/v1/canary-20261114-a-867d943fafad70a641eb242087b833a10d3b79827229c9efb081dd10d63fcedb.json",
+  "summary": {
+    "committed_partitions": 4,
+    "remote_preparation_bytes": 20128386,
+    "remote_prepared_partitions": 4,
+    "remote_replay_shards": 8,
+    "trials": {
+      "distinct": {
+        "address_space_limit_bytes": 805306368,
+        "bytes": 51328191,
+        "cpu_seconds": 7.475354,
+        "peak_address_space_bytes": 232136704,
+        "peak_rss_bytes": 138481664
+      },
+      "observations": {
+        "address_space_limit_bytes": 805306368,
+        "bytes": 64106959,
+        "cpu_seconds": 7.617100999999999,
+        "peak_address_space_bytes": 228433920,
+        "peak_rss_bytes": 136011776
+      },
+      "raw-zstd-19": {
+        "address_space_limit_bytes": 805306368,
+        "bytes": 11509183,
+        "cpu_seconds": 26.673083999999996,
+        "peak_address_space_bytes": 224342016,
+        "peak_rss_bytes": 124452864
+      },
+      "raw-zstd-3": {
+        "address_space_limit_bytes": 805306368,
+        "bytes": 15122385,
+        "cpu_seconds": 1.3847810000000003,
+        "peak_address_space_bytes": 166088704,
+        "peak_rss_bytes": 95940608
+      },
+      "raw-zstd-9": {
+        "address_space_limit_bytes": 805306368,
+        "bytes": 13771793,
+        "cpu_seconds": 1.9317230000000003,
+        "peak_address_space_bytes": 166088704,
+        "peak_rss_bytes": 95940608
+      },
+      "sorted": {
+        "address_space_limit_bytes": 805306368,
+        "bytes": 59117957,
+        "cpu_seconds": 7.980276,
+        "peak_address_space_bytes": 231112704,
+        "peak_rss_bytes": 135540736
+      },
+      "typed-stops-delta-3": {
+        "address_space_limit_bytes": 805306368,
+        "bytes": 53585035,
+        "cpu_seconds": 9.770261000000001,
+        "peak_address_space_bytes": 240615424,
+        "peak_rss_bytes": 146780160
+      },
+      "typed-stops-dictionary-19": {
+        "address_space_limit_bytes": 805306368,
+        "bytes": 49542018,
+        "cpu_seconds": 58.765998,
+        "peak_address_space_bytes": 289280000,
+        "peak_rss_bytes": 197206016
+      },
+      "typed-stops-dictionary-3": {
+        "address_space_limit_bytes": 805306368,
+        "bytes": 60577255,
+        "cpu_seconds": 10.280766,
+        "peak_address_space_bytes": 240508928,
+        "peak_rss_bytes": 145346560
+      },
+      "typed-stops-dictionary-9": {
+        "address_space_limit_bytes": 805306368,
+        "bytes": 55606143,
+        "cpu_seconds": 13.256030999999998,
+        "peak_address_space_bytes": 250298368,
+        "peak_rss_bytes": 153530368
+      },
+      "typed-stops-plain-3": {
+        "address_space_limit_bytes": 805306368,
+        "bytes": 52329171,
+        "cpu_seconds": 9.512770999999999,
+        "peak_address_space_bytes": 236503040,
+        "peak_rss_bytes": 146300928
+      }
+    }
+  },
+  "following_events": [
+    {
+      "time": "2026-11-15T00:50:11.344326733Z",
+      "message": "upload verification complete",
+      "count": 15
+    },
+    {
+      "time": "2026-11-15T00:50:11.344331833Z",
+      "message": "local cache maintenance complete",
+      "report": {
+        "evicted_partitions": 0,
+        "evicted_rows": 0,
+        "evicted_files": 0,
+        "evicted_bytes": 0,
+        "spool_objects": 0,
+        "remaining_work": true
+      }
+    }
+  ],
+  "health_after_benchmark": {
+    "attempts_last_24h": 2450,
+    "captures": 2450,
+    "disk_free_bytes": 9622683648,
+    "disk_total_bytes": 9741467648,
+    "disk_used_fraction": 0.01219364517669852,
+    "empty_feeds_last_24h": 203,
+    "feeds": {
+      "indygo-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703775065,
+          "entity_count": 6,
+          "feed_timestamp": 1794703761,
+          "scheduled_at": 1794703775057,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "indygo-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703796096,
+          "entity_count": 195,
+          "feed_timestamp": 1794703794,
+          "scheduled_at": 1794703796084,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "indygo-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703786759,
+          "entity_count": 74,
+          "feed_timestamp": 1794703786,
+          "scheduled_at": 1794703786748,
+          "vehicle_timestamps": {
+            "count": 74,
+            "newest": 1794703785,
+            "oldest": 1794703757
+          }
+        },
+        "retry_at": null
+      },
+      "mbta-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703798941,
+          "entity_count": 109,
+          "feed_timestamp": 1794703771,
+          "scheduled_at": 1794703798875,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "mbta-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703791720,
+          "entity_count": 884,
+          "feed_timestamp": 1794703790,
+          "scheduled_at": 1794703791703,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "mbta-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703775206,
+          "entity_count": 424,
+          "feed_timestamp": 1794703773,
+          "scheduled_at": 1794703775179,
+          "vehicle_timestamps": {
+            "count": 424,
+            "newest": 1794703772,
+            "oldest": 1794702350
+          }
+        },
+        "retry_at": null
+      },
+      "ripta-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703776377,
+          "entity_count": 0,
+          "feed_timestamp": 1794703763,
+          "scheduled_at": 1794703776356,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "ripta-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703779963,
+          "entity_count": 89,
+          "feed_timestamp": 1794703763,
+          "scheduled_at": 1794703779940,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "ripta-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703777027,
+          "entity_count": 60,
+          "feed_timestamp": 1794703763,
+          "scheduled_at": 1794703777007,
+          "vehicle_timestamps": {
+            "count": 60,
+            "newest": 1794703747,
+            "oldest": 1794703689
+          }
+        },
+        "retry_at": null
+      },
+      "santa-cruz-alerts": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703788349,
+          "entity_count": 2,
+          "feed_timestamp": 1794703781,
+          "scheduled_at": 1794703788256,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "santa-cruz-tu": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703792025,
+          "entity_count": 116,
+          "feed_timestamp": 1794703781,
+          "scheduled_at": 1794703791952,
+          "vehicle_timestamps": null
+        },
+        "retry_at": null
+      },
+      "santa-cruz-vp": {
+        "consecutive_failures": 0,
+        "last_valid": {
+          "completed_at": 1794703782873,
+          "entity_count": 56,
+          "feed_timestamp": 1794703781,
+          "scheduled_at": 1794703782803,
+          "vehicle_timestamps": {
+            "count": 56,
+            "newest": 1794703778,
+            "oldest": 1794703170
+          }
+        },
+        "retry_at": null
+      }
+    },
+    "gap_categories_last_24h": {
+      "offline": 5
+    },
+    "last_scheduled_at": 1794703798875,
+    "metrics_window_start_ms": 1794617400000,
+    "observed_payload_bytes_last_24h": 265411992,
+    "offline_recovery_pending_ranges": 0,
+    "oldest_unuploaded_age_seconds": 184,
+    "on_time_fraction_all_recorded_slots": 0.9979591836734694,
+    "on_time_starts_last_24h": 2445,
+    "outcomes_last_24h": {
+      "skipped": 5,
+      "success": 2445
+    },
+    "raw_deletion_enabled": false,
+    "remote_configured": true,
+    "request_starts_last_24h": 2445,
+    "starts_over_5s_late_last_24h": 0,
+    "timestamp": "2026-11-15T00:50:03.128553434Z",
+    "upload_backlog_warning": false,
+    "uploaded_bytes_total": 122598988
+  },
+  "limitations": [
+    "Not a 24-hour canary or seven-day all-agency workload.",
+    "CPU includes child source preparation, writing, verification and bounded query samples; remote input downloads are outside timed child trials.",
+    "Raw block totals exclude manifests, outer upload containers and quarantine. Parquet totals include exact replay and typed analytical tables.",
+    "Full per-agency and feed-type trial details, query timings, and source hashes are in the private B2 report."
+  ]
+}

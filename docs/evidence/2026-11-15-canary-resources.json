@@ -1,0 +1,42 @@
+{
+  "recorded_at": "2026-11-15T00:36:03Z",
+  "measurement_note": "Fetched earlier in this session; API provides summary values without exact sample timestamps in this response.",
+  "scope": "Railway one-hour metrics window including partial canary compaction; not a monthly average or all-feed peak",
+  "deployment_id": "c208db44-3a31-4a34-979e-9b1e1ba06ce1",
+  "metrics": {
+    "service": {
+      "id": "731c9723-a18f-4dc4-a379-5782592b8af7",
+      "name": "collector"
+    },
+    "environment": {
+      "id": "08559243-e8ac-4746-9f4d-e5d351c7c913",
+      "name": "production"
+    },
+    "metrics": [
+      {
+        "measurement": "CPU_USAGE",
+        "current": 0,
+        "average": 0.005887478512396694,
+        "min": 0,
+        "max": 0.2743765,
+        "sampleCount": 121
+      },
+      {
+        "measurement": "MEMORY_USAGE_GB",
+        "current": 0.253485056,
+        "average": 0.16286826631404958,
+        "min": 0,
+        "max": 0.345686016,
+        "sampleCount": 121
+      },
+      {
+        "measurement": "DISK_USAGE_GB",
+        "current": 0.304955392,
+        "average": 0.3082749799669421,
+        "min": 0,
+        "max": 0.392200192,
+        "sampleCount": 121
+      }
+    ]
+  }
+}

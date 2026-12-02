@@ -1,0 +1,9 @@
+/target/
+/data/
+/bench-output/
+/fixtures/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.sqlite*

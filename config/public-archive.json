@@ -1,0 +1,530 @@
+[
+  {
+    "id": "akron-metro",
+    "provider": "METRO Regional Transit Authority",
+    "terms": null,
+    "schedule_url": "https://realtimemetro.availtec.com/infopoint/gtfs-zip.ashx",
+    "feeds": [
+      {
+        "id": "akron-metro-vp",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=AkronMETRO&FeedType=VehiclePositions",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "akron-metro-tu",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=AkronMETRO&FeedType=TripUpdates",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "akron-metro-alerts",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=AkronMETRO&FeedType=Alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "bustang",
+    "provider": "Colorado Department of Transportation / Denver RTD",
+    "terms": "https://www.rtd-denver.com/open-records/open-spatial-information/gtfs-realtime-license-agreement",
+    "schedule_url": "https://www.rtd-denver.com/files/gtfs/bustang-co-us.zip",
+    "feeds": [
+      {
+        "id": "bustang-vp",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/cdot/Bustang_VehiclePosition.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "bustang-tu",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/cdot/Bustang_TripUpdate.pb",
+        "kind": "trip_updates"
+      }
+    ]
+  },
+  {
+    "id": "camtran",
+    "provider": "Cambria County Transit Authority",
+    "terms": null,
+    "schedule_url": "https://live.camtranbus.com/InfoPoint/gtfs-zip.ashx",
+    "feeds": [
+      {
+        "id": "camtran-vp",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CAMTRAN&FeedType=VehiclePositions",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "camtran-tu",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CAMTRAN&FeedType=TripUpdates",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "camtran-alerts",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CAMTRAN&FeedType=Alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "cata-sc",
+    "provider": "Centre Area Transportation Authority",
+    "terms": null,
+    "schedule_url": "https://realtime.catabus.com/InfoPoint/gtfs-zip.ashx",
+    "feeds": [
+      {
+        "id": "cata-sc-vp",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CATA-SC&FeedType=VehiclePositions",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "cata-sc-tu",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CATA-SC&FeedType=TripUpdates",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "cata-sc-alerts",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=CATA-SC&FeedType=Alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "cttransit",
+    "provider": "CTtransit / Connecticut Department of Transportation",
+    "terms": "https://www.cttransit.com/about/developers/terms-of-use",
+    "schedule_url": "https://www.cttransit.com/sites/default/files/gtfs/googlect_transit.zip",
+    "feeds": [
+      {
+        "id": "cttransit-vp",
+        "url": "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "cttransit-tu",
+        "url": "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "cttransit-alerts",
+        "url": "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/Alert/Alerts.pb",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "gopasco",
+    "provider": "GoPasco / Pasco County Public Transportation",
+    "terms": null,
+    "schedule_url": "https://gopasco.rideralerts.com/InfoPoint/gtfs-zip.ashx",
+    "feeds": [
+      {
+        "id": "gopasco-vp",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=GoPasco&FeedType=VehiclePositions",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "gopasco-tu",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=GoPasco&FeedType=TripUpdates",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "gopasco-alerts",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=GoPasco&FeedType=Alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "gtrans",
+    "provider": "City of Gardena GTrans",
+    "terms": null,
+    "schedule_url": "https://ridegtrans.com/gtfs.zip",
+    "feeds": [
+      {
+        "id": "gtrans-vp",
+        "url": "https://mygtbus.ridegtrans.com/gtfsrt/vehicles",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "gtrans-tu",
+        "url": "https://mygtbus.ridegtrans.com/gtfsrt/trips",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "gtrans-alerts",
+        "url": "https://mygtbus.ridegtrans.com/gtfsrt/alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "indygo",
+    "provider": "Indianapolis Public Transportation Corporation / IndyGo",
+    "terms": null,
+    "schedule_url": "https://realtime.indygo.net/InfoPoint/gtfs-zip.ashx",
+    "feeds": [
+      {
+        "id": "indygo-vp",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=IndyGo&FeedType=VehiclePositions",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "indygo-tu",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=IndyGo&FeedType=TripUpdates",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "indygo-alerts",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=IndyGo&FeedType=Alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "kmetro",
+    "provider": "Kalamazoo Metro Transit",
+    "terms": null,
+    "schedule_url": "https://trackmybus.kmetro.org/infopoint/gtfs-zip.ashx",
+    "feeds": [
+      {
+        "id": "kmetro-vp",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=KMetro&FeedType=VehiclePositions",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "kmetro-tu",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=KMetro&FeedType=TripUpdates",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "kmetro-alerts",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=KMetro&FeedType=Alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "lextran",
+    "provider": "Lexington Transit Authority / Lextran",
+    "terms": null,
+    "schedule_url": "https://mystop.lextran.com/InfoPoint/gtfs-zip.ashx",
+    "feeds": [
+      {
+        "id": "lextran-vp",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=LexTran&FeedType=VehiclePositions",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "lextran-tu",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=LexTran&FeedType=TripUpdates",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "lextran-alerts",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=LexTran&FeedType=Alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "mbta",
+    "provider": "MassDOT / MBTA",
+    "terms": "https://www.mass.gov/doc/developers-license-agreement-11132009/download",
+    "schedule_url": "https://cdn.mbta.com/MBTA_GTFS.zip",
+    "feeds": [
+      {
+        "id": "mbta-vp",
+        "url": "https://cdn.mbta.com/realtime/VehiclePositions.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "mbta-tu",
+        "url": "https://cdn.mbta.com/realtime/TripUpdates.pb",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "mbta-alerts",
+        "url": "https://cdn.mbta.com/realtime/Alerts.pb",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "prt",
+    "provider": "Pittsburgh Regional Transit",
+    "terms": "https://archive.rideprt.org/business-center/developer-resources/developer-license-agreement/",
+    "schedule_url": "https://www.rideprt.org/developerresources/GTFS.zip",
+    "feeds": [
+      {
+        "id": "prt-bus-vp",
+        "url": "https://truetime.rideprt.org/gtfsrt-bus/vehicles",
+        "kind": "vehicle_positions",
+        "system_id": "bus",
+        "system_name": "Bus"
+      },
+      {
+        "id": "prt-bus-tu",
+        "url": "https://truetime.rideprt.org/gtfsrt-bus/trips",
+        "kind": "trip_updates",
+        "system_id": "bus",
+        "system_name": "Bus"
+      },
+      {
+        "id": "prt-bus-alerts",
+        "url": "https://truetime.rideprt.org/gtfsrt-bus/alerts",
+        "kind": "alerts",
+        "system_id": "bus",
+        "system_name": "Bus"
+      },
+      {
+        "id": "prt-rail-vp",
+        "url": "https://truetime.rideprt.org/gtfsrt-train/vehicles",
+        "kind": "vehicle_positions",
+        "system_id": "rail",
+        "system_name": "Rail"
+      },
+      {
+        "id": "prt-rail-tu",
+        "url": "https://truetime.rideprt.org/gtfsrt-train/trips",
+        "kind": "trip_updates",
+        "system_id": "rail",
+        "system_name": "Rail"
+      },
+      {
+        "id": "prt-rail-alerts",
+        "url": "https://truetime.rideprt.org/gtfsrt-train/alerts",
+        "kind": "alerts",
+        "system_id": "rail",
+        "system_name": "Rail"
+      }
+    ]
+  },
+  {
+    "id": "ripta",
+    "provider": "Rhode Island Public Transit Authority",
+    "terms": null,
+    "schedule_url": "https://ripta.com/system/files/gtfs_file/RIPTA-GTFS.zip",
+    "feeds": [
+      {
+        "id": "ripta-vp",
+        "url": "http://realtime.ripta.com:81/api/vehiclepositions?format=gtfs.proto",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "ripta-tu",
+        "url": "http://realtime.ripta.com:81/api/tripupdates?format=gtfs.proto",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "ripta-alerts",
+        "url": "http://realtime.ripta.com:81/api/servicealerts?format=gtfs.proto",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "rta",
+    "provider": "Riverside Transit Agency",
+    "terms": null,
+    "schedule_url": "https://web.riversidetransit.com/google_transit.zip",
+    "feeds": [
+      {
+        "id": "rta-vp",
+        "url": "https://rtabus.com/gtfsrt/vehicles",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "rta-tu",
+        "url": "https://rtabus.com/gtfsrt/trips",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "rta-alerts",
+        "url": "https://rtabus.com/gtfsrt/alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "rtd",
+    "provider": "Denver Regional Transportation District",
+    "terms": "https://www.rtd-denver.com/open-records/open-spatial-information/gtfs-realtime-license-agreement",
+    "schedule_url": "https://www.rtd-denver.com/files/gtfs/google_transit.zip",
+    "feeds": [
+      {
+        "id": "rtd-vp",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/VehiclePosition.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "rtd-tu",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/TripUpdate.pb",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "rtd-alerts",
+        "url": "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/Alerts.pb",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "sacrt",
+    "provider": "Sacramento Regional Transit District",
+    "terms": "https://www.sacrt.com/transit-data-portal/",
+    "schedule_url": "https://apps.sacrt.com/GTFS/SRTD/google_transit.zip",
+    "feeds": [
+      {
+        "id": "sacrt-vp",
+        "url": "https://bustime.sacrt.com/gtfsrt/vehicles",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "sacrt-tu",
+        "url": "https://bustime.sacrt.com/gtfsrt/trips",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "sacrt-alerts",
+        "url": "https://bustime.sacrt.com/gtfsrt/alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "santa-cruz",
+    "provider": "Santa Cruz Metropolitan Transit District",
+    "terms": "https://developer.scmetro.org/#developer-license-agreement",
+    "schedule_url": "https://developer.scmetro.org/gtfs.zip",
+    "feeds": [
+      {
+        "id": "santa-cruz-vp",
+        "url": "https://rt.scmetro.org/gtfsrt/vehicles",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "santa-cruz-tu",
+        "url": "https://rt.scmetro.org/gtfsrt/trips",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "santa-cruz-alerts",
+        "url": "https://rt.scmetro.org/gtfsrt/alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "sbmtd",
+    "provider": "Santa Barbara Metropolitan Transit District",
+    "terms": "https://sbmtd.gov/gtfs/",
+    "schedule_url": "https://www.sbmtd.gov/google_transit/feed.zip",
+    "feeds": [
+      {
+        "id": "sbmtd-vp",
+        "url": "https://bustracker.sbmtd.gov/gtfsrt/vehicles",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "sbmtd-tu",
+        "url": "https://bustracker.sbmtd.gov/gtfsrt/trips",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "sbmtd-alerts",
+        "url": "https://bustracker.sbmtd.gov/gtfsrt/alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "sportran",
+    "provider": "SporTran / Shreveport Area Transit System",
+    "terms": null,
+    "schedule_url": "https://sportran.rideralerts.com/InfoPoint/gtfs-zip.ashx",
+    "feeds": [
+      {
+        "id": "sportran-vp",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=SporTran&FeedType=VehiclePositions",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "sportran-tu",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=SporTran&FeedType=TripUpdates",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "sportran-alerts",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=SporTran&FeedType=Alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "the-wave",
+    "provider": "The Wave Transit System / City of Mobile",
+    "terms": null,
+    "schedule_url": "https://realtimemobile.availtec.com/InfoPoint/gtfs-zip.ashx",
+    "feeds": [
+      {
+        "id": "the-wave-vp",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=TheWave&FeedType=VehiclePositions",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "the-wave-tu",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=TheWave&FeedType=TripUpdates",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "the-wave-alerts",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=TheWave&FeedType=Alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "wcta-gb",
+    "provider": "Westmoreland County Transit Authority",
+    "terms": null,
+    "schedule_url": "https://wcta.rideralerts.com/InfoPoint/gtfs-zip.ashx",
+    "feeds": [
+      {
+        "id": "wcta-gb-vp",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=WCTA-GB&FeedType=VehiclePositions",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "wcta-gb-tu",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=WCTA-GB&FeedType=TripUpdates",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "wcta-gb-alerts",
+        "url": "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=WCTA-GB&FeedType=Alerts",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
+    "id": "wta",
+    "provider": "Whatcom Transportation Authority",
+    "terms": null,
+    "schedule_url": "https://raw.githubusercontent.com/whatcomtrans/publicwtadata/master/GTFS/wta_gtfs_latest.zip",
+    "feeds": [
+      {
+        "id": "wta-vp",
+        "url": "https://bustracker.ridewta.com/gtfsrt/vehicles",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "wta-tu",
+        "url": "https://bustracker.ridewta.com/gtfsrt/trips",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "wta-alerts",
+        "url": "https://bustracker.ridewta.com/gtfsrt/alerts",
+        "kind": "alerts"
+      }
+    ]
+  }
+]

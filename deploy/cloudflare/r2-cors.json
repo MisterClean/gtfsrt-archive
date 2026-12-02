@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {
+      "allowed": {
+        "origins": ["https://transitalmanac.app"],
+        "methods": ["GET", "HEAD"],
+        "headers": ["Range", "If-Range", "If-None-Match", "If-Modified-Since"]
+      },
+      "exposeHeaders": ["Accept-Ranges", "Content-Length", "Content-Range", "Content-Encoding", "ETag", "Last-Modified"],
+      "maxAgeSeconds": 3600
+    }
+  ]
+}

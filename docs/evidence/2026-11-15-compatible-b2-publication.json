@@ -1,0 +1,11 @@
+{
+  "canonical_bytes_verified": 20696674,
+  "canonical_files_verified": 14,
+  "committed_partitions_checked": 4,
+  "completed_at": "2026-11-15T02:41:41.182146Z",
+  "feed_catalog_rows_verified": 68,
+  "idempotent_repeat": true,
+  "inventory_rows_verified": 11,
+  "newly_published_partitions": 4,
+  "upload_receipts_written": 74
+}
