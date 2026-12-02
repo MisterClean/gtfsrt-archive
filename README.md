@@ -4,10 +4,7 @@ A Rust collector and lossless historical archive for 22 transit agencies, with
 68 GTFS-Realtime endpoints polled every 30 seconds. Built for a single Railway
 container, a persistent volume, and a private Backblaze B2 bucket.
 
-The project is being prepared for open source. Source code is Apache-2.0;
-agency feeds remain subject to their publishers' terms. No payloads or secrets
-are checked into this repository. This is an independent implementation, not a
-fork of gtfsrt.io.
+The project is being prepared for open source. Source code is Apache-2.0. Independent implementation, inspired by gtfsrt.io.
 
 ## How it works
 
