@@ -616,7 +616,8 @@ fn upload_priority(key: &str) -> u8 {
         4
     } else if key.starts_with("manifests/") {
         3
-    } else if key.contains("/checks/") {
+    } else if key.contains("/checks/") || (key.starts_with("static/") && key.contains("/imports/"))
+    {
         2
     } else if key.ends_with("metadata.json") {
         1

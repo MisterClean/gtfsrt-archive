@@ -79,7 +79,7 @@ impl PublicArchive {
             ensure!(
                 identifier(&agency.id, 128)
                     && !agency.provider.trim().is_empty()
-                    && !agency.feeds.is_empty(),
+                    && (!agency.feeds.is_empty() || agency.schedule_url.is_some()),
                 "invalid public agency policy"
             );
             if let Some(terms) = &agency.terms {
@@ -133,6 +133,7 @@ impl PublicArchive {
             ["commits", agency, date, "manifest.json"] if day_partition(date) => self
                 .agencies
                 .get(agency.strip_prefix("agency=")?)
+                .filter(|agency| !agency.feeds.is_empty())
                 .map(PublicObject::Commit),
             ["generations", generation, table, date, feed, "data.parquet"]
                 if hex_digest(generation)

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::{Days, NaiveDate, Utc};
+use chrono::{DateTime, Days, NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 use fs2::FileExt;
 use gtfsrt_archive::{
@@ -19,6 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
+    sync::Notify,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -53,6 +54,21 @@ enum Commands {
     },
     ValidateConfig,
     Static,
+    /// Import an immutable historical GTFS ZIP into the static archive.
+    StaticImport {
+        #[arg(long)]
+        agency: String,
+        /// Immutable archive URL for the input ZIP.
+        #[arg(long)]
+        source_url: String,
+        /// When the external archive obtained the ZIP, as an RFC 3339 timestamp.
+        #[arg(long)]
+        retrieved_at: DateTime<Utc>,
+        /// Expected SHA-256 of the input ZIP, if available.
+        #[arg(long)]
+        sha256: Option<String>,
+        zip: PathBuf,
+    },
     /// Resolve historical trip/stop references against archived static schedules.
     StaticReport {
         manifest: PathBuf,
@@ -204,6 +220,25 @@ async fn dispatch(cli: Cli) -> Result<()> {
             .await?;
         }
         Commands::Static => static_gtfs::fetch_static(&load_config(&cli)?, &cli.data_dir).await?,
+        Commands::StaticImport {
+            agency,
+            source_url,
+            retrieved_at,
+            sha256,
+            zip,
+        } => {
+            let config = load_config(&cli)?;
+            let result = static_gtfs::import_static(
+                &config,
+                &cli.data_dir,
+                agency,
+                source_url,
+                *retrieved_at,
+                zip,
+                sha256.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
         Commands::StaticReport { manifest } => {
             let _lock = maintenance_lock(&cli.data_dir)?;
             let store = storage::from_env()?;
@@ -527,8 +562,10 @@ async fn worker(
     let static_config = config.clone();
     let static_data = data.clone();
     let static_token = shutdown.clone();
+    let history_staged = Arc::new(Notify::new());
+    let static_history = Arc::clone(&history_staged);
     let mut static_task = tokio::spawn(async move {
-        static_gtfs::run_static(&static_config, &static_data, static_token).await
+        static_gtfs::run_static(&static_config, &static_data, static_token, &static_history).await
     });
     let mut interval = tokio::time::interval(Duration::from_secs(300));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -539,6 +576,10 @@ async fn worker(
         tokio::select! {
             _=shutdown.cancelled()=>break,
             result=&mut static_task=>{result??;bail!("static worker stopped unexpectedly");},
+            _=history_staged.notified(), if publish_compatible_schedules=>{
+                schedule_refresh_due = Some(Instant::now());
+                interval.reset_immediately();
+            }
             Some(result) = background.join_next(), if !background.is_empty() => {
                 match result? {
                     Ok(worked) => {

@@ -145,6 +145,28 @@ fn published_policy_parses_and_rejects_credentials() -> Result<()> {
 }
 
 #[test]
+fn schedule_only_agencies_expose_tables_without_realtime_partitions() -> Result<()> {
+    let policy = br#"[{"id":"example","provider":"Example","schedule_url":"https://example.com/gtfs.zip","feeds":[]}]"#;
+    let archive = PublicArchive::parse(policy)?;
+    let digest = "1".repeat(64);
+    let encoded = base64url("https://example.com/gtfs.zip");
+    assert!(
+        archive
+            .object(&format!(
+                "compat/v1/schedules/base64url={encoded}/_feed_digest=v1:{digest}/trips.parquet"
+            ))
+            .is_some()
+    );
+    assert!(
+        archive
+            .object("compat/v1/commits/agency=example/date=2026-10-05/manifest.json")
+            .is_none()
+    );
+    assert!(archive.feeds.is_empty());
+    Ok(())
+}
+
+#[test]
 fn public_policy_covers_the_configured_agencies_and_exact_feed_urls() -> Result<()> {
     let config = crate::config::Config::from_toml(include_str!("../../../../config/feeds.toml"))?;
     let policy: Vec<Agency> =

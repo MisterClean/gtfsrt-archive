@@ -87,6 +87,13 @@
     ]
   },
   {
+    "id": "cta",
+    "provider": "Chicago Transit Authority",
+    "terms": "https://www.transitchicago.com/developers/terms/",
+    "schedule_url": "https://www.transitchicago.com/downloads/sch_data/google_transit.zip",
+    "feeds": []
+  },
+  {
     "id": "cttransit",
     "provider": "CTtransit / Connecticut Department of Transportation",
     "terms": "https://www.cttransit.com/about/developers/terms-of-use",

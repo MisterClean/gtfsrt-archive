@@ -1,13 +1,17 @@
 //! Conditional collection and immutable archival of static GTFS schedules.
+mod import;
 mod lookup;
 mod report;
 
+pub(crate) use import::ImportReceipt;
+pub use import::{StaticImport, import_static};
 pub use lookup::{ScheduleLookup, TripService, lookup_schedule};
 pub use report::{LinkageArtifact, Resolution, StaticLinkageReport, report_static_linkage};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -19,6 +23,7 @@ use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zip::ZipArchive;
@@ -150,6 +155,7 @@ struct FeedInfo {
 struct Clients {
     public: Client,
     authenticated: Client,
+    history: Client,
 }
 
 struct AgencyPaths {
@@ -169,19 +175,20 @@ impl Clients {
                 allowed.push((Url::parse(&source.url)?, Url::parse(destination)?));
             }
         }
-        let build = |allowed| {
+        let builder = || {
             publisher_client()
                 .connect_timeout(Duration::from_secs(
                     config.collector.connect_timeout_seconds,
                 ))
                 .timeout(Duration::from_secs(120))
                 .user_agent(&config.collector.user_agent)
-                .redirect(redirect_policy(allowed))
-                .build()
         };
         Ok(Self {
-            public: build(allowed)?,
-            authenticated: build(Vec::new())?,
+            public: builder().redirect(redirect_policy(allowed)).build()?,
+            authenticated: builder().redirect(redirect_policy(Vec::new())).build()?,
+            history: builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
         })
     }
 }
@@ -194,6 +201,7 @@ pub async fn fetch_static(config: &Config, data_dir: &Path) -> Result<()> {
         &Clients::new(config)?,
         true,
         &CancellationToken::new(),
+        &Notify::new(),
     )
     .await
 }
@@ -203,6 +211,7 @@ pub async fn run_static(
     config: &Config,
     data_dir: &Path,
     shutdown: CancellationToken,
+    history_staged: &Notify,
 ) -> Result<()> {
     let clients = Clients::new(config)?;
     let cadence = config
@@ -220,7 +229,7 @@ pub async fn run_static(
             biased;
             () = shutdown.cancelled() => return Ok(()),
             _ = tick.tick() => {
-                if let Err(error) = fetch_batch(config, data_dir, &clients, force, &shutdown).await {
+                if let Err(error) = fetch_batch(config, data_dir, &clients, force, &shutdown, history_staged).await {
                     tracing::error!(%error, "one or more static GTFS checks could not be persisted");
                 }
                 force = false;
@@ -236,6 +245,7 @@ async fn fetch_batch(
     clients: &Clients,
     force: bool,
     shutdown: &CancellationToken,
+    history_staged: &Notify,
 ) -> Result<()> {
     let agencies: Vec<_> = config
         .active_agencies()
@@ -247,9 +257,16 @@ async fn fetch_batch(
             if shutdown.is_cancelled() {
                 return Ok(());
             }
-            check_agency(&agency, &config.version, data_dir, clients, force)
-                .await
-                .with_context(|| format!("static GTFS check for {}", agency.id))
+            check_agency(
+                &agency,
+                &config.version,
+                data_dir,
+                clients,
+                force,
+                history_staged,
+            )
+            .await
+            .with_context(|| format!("static GTFS check for {}", agency.id))
         })
         .buffer_unordered(STATIC_WORKERS)
         .collect::<Vec<_>>()
@@ -302,6 +319,43 @@ impl AgencyPaths {
         Ok(Some(paths))
     }
 
+    fn version_dir(&self, hash: &str) -> PathBuf {
+        self.outbox.join("versions").join(hash)
+    }
+
+    fn version_is_published(&self, hash: &str) -> Result<bool> {
+        let directory = self.version_dir(hash);
+        if !directory.exists() {
+            return Ok(false);
+        }
+        ensure!(
+            directory.join("feed.zip").is_file() && directory.join("metadata.json").is_file(),
+            "published static version {hash} is incomplete"
+        );
+        sync_dir(&self.outbox.join("versions"))?;
+        Ok(true)
+    }
+
+    fn publish_version(&self, metadata: &Version<'_>) -> Result<()> {
+        let hash = metadata.sha256;
+        // Repeat publication of a restored ZIP must send the same metadata bytes.
+        let saved = self.state.join("versions").join(format!("{hash}.json"));
+        if !saved.exists() {
+            write_json(&saved, metadata)?;
+        }
+        let mut staged_metadata = File::create(self.staging.join("metadata.json"))?;
+        staged_metadata.write_all(&fs::read(saved)?)?;
+        staged_metadata.sync_all()?;
+        sync_dir(&self.staging)?;
+
+        let versions = self.outbox.join("versions");
+        create_dir_durable(&versions)?;
+        fs::rename(&self.staging, self.version_dir(hash))
+            .context("publish static version directory")?;
+        sync_dir(&versions)?;
+        sync_dir(&self.state)
+    }
+
     fn pending_path(&self) -> PathBuf {
         self.state.join("pending.json")
     }
@@ -340,6 +394,7 @@ async fn check_agency(
     data_dir: &Path,
     clients: &Clients,
     force: bool,
+    history_staged: &Notify,
 ) -> Result<()> {
     let data_dir = data_dir.to_path_buf();
     let agency_id = agency.id.clone();
@@ -348,6 +403,10 @@ async fn check_agency(
     else {
         return Ok(());
     };
+    let paths = Arc::new(paths);
+    if import::check_backfill(agency, config_version, &paths, &clients.history).await {
+        history_staged.notify_one();
+    }
 
     let source = &agency.static_gtfs;
     let request_key = sha256(&serde_json::to_vec(&(
@@ -542,17 +601,7 @@ fn commit_check(
     let Some(hash) = check.response_sha256.clone() else {
         return Ok(());
     };
-    let version_dir = paths.outbox.join("versions").join(&hash);
-    check.status = if version_dir.exists() {
-        ensure!(
-            version_dir.join("feed.zip").is_file() && version_dir.join("metadata.json").is_file(),
-            "published static version {hash} is incomplete"
-        );
-        sync_dir(
-            version_dir
-                .parent()
-                .context("static versions directory missing")?,
-        )?;
+    check.status = if paths.version_is_published(&hash)? {
         CheckStatus::Unchanged
     } else {
         let schedule = match inspect_zip(&paths.staging.join("feed.zip"), max_expanded) {
@@ -576,24 +625,7 @@ fn commit_check(
             zip_key: format!("static/{}/versions/{hash}/feed.zip", check.agency_id),
             schedule,
         };
-        // Preserve deterministic metadata if a verified outbox copy is restored or re-enqueued.
-        let saved = paths.state.join("versions").join(format!("{hash}.json"));
-        if !saved.exists() {
-            write_json(&saved, &metadata)?;
-        }
-        let staged_metadata = paths.staging.join("metadata.json");
-        let mut metadata_file = File::create(staged_metadata)?;
-        metadata_file.write_all(&fs::read(saved)?)?;
-        metadata_file.sync_all()?;
-        sync_dir(&paths.staging)?;
-
-        let versions_dir = version_dir
-            .parent()
-            .context("static versions directory missing")?;
-        create_dir_durable(versions_dir)?;
-        fs::rename(&paths.staging, &version_dir).context("publish static version directory")?;
-        sync_dir(versions_dir)?;
-        sync_dir(&paths.state)?;
+        paths.publish_version(&metadata)?;
         CheckStatus::Archived
     };
 
@@ -911,7 +943,12 @@ mod tests {
     use super::*;
 
     fn schedule_zip() -> Vec<u8> {
+        schedule_zip_with_comment("")
+    }
+
+    fn schedule_zip_with_comment(comment: &str) -> Vec<u8> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.set_comment(comment).unwrap();
         let tables = [
             (
                 "trips.txt",
@@ -945,6 +982,91 @@ mod tests {
             writer.write_all(data.as_bytes()).unwrap();
         }
         writer.finish().unwrap().into_inner()
+    }
+
+    fn loopback_clients() -> Clients {
+        Clients {
+            public: Client::builder().no_proxy().build().unwrap(),
+            authenticated: Client::builder().no_proxy().build().unwrap(),
+            history: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_backfill_retries_invalid_body_and_skips_completed_snapshot() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let historical_zip = schedule_zip_with_comment("historical");
+            let historical_hash = sha256(&historical_zip);
+            let live_zip = schedule_zip();
+            let live_hash = sha256(&live_zip);
+            let server = tokio::spawn(async move {
+                for (path, body) in [
+                    ("/history", b"wrong zip".as_slice()),
+                    ("/live", live_zip.as_slice()),
+                    ("/history", historical_zip.as_slice()),
+                    ("/live", live_zip.as_slice()),
+                    ("/live", live_zip.as_slice()),
+                ] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                    assert!(request.starts_with(&format!("get {path} ")));
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.write_all(body).await.unwrap();
+                }
+            });
+            let data = tempfile::tempdir()?;
+            let mut config = Config::from_toml(include_str!("../config/feeds.toml"))?;
+            for agency in &mut config.agencies {
+                agency.enabled = agency.id == "cta";
+                if agency.enabled {
+                    agency.static_gtfs.url = format!("http://{address}/live");
+                    agency.static_gtfs.backfill = vec![crate::config::StaticBackfill {
+                        url: format!("http://{address}/history"),
+                        retrieved_at: "2025-12-01T12:00:00Z".parse()?,
+                        sha256: historical_hash.clone(),
+                    }];
+                }
+            }
+            let history_staged = Notify::new();
+            let fetch = || async {
+                fetch_batch(
+                    &config,
+                    data.path(),
+                    &loopback_clients(),
+                    true,
+                    &CancellationToken::new(),
+                    &history_staged,
+                )
+                .await
+            };
+            let versions = data.path().join("outbox/static/cta/versions");
+            fetch().await?;
+            assert!(versions.join(&live_hash).join("feed.zip").is_file());
+            assert!(!versions.join(&historical_hash).exists());
+            fetch().await?;
+            history_staged.notified().await;
+            let imports = versions.join(&historical_hash).join("imports");
+            assert_eq!(fs::read_dir(&imports)?.count(), 1);
+            fetch().await?;
+            assert_eq!(fs::read_dir(imports)?.count(), 1);
+            server.await?;
+            anyhow::Ok(())
+        })
+        .await?
     }
 
     #[test]
@@ -1029,6 +1151,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn historical_import_verifies_the_hash_and_stages_one_version() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let config = Config::from_toml(include_str!("../config/feeds.toml"))?;
+        let payload = schedule_zip();
+        let hash = sha256(&payload);
+        let zip = data.path().join("historic.zip");
+        fs::write(&zip, &payload)?;
+        let retrieved_at = "2025-12-01T14:06:19Z".parse::<DateTime<Utc>>()?;
+        let url = "https://example.test/historical.zip";
+
+        let invalid = import_static(
+            &config,
+            data.path(),
+            "cta",
+            url,
+            retrieved_at,
+            &zip,
+            Some("wrong sha256"),
+        );
+        assert!(
+            invalid
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-256 mismatch")
+        );
+        assert!(!data.path().join("outbox").exists());
+
+        let imported = import_static(
+            &config,
+            data.path(),
+            "cta",
+            url,
+            retrieved_at,
+            &zip,
+            Some(&hash),
+        )?;
+        assert!(imported.archived);
+        let outbox = data.path().join("outbox");
+        let directory = outbox.join(format!("static/cta/versions/{hash}"));
+        assert_eq!(fs::read(directory.join("feed.zip"))?, payload);
+        let version: serde_json::Value =
+            serde_json::from_reader(File::open(directory.join("metadata.json"))?)?;
+        assert_eq!(version["retrieved_at"], serde_json::to_value(retrieved_at)?);
+        assert_eq!(
+            version["source_url"],
+            "https://www.transitchicago.com/downloads/sch_data/google_transit.zip"
+        );
+        let path = outbox.join(&imported.receipt_key);
+        let receipt = fs::read(&path)?;
+        let again = import_static(&config, data.path(), "cta", url, retrieved_at, &zip, None)?;
+        assert!(!again.archived);
+        assert_eq!(again.receipt_key, imported.receipt_key);
+        assert_eq!(fs::read(path)?, receipt);
+        assert!(!data.path().join("static-state/cta/current.json").exists());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn static_archival_reuses_identical_bodies_and_records_304_and_failure() {
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -1071,14 +1251,19 @@ mod tests {
                     agency.static_gtfs.url = format!("http://{address}/static");
                 }
             }
-            let clients = Clients {
-                public: Client::builder().no_proxy().build().unwrap(),
-                authenticated: Client::builder().no_proxy().build().unwrap(),
-            };
+            let clients = loopback_clients();
+            let history_staged = Notify::new();
             for _ in 0..4 {
-                fetch_batch(&config, data.path(), &clients, true, &CancellationToken::new())
-                    .await
-                    .unwrap();
+                fetch_batch(
+                    &config,
+                    data.path(),
+                    &clients,
+                    true,
+                    &CancellationToken::new(),
+                    &history_staged,
+                )
+                .await
+                .unwrap();
             }
             server.await.unwrap();
 

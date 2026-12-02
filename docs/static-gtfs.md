@@ -7,6 +7,14 @@ static downloads run at once, independent of realtime polling. Use
 `gtfsrt-archive static` to request a check outside the schedule. Pittsburgh's bus
 and rail feeds share the Pittsburgh Regional Transit schedule.
 
+Chicago Transit Authority (`cta`) is a schedule-only source in both profiles.
+An agency with an enabled static source can declare `feeds = []`.
+The worker imports the pinned September 16 and November 11, 2026 CTA snapshots
+from Mobility Database before checking the publisher. Each historical entry
+in `static_gtfs.backfill` specifies an immutable HTTPS URL, its original
+retrieval time, and the expected ZIP SHA-256. Failed imports retry on later
+checks. A durable import record prevents repeat downloads.
+
 Static downloads use ETag and Last-Modified validators from the last valid
 version of the configured source. A successful 304 is linked to that
 version's SHA-256. A byte-identical 200 links to the existing version, while a
@@ -23,6 +31,7 @@ The local outbox and private object storage use the same paths.
 | --- | --- |
 | `static/<agency>/versions/<sha256>/feed.zip` | Original ZIP after HTTP content decoding |
 | `static/<agency>/versions/<sha256>/metadata.json` | ZIP hash, size, source, retrieval time, feed metadata, and calendar bounds |
+| `static/<agency>/versions/<sha256>/imports/<sha256>.json` | Historical archive URL, retrieval time, and links to the exact archived ZIP and metadata |
 | `static/<agency>/checks/<timestamp>-<uuid>.json` | Each completed check and links to any known matching version |
 | `<data-dir>/static-state/<agency>/` | Volume-only conditional request state and immutable metadata copies |
 
@@ -33,6 +42,26 @@ CRC, rejects ZIP64, and requires root-level `trips.txt` and `stop_times.txt`.
 Unreadable optional metadata produces `metadata_issues` in the version record.
 Calendar bounds summarize declared service ranges and added service dates.
 They can include dates on which a particular trip has no service.
+
+## Import an archived schedule
+
+Use a local ZIP from an immutable archive, such as
+[Mobility Database's CTA history](https://mobilitydatabase.org/feeds/gtfs/mdb-389).
+Supply the archive's retrieval timestamp in UTC and the SHA-256 of the ZIP
+when available. The service calendar dates come from the ZIP.
+
+```sh
+gtfsrt-archive static-import --agency cta \
+  --source-url "$archive_url" --retrieved-at "$retrieved_at" \
+  --sha256 "$zip_sha256" "$zip_path"
+```
+
+Run the import against the collector's data directory. It shares the static
+source lock with the worker and queues the version and provenance for verified
+upload. The configured publisher URL identifies the schedule in the compatible
+catalog. Byte-identical imports share one version and one set of Parquet
+tables, and the catalog reports the earliest recorded retrieval time across
+the archived version and its import records.
 
 ## Link schedule versions to observations
 

@@ -16,7 +16,9 @@ Parquet, preserving IDs, blank values and hours beyond 24:00. It writes an
 immutable version directory keyed by the original ZIP checksum and projection
 format. It publishes `metadata.json` with checksums after verifying every
 table, then refreshes the browser catalog. Each table is capped at Almanac's
-64 MiB download limit. A failed version stays out of the catalog and can be
+64 MiB download limit. A table that exceeds it gets a second pass with larger
+Parquet row groups and stronger Zstandard compression. Both encodings preserve the
+original fields and row order. A failed version stays out of the catalog and can be
 retried independently.
 
 ```text

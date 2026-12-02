@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
 use reqwest::header::{
     AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH,
     PROXY_AUTHORIZATION, RANGE,
@@ -103,6 +104,8 @@ pub enum FeedKind {
 pub struct StaticConfig {
     pub url: String,
     #[serde(default)]
+    pub(crate) backfill: Vec<StaticBackfill>,
+    #[serde(default)]
     pub(crate) redirect_origins: Vec<String>,
     #[serde(default = "enabled")]
     pub enabled: bool,
@@ -116,6 +119,14 @@ pub struct StaticConfig {
     pub headers: Headers,
     #[serde(default)]
     pub headers_from_env: Headers,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StaticBackfill {
+    pub(crate) url: String,
+    pub(crate) retrieved_at: DateTime<Utc>,
+    pub(crate) sha256: String,
 }
 
 impl Config {
@@ -170,8 +181,8 @@ impl Config {
                 agency.id
             );
             ensure!(
-                !agency.feeds.is_empty(),
-                "agency {} has no realtime feeds",
+                !agency.feeds.is_empty() || agency.static_gtfs.enabled,
+                "agency {} needs an enabled static source or realtime feeds",
                 agency.id
             );
             agency
@@ -260,6 +271,17 @@ impl StaticConfig {
             self.headers_from_env.is_empty() || self.redirect_origins.is_empty(),
             "static feeds with credentials cannot use cross-origin redirects"
         );
+        for version in &self.backfill {
+            validate_static_archive_url(&version.url)?;
+            ensure!(
+                version.sha256.len() == 64
+                    && version
+                        .sha256
+                        .bytes()
+                        .all(|byte| { byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) }),
+                "historical static ZIP needs a lowercase SHA-256"
+            );
+        }
         validate_interval(self.check_interval_seconds)?;
         ensure!(
             (1..=256 * 1024 * 1024).contains(&self.max_download_bytes)
@@ -291,6 +313,15 @@ fn validate_interval(seconds: u64) -> Result<()> {
     ensure!(
         seconds > 0 && seconds <= i64::MAX as u64 / 1_000,
         "invalid check interval in seconds"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_static_archive_url(value: &str) -> Result<()> {
+    let url = validate_url(value).context("invalid historical static archive URL")?;
+    ensure!(
+        url.scheme() == "https" && url.query().is_none() && value.len() <= 1536,
+        "historical static archive URL must be HTTPS without a query string"
     );
     Ok(())
 }
@@ -505,7 +536,7 @@ mod tests {
         assert_eq!(
             config.expected,
             ExpectedCounts {
-                agencies: 22,
+                agencies: 23,
                 vehicle_positions: 23,
                 trip_updates: 23,
                 alerts: 22,
@@ -519,7 +550,7 @@ mod tests {
             .collect();
         assert_eq!(
             agencies,
-            HashSet::from(["mbta", "ripta", "santa-cruz", "indygo"])
+            HashSet::from(["mbta", "ripta", "santa-cruz", "indygo", "cta"])
         );
         for (_, feed) in config
             .active_feeds()
@@ -532,12 +563,19 @@ mod tests {
 
         config.profile = Profile::All;
         assert_eq!(config.active_feeds().count(), 68);
-        assert_eq!(config.active_agencies().count(), 22);
+        assert_eq!(config.active_agencies().count(), 23);
+        let cta = config
+            .active_agencies()
+            .find(|agency| agency.id == "cta")
+            .unwrap();
+        assert!(cta.static_gtfs.enabled);
+        assert!(cta.feeds.is_empty());
+        assert!(config.active_feeds().all(|(agency, _)| agency.id != "cta"));
     }
 
     #[test]
     fn manifest_rejects_mismatched_counts_and_duplicate_urls() {
-        let wrong_counts = MANIFEST.replacen("agencies = 22", "agencies = 21", 1);
+        let wrong_counts = MANIFEST.replacen("agencies = 23", "agencies = 22", 1);
         assert!(
             Config::from_toml(&wrong_counts)
                 .unwrap_err()
