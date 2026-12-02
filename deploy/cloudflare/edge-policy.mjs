@@ -25,7 +25,8 @@ export function generationFeedOffset(table) {
 export function edgeRules(config) {
   const {agencies, feeds, schedules} = publicationPolicy(config);
   const roots = ['commits', 'generations', 'schedules'].map(prefix).join(' or ');
-  const days = patterns([...agencies.keys()].map(agency => `${root}commits/agency=${agency}/date=*/manifest.json`));
+  const days = patterns([...agencies.values()].filter(agency => agency.feeds.length)
+    .map(agency => `${root}commits/agency=${agency.id}/date=*/manifest.json`)) || 'false';
   const realtimeTables = ['vehicle_positions', 'trip_updates', 'service_alerts'];
   const shape = table => `${root}generations/*/${table}/date=*/base64url=*/data.parquet`;
   const schedulePrefix = `${root}schedules/base64url=`;

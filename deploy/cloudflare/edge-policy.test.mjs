@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {edgeRules, generationFeedOffset} from './edge-policy.mjs';
-import {publicationPolicy} from './publication.mjs';
+import {inventoryRows, publicationPolicy, stillApproved} from './publication.mjs';
 
 const config = JSON.parse(readFileSync(new URL('../../config/public-archive.json', import.meta.url), 'utf8'));
 
@@ -25,4 +25,16 @@ test('full policy fits the zone limits and protects each configured feed type se
   const schedules = rules.find(rule => rule.ref === 'almanac_archive_schedules');
   for (const key of policy.schedules.keys()) assert(schedules.expression.includes(`${key}/_feed_digest=v1:*`));
   assert(!rules.some(rule => rule.expression.includes('unapproved-feed-key')));
+});
+
+test('a schedule-only source publishes schedule tables without authorizing realtime objects', () => {
+  const scheduleUrl = 'https://example.com/schedule.zip';
+  const agency = {id: 'schedule-only', schedule_url: scheduleUrl, feeds: []};
+  const policy = publicationPolicy([agency]);
+  const rules = edgeRules([agency]);
+  const encoded = Buffer.from(scheduleUrl).toString('base64url');
+  assert(rules.find(rule => rule.ref === 'almanac_archive_schedules').expression.includes(encoded));
+  assert(!rules.find(rule => rule.ref === 'almanac_archive_root').expression.includes('agency=schedule-only'));
+  assert.deepEqual(inventoryRows([], policy), []);
+  assert.equal(stillApproved('compat/v1/commits/agency=schedule-only/date=2026-10-05/manifest.json', policy), false);
 });

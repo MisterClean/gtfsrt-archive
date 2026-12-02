@@ -1,8 +1,8 @@
-version = "2026-11-14.2"
+version = "2026-12-02.1"
 profile = "canary"
 
 [expected]
-agencies = 22
+agencies = 23
 vehicle_positions = 23
 trip_updates = 23
 alerts = 22
@@ -608,3 +608,22 @@ id = "wcta-gb-alerts"
 kind = "alerts"
 url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=WCTA-GB&FeedType=Alerts"
 interval_seconds = 30
+
+[[agencies]]
+id = "cta"
+name = "Chicago Transit Authority"
+canary = true
+feeds = []
+
+[agencies.static_gtfs]
+url = "https://www.transitchicago.com/downloads/sch_data/google_transit.zip"
+
+[[agencies.static_gtfs.backfill]]
+url = "https://files.mobilitydatabase.org/mdb-389/mdb-389-202609160157/mdb-389-202609160157.zip"
+retrieved_at = "2026-09-16T01:57:41Z"
+sha256 = "a9372be5b70fcee4ed98c9476433f86065637a9a500b8af6afbb84d000ef2746"
+
+[[agencies.static_gtfs.backfill]]
+url = "https://files.mobilitydatabase.org/mdb-389/mdb-389-202611110114/mdb-389-202611110114.zip"
+retrieved_at = "2026-11-11T01:14:55Z"
+sha256 = "ddbf306e6a57e419437fe01c4e865372f031c0a9626b93214b418457c21b72b4"

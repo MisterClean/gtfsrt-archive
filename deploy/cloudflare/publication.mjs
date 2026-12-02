@@ -27,7 +27,9 @@ export function publicationPolicy(rows) {
   const feeds = new Map();
   const schedules = new Map();
   for (const agency of rows) {
-    if (!ID.test(agency.id) || agencies.has(agency.id)) throw new Error('Invalid publication agency');
+    if (!ID.test(agency.id) || agencies.has(agency.id) || (!agency.feeds.length && !agency.schedule_url)) {
+      throw new Error('Invalid publication agency');
+    }
     agencies.set(agency.id, agency);
     if (agency.schedule_url) schedules.set(encodeUrl(agency.schedule_url), agency.schedule_url);
     for (const feed of agency.feeds) {
@@ -36,7 +38,7 @@ export function publicationPolicy(rows) {
       feeds.set(key, {agency: agency.id, table: TABLES[feed.kind], url: feed.url});
     }
   }
-  if (!feeds.size) throw new Error('Empty publication policy');
+  if (!agencies.size) throw new Error('Empty publication policy');
   return {agencies, feeds, schedules};
 }
 
@@ -59,7 +61,7 @@ function inventoryRows(rows, policy) {
       ...(agency.terms ? {terms: agency.terms} : {}), schedule_url: agency.schedule_url,
     });
   }
-  if (!selected.length) throw new Error('Origin has no approved inventory');
+  if (!selected.length && policy.feeds.size) throw new Error('Origin has no approved inventory');
   return selected;
 }
 
@@ -152,7 +154,7 @@ function stillApproved(key, policy) {
   if (!key.startsWith(ROOT)) return null;
   const path = key.slice(ROOT.length);
   let match = /^commits\/agency=([a-z0-9-]+)\/date=\d{4}-\d{2}-\d{2}\/manifest\.json$/.exec(path);
-  if (match) return policy.agencies.has(match[1]);
+  if (match) return Boolean(policy.agencies.get(match[1])?.feeds.length);
   match = /^generations\/[a-f0-9]{64}\/([a-z_]+)\/date=\d{4}-\d{2}-\d{2}\/base64url=([\w-]+)\/data\.parquet$/.exec(path);
   if (match) return policy.feeds.get(match[2])?.table === match[1];
   match = /^schedules\/base64url=([\w-]+)\/_feed_digest=v1:[a-f0-9]{64}\/([a-z_]+)\.parquet$/.exec(path);

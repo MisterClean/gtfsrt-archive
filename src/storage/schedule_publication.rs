@@ -1,7 +1,12 @@
 //! Publish one immutable Parquet projection for each captured static GTFS ZIP.
 
 use super::{UploadDestination, publication::replace_bytes, upload_verified};
-use crate::{compat::base64url, config::validate_id, model::sha256, static_gtfs::open_gtfs_zip};
+use crate::{
+    compat::base64url,
+    config::validate_id,
+    model::sha256,
+    static_gtfs::{ImportReceipt, open_gtfs_zip},
+};
 use anyhow::{Context, Result, ensure};
 use arrow_array::{ArrayRef, RecordBatch, builder::StringBuilder};
 use arrow_schema::{DataType, Field, Schema};
@@ -193,10 +198,16 @@ impl ArchiveVersion {
     }
 }
 
-async fn metadata_keys(store: &dyn ObjectStore) -> Result<Vec<ObjectPath>> {
+#[derive(Default)]
+struct ArchiveKeys {
+    version_metadata: Vec<ObjectPath>,
+    import_receipts: BTreeMap<ObjectPath, Vec<ObjectPath>>,
+}
+
+async fn archive_keys(store: &dyn ObjectStore) -> Result<ArchiveKeys> {
     let prefix = ObjectPath::from("static");
     let agencies = store.list_with_delimiter(Some(&prefix)).await?;
-    let mut keys = Vec::new();
+    let mut keys = ArchiveKeys::default();
     for agency in agencies.common_prefixes {
         let Some(id) = agency.as_ref().strip_prefix("static/") else {
             continue;
@@ -205,20 +216,22 @@ async fn metadata_keys(store: &dyn ObjectStore) -> Result<Vec<ObjectPath>> {
             continue;
         }
         let versions = agency.join("versions");
-        let entries = store
-            .list(Some(&versions))
-            .try_filter_map(|object| async {
-                Ok(object
-                    .location
-                    .as_ref()
-                    .ends_with("/metadata.json")
-                    .then_some(object.location))
-            })
-            .try_collect::<Vec<_>>()
-            .await?;
-        keys.extend(entries);
+        let mut objects = store.list(Some(&versions));
+        while let Some(object) = objects.try_next().await? {
+            let key = object.location;
+            if key.as_ref().ends_with("/metadata.json") {
+                keys.version_metadata.push(key);
+            } else if let Some((version, receipt)) = key.as_ref().rsplit_once("/imports/")
+                && receipt.strip_suffix(".json").is_some_and(is_hash)
+            {
+                keys.import_receipts
+                    .entry(ObjectPath::parse(format!("{version}/metadata.json"))?)
+                    .or_default()
+                    .push(key);
+            }
+        }
     }
-    keys.sort();
+    keys.version_metadata.sort();
     Ok(keys)
 }
 
@@ -330,7 +343,18 @@ impl<R: Read> ScheduleCsv<R> {
     }
 }
 
-fn write_table(input: impl Read, output: &Path) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableEncoding {
+    Standard,
+    Compact,
+}
+
+fn write_table_within_limit(
+    input: impl Read,
+    output: &Path,
+    encoding: TableEncoding,
+    limit: u64,
+) -> Result<bool> {
     let mut csv = ScheduleCsv::new(input);
     let headers = csv.record()?.context("schedule CSV has no headers")?;
     let fields: BTreeSet<_> = headers.iter().copied().collect();
@@ -344,10 +368,16 @@ fn write_table(input: impl Read, output: &Path) -> Result<()> {
             .map(|column| Field::new(*column, DataType::Utf8, false))
             .collect::<Vec<_>>(),
     ));
-    let properties = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::default()))
-        .set_max_row_group_row_count(Some(BATCH_ROWS))
-        .build();
+    let properties = match encoding {
+        TableEncoding::Standard => WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_max_row_group_row_count(Some(BATCH_ROWS)),
+        TableEncoding::Compact => WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::try_new(12)?))
+            .set_max_row_group_row_count(Some(65_536))
+            .set_max_row_group_bytes(Some(8 * 1024 * 1024)),
+    }
+    .build();
     let mut writer = ArrowWriter::try_new(File::create(output)?, schema.clone(), Some(properties))?;
     let mut columns: Vec<_> = (0..fields.len()).map(|_| StringBuilder::new()).collect();
     let mut buffered = 0;
@@ -363,23 +393,25 @@ fn write_table(input: impl Read, output: &Path) -> Result<()> {
         }
         buffered += 1;
         if buffered == BATCH_ROWS || batch_bytes >= BATCH_BYTES {
-            flush_table(&mut writer, &schema, &mut columns)?;
+            write_batch(&mut writer, &schema, &mut columns)?;
+            if encoding == TableEncoding::Standard || writer.memory_size() >= 24 * 1024 * 1024 {
+                writer.flush()?;
+            }
+            if writer.bytes_written() as u64 > limit {
+                return Ok(false);
+            }
             buffered = 0;
             batch_bytes = 0;
         }
     }
     if buffered != 0 {
-        flush_table(&mut writer, &schema, &mut columns)?;
+        write_batch(&mut writer, &schema, &mut columns)?;
     }
     writer.close()?;
-    ensure!(
-        output.metadata()?.len() <= TABLE_LIMIT,
-        "schedule Parquet exceeds Almanac's 64 MiB table limit"
-    );
-    Ok(())
+    Ok(output.metadata()?.len() <= limit)
 }
 
-fn flush_table(
+fn write_batch(
     writer: &mut ArrowWriter<File>,
     schema: &Arc<Schema>,
     columns: &mut [StringBuilder],
@@ -389,11 +421,6 @@ fn flush_table(
         .map(|column| Arc::new(column.finish()) as ArrayRef)
         .collect();
     writer.write(&RecordBatch::try_new(schema.clone(), arrays)?)?;
-    writer.flush()?;
-    ensure!(
-        writer.bytes_written() as u64 <= TABLE_LIMIT,
-        "schedule Parquet exceeds Almanac's 64 MiB table limit"
-    );
     Ok(())
 }
 
@@ -421,11 +448,29 @@ fn project_zip(zip: &Path, output: &Path) -> Result<Vec<&'static str>> {
             "expanded schedule tables exceed size limit"
         );
         expanded += length;
-        write_table(
+        let destination = output.join(format!("{table}.parquet"));
+        let fits = write_table_within_limit(
             file.take(length.saturating_add(1)),
-            &output.join(format!("{table}.parquet")),
+            &destination,
+            TableEncoding::Standard,
+            TABLE_LIMIT,
         )
         .with_context(|| format!("project {member}"))?;
+        if !fits {
+            // This table has never fit the published format. Retry with larger dictionaries
+            // and stronger compression, preserving every row, column, and existing receipt.
+            let file = archive.by_index(index)?;
+            ensure!(
+                write_table_within_limit(
+                    file.take(length.saturating_add(1)),
+                    &destination,
+                    TableEncoding::Compact,
+                    TABLE_LIMIT,
+                )
+                .with_context(|| format!("compress {member}"))?,
+                "{member} exceeds Almanac's 64 MiB table limit after compression"
+            );
+        }
         produced.push(table);
     }
     ensure!(
@@ -440,12 +485,27 @@ async fn publish_version(
     destination: &UploadDestination,
     staging: &Path,
     key: &ObjectPath,
+    import_receipts: &[ObjectPath],
 ) -> Result<(String, ScheduleVersion, bool)> {
     let meta: ArchiveVersion = read_json(source.store.as_ref(), key)
         .await?
         .context("archived schedule metadata disappeared during publication")?;
     meta.validate(key)?;
     let version = meta.catalog_version()?;
+    let mut date_retrieved = version.date_retrieved;
+    for receipt_key in import_receipts {
+        let receipt: ImportReceipt = read_json(source.store.as_ref(), receipt_key)
+            .await?
+            .context("historical static receipt disappeared during publication")?;
+        receipt.validate(
+            receipt_key.as_ref(),
+            key.as_ref(),
+            &meta.zip_key,
+            &meta.source_url,
+            &meta.sha256,
+        )?;
+        date_retrieved = date_retrieved.min(receipt.retrieved_at);
+    }
     let encoded = base64url(&meta.source_url);
     let prefix = format!(
         "compat/v1/schedules/base64url={encoded}/_feed_digest={}",
@@ -463,7 +523,14 @@ async fn publish_version(
                 && commit.version.digest == version.digest,
             "published schedule version conflicts with the archived ZIP"
         );
-        return Ok((meta.source_url, version, false));
+        return Ok((
+            meta.source_url,
+            ScheduleVersion {
+                date_retrieved,
+                ..version
+            },
+            false,
+        ));
     }
 
     let work = tempfile::tempdir_in(staging)?;
@@ -497,7 +564,14 @@ async fn publish_version(
     let local = work.path().join("metadata.json");
     fs::write(&local, serde_json::to_vec(&commit)?)?;
     upload_verified(destination.store.as_ref(), &commit_key, &local).await?;
-    Ok((meta.source_url, commit.version, true))
+    Ok((
+        meta.source_url,
+        ScheduleVersion {
+            date_retrieved,
+            ..commit.version
+        },
+        true,
+    ))
 }
 
 /// Publish from a read-only view of static history, using one writer for the
@@ -517,7 +591,7 @@ pub async fn publish_compatible_schedules(
     FileExt::try_lock_exclusive(&lock)
         .context("another schedule publisher holds this staging directory")?;
 
-    let keys = metadata_keys(source.store.as_ref()).await?;
+    let keys = archive_keys(source.store.as_ref()).await?;
     let previous = read_json::<Vec<ScheduleCatalog>>(
         destination.store.as_ref(),
         &ObjectPath::from(CATALOG_KEY),
@@ -538,11 +612,15 @@ pub async fn publish_compatible_schedules(
         })
         .collect();
     let mut summary = SchedulePublication {
-        checked_versions: keys.len(),
+        checked_versions: keys.version_metadata.len(),
         ..Default::default()
     };
-    for key in keys {
-        match publish_version(source, destination, staging, &key).await {
+    for key in keys.version_metadata {
+        let receipts = keys
+            .import_receipts
+            .get(&key)
+            .map_or(&[][..], Vec::as_slice);
+        match publish_version(source, destination, staging, &key, receipts).await {
             Ok((url, version, published)) => {
                 if published {
                     summary.published_versions += 1;
