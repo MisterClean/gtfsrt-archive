@@ -120,6 +120,34 @@ manifest for each agency/date. See [schema docs](docs/schemas.md) for details.
 
 ## Benchmark and operational gates
 
+### CTA collector benchmark
+
+On December 4, 2026, the release build ran for six minutes on an Apple M1 Pro
+with macOS 26.5 and Rust 1.99.1. It polled CTA vehicle positions, trip updates,
+and service alerts every 30 seconds and recorded all 36 scheduled captures.
+The benchmark used `cargo build --release --locked` and the `collect` command
+with a CTA-only manifest and a fresh local data directory.
+
+| Metric | Six-minute run |
+| --- | ---: |
+| CPU time | 0.61 seconds total, averaging 0.17% of one core |
+| Busiest rolling one-second CPU window | 3.3% of one core |
+| Resident memory | 19.6 MiB median, 22.2 MiB sampled peak |
+| Poll start delay | 4 ms at the 95th percentile |
+| HTTP request and body download | 65 ms median, 8.4 s slowest |
+| SQLite journal and WAL at shutdown | 2.3 MiB |
+| Local Zstandard payload spool at shutdown | 2.7 MiB |
+
+Resident memory was sampled every 200 ms. A one-minute repeat averaged 0.20%
+of one core by macOS process-exit accounting. SQLite passed its integrity
+check and all 36 saved payloads matched their journal hashes.
+
+These figures cover live polling and local persistence on macOS. Export,
+compaction, and production measurements are documented separately.
+[Archive benchmarks](docs/benchmark.md) · [Benchmarked revision](https://github.com/MisterClean/gtfsrt-archive/commit/27ec7398c8188874291f90978db7acbc17c34286)
+
+### Archive benchmarks and rollout
+
 ```sh
 cargo build --release --locked
 ./target/release/gtfsrt-archive benchmark /path/to/evidence bench-output
@@ -127,8 +155,8 @@ cargo build --release --locked
 ./target/release/gtfsrt-archive cost --memory-gb 0.2 --cpu 0.05 --disk-gb 10 --egress-gb 55 --b2-gb 250
 ```
 
-The supplied evidence contains four responses per endpoint, **not** a representative
-week. [Benchmark results](docs/benchmark.md) distinguish measured results from
+The original fixture includes four responses per endpoint.
+[Benchmark results](docs/benchmark.md) distinguish measured results from
 extrapolations. [Costs](docs/costs.md) shows current provider rates and scenarios.
 The 24-hour canary, seven-day all-feed measurements and production deletion gate
 require actual elapsed collection time and cannot be replaced by unit tests.
