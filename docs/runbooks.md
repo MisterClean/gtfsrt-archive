@@ -11,8 +11,10 @@ cargo test --locked
 cargo run --locked -- validate-config
 ```
 
-The default canary covers MBTA, IndyGo, Santa Cruz METRO, and RIPTA. The
-manifest includes all 68 feeds. RIPTA needs outbound HTTP on port 81.
+The default canary covers MBTA, IndyGo, Santa Cruz METRO, RIPTA, and CTA.
+The manifest includes all 71 feeds. Set `CTA_GTFSRT_API_KEY` on the collector
+service before deploying to collect CTA bus and rail realtime data. RIPTA needs
+outbound HTTP on port 81.
 Santa Cruz uses the User-Agent and Accept-Encoding pair from the benchmark.
 Use the configured headers when diagnosing a Santa Cruz failure.
 
@@ -55,7 +57,9 @@ Add its agency record, static URL, and expanded realtime URLs to
 `config/feeds.toml`. Use unique stable agency and feed IDs and preserve
 existing IDs when URLs change for the same feed. Adjust the expected counts
 and increment the configuration version. Set a publisher-specific polling
-interval when required and supply secret headers through `headers_from_env`.
+interval when required. Use `headers_from_env` for secret headers and
+`query_from_env` for secret query parameters. Query credentials require HTTPS
+and are applied only to the request, with redirects disabled.
 Test a representative fixture and run `validate-config` before enabling
 the agency in the deployment profile. Keep realtime conditional requests
 disabled until the publisher's validator behavior is verified.
@@ -155,7 +159,7 @@ receipts and eviction markers; keep volume backups for that separate requirement
 After a full 24-hour canary, review scheduled starts, missed slots, source
 freshness, empty feeds, failures, uploads, and volume growth. Restore samples
 from the bucket before expanding. Switch to `ARCHIVE_PROFILE=all` only when
-ready to collect all 68 endpoints. Run at least seven days including a weekday
+ready to collect all 71 endpoints. Run at least seven days including a weekday
 and weekend, then measure compression and reconstruction by feed type as well
 as CPU, memory, volume, egress, and B2 usage. Short fixture runs and synthetic
 failure tests give offline evidence. They cannot establish the 24-hour or

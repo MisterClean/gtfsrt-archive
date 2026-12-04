@@ -85,7 +85,9 @@ only bucket-scoped read access to `compat/v1/`.
 
 The policy names the exact realtime feed URLs, schedule URLs, providers, and
 public terms links where available. New or changed feed endpoints require an
-explicit policy entry before publication. The owner confirmed on 2026-12-02
+explicit policy entry before publication. CTA realtime observations stay in
+the private archive. The public catalog includes CTA schedule tables.
+The owner confirmed on 2026-12-02
 that direct permissions cover all configured agencies, including anonymous
 downloads of Pittsburgh data. A missing public terms link does not imply that
 the data is unrestricted; consult the relevant agreement before reuse. The

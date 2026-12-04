@@ -1,7 +1,7 @@
 # gtfsrt-archive
 
-A Rust collector and lossless historical archive for 22 transit agencies, with
-68 GTFS-Realtime endpoints polled every 30 seconds. Built for a single Railway
+A Rust collector and lossless historical archive for 23 transit agencies, with
+71 GTFS-Realtime endpoints polled every 30 seconds. Built for a single Railway
 container, a persistent volume, and a private Backblaze B2 bucket.
 
 The project is being prepared for open source. Source code is Apache-2.0. Independent implementation, inspired by gtfsrt.io.
@@ -9,7 +9,7 @@ The project is being prepared for open source. Source code is Apache-2.0. Indepe
 ## How it works
 
 ```text
-68 configured endpoints (12 enabled in the initial canary)
+71 configured endpoints (15 in the canary)
   → UTC-slot scheduler, bounded requests, explicit errors and missed slots
   → fsynced Zstandard payloads + SQLite WAL journal
   → four-observation Zstandard blocks, packed on five-minute maintenance passes
@@ -52,11 +52,14 @@ cargo run --locked -- validate-config
 cargo run --release --locked -- --data-dir data --profile canary run
 ```
 
-The default profile covers MBTA, IndyGo (MyAvail), Santa Cruz and RIPTA, including
-an empty alert feed and HTTP port 81. `--profile all` enables all 68 endpoints.
+The default profile covers MBTA, IndyGo (MyAvail), Santa Cruz, RIPTA, and CTA.
+`--profile all` selects all 71 endpoints.
 Keep the canary for at least 24 hours and inspect the runbook's acceptance gates
 before expanding. Configuration is explicit in [config/feeds.toml](config/feeds.toml).
-Header authentication uses environment-variable references, never inline keys.
+Supply `CTA_GTFSRT_API_KEY` in the collector's environment to archive CTA bus
+and rail vehicle positions, trip updates, and service alerts. If the key is
+missing or empty, the collector logs a startup warning and skips the CTA
+realtime feeds. CTA schedules need no key.
 
 A full supervisor is `run`; independent commands include `collect`, `worker`,
 `export`, `upload`, `static`, `compact --date YYYY-MM-DD`, `validate`,

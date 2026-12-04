@@ -7,8 +7,8 @@ static downloads run at once, independent of realtime polling. Use
 `gtfsrt-archive static` to request a check outside the schedule. Pittsburgh's bus
 and rail feeds share the Pittsburgh Regional Transit schedule.
 
-Chicago Transit Authority (`cta`) is a schedule-only source in both profiles.
-An agency with an enabled static source can declare `feeds = []`.
+Chicago Transit Authority (`cta`) uses one schedule for its bus and rail
+realtime feeds. The schedule is available without a realtime API key.
 The worker imports the pinned September 16 and November 11, 2026 CTA snapshots
 from Mobility Database before checking the publisher. Each historical entry
 in `static_gtfs.backfill` specifies an immutable HTTPS URL, its original
