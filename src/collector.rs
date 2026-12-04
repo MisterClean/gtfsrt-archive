@@ -70,7 +70,8 @@ pub async fn collect(
     .await
     .context("join collector startup")??;
 
-    let client = client(&config.collector)?;
+    let standard_client = client(&config.collector, redirect_policy(Vec::new()))?;
+    let query_auth_client = client(&config.collector, reqwest::redirect::Policy::none())?;
     let max_response_bytes = usize::try_from(config.collector.max_response_bytes)?;
     let global = Arc::new(Semaphore::new(config.collector.max_concurrent_requests));
     let mut hosts = HashMap::new();
@@ -83,6 +84,13 @@ pub async fn collect(
         let host = hosts
             .entry(hostname.to_owned())
             .or_insert_with(|| Arc::new(Semaphore::new(config.collector.max_requests_per_host)));
+        let request_url = match feed.request_url(url) {
+            Ok(url) => url,
+            Err(error) => {
+                tracing::warn!(feed = %feed.id, %error, "skipping feed without query credentials");
+                continue;
+            }
+        };
         let mut headers = feed.request_headers()?;
         headers
             .entry(ACCEPT_ENCODING)
@@ -91,17 +99,24 @@ pub async fn collect(
             .checked_mul(1_000)
             .context("feed schedule interval exceeds supported range")?;
         ensure!(interval_ms > 0, "feed interval must be positive");
-        endpoints.push(Endpoint {
+        let endpoint = Endpoint {
             agency_id: agency.id.clone(),
             feed_id: feed.id.clone(),
             offset_ms: stable_offset(&feed.id, interval_ms),
             interval_ms,
             config_version: Arc::clone(&version),
-            url,
+            url: request_url,
             headers,
             conditional: feed.conditional,
             host: Arc::clone(host),
-        });
+        };
+        let client = if feed.query_from_env.is_empty() {
+            &standard_client
+        } else {
+            // Keep query credentials on the configured request, even on same-origin redirects.
+            &query_auth_client
+        };
+        endpoints.push((endpoint, client.clone()));
     }
 
     let max_in_flight = endpoints
@@ -115,10 +130,10 @@ pub async fn collect(
         cancellation.clone(),
         minimum_free_bytes,
     ));
-    for endpoint in endpoints {
+    for (endpoint, client) in endpoints {
         let runtime = Runtime {
             boot_at,
-            client: client.clone(),
+            client,
             global: Arc::clone(&global),
             journal: Arc::clone(&journal),
             cancellation: cancellation.clone(),
@@ -154,13 +169,13 @@ fn minimum_spool_space(capacity: u64, max_response_bytes: usize, max_in_flight: 
     journal_reserve.saturating_add(max_blob.saturating_mul(max_in_flight as u64))
 }
 
-fn client(config: &CollectorConfig) -> Result<Client> {
+fn client(config: &CollectorConfig, redirects: reqwest::redirect::Policy) -> Result<Client> {
     publisher_client()
         .connect_timeout(Duration::from_secs(config.connect_timeout_seconds))
         .timeout(Duration::from_secs(config.request_timeout_seconds))
         .user_agent(&config.user_agent)
         // The origin's hostname owns the request permit and any configured credentials.
-        .redirect(redirect_policy(Vec::new()))
+        .redirect(redirects)
         .retry(reqwest::retry::never())
         .no_gzip()
         .no_deflate()

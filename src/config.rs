@@ -89,6 +89,8 @@ pub struct FeedConfig {
     pub headers: Headers,
     #[serde(default)]
     pub headers_from_env: Headers,
+    #[serde(default)]
+    pub(crate) query_from_env: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -248,11 +250,42 @@ impl FeedConfig {
         );
         validate_interval(self.interval_seconds)?;
         validate_headers(&self.headers, &self.headers_from_env, &url)?;
+        ensure!(
+            self.query_from_env.is_empty() || url.scheme() == "https",
+            "environment-backed query parameters require HTTPS"
+        );
+        let mut query_names: HashSet<_> = url
+            .query_pairs()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        for (name, variable) in &self.query_from_env {
+            ensure!(!name.trim().is_empty(), "empty query parameter name");
+            ensure!(
+                query_names.insert(name.to_ascii_lowercase()),
+                "duplicate query parameter {name}"
+            );
+            ensure!(
+                valid_env_name(variable),
+                "invalid environment variable name for query parameter {name}"
+            );
+        }
         Ok(url)
     }
 
     pub fn request_headers(&self) -> Result<HeaderMap> {
         request_headers(&self.headers, &self.headers_from_env)
+    }
+
+    // The manifest URL remains the credential-free catalog identifier.
+    pub(crate) fn request_url(&self, mut url: Url) -> Result<Url> {
+        for (name, variable) in &self.query_from_env {
+            let value = env::var(variable).map_err(|_| {
+                anyhow::anyhow!("missing or unreadable environment variable {variable}")
+            })?;
+            ensure!(!value.is_empty(), "empty environment variable {variable}");
+            url.query_pairs_mut().append_pair(name, &value);
+        }
+        Ok(url)
     }
 }
 
@@ -357,17 +390,21 @@ fn validate_headers(headers: &Headers, from_env: &Headers, url: &Url) -> Result<
     for (name, variable) in from_env {
         validate_header_name(name, &mut names)?;
         ensure!(
-            variable
-                .as_bytes()
-                .first()
-                .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
-                && variable
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            valid_env_name(variable),
             "invalid environment variable name for header {name}"
         );
     }
     Ok(())
+}
+
+fn valid_env_name(variable: &str) -> bool {
+    variable
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        && variable
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn validate_header_name(name: &str, seen: &mut HashSet<HeaderName>) -> Result<HeaderName> {
@@ -537,13 +574,13 @@ mod tests {
             config.expected,
             ExpectedCounts {
                 agencies: 23,
-                vehicle_positions: 23,
-                trip_updates: 23,
-                alerts: 22,
+                vehicle_positions: 24,
+                trip_updates: 24,
+                alerts: 23,
             }
         );
 
-        assert_eq!(config.active_feeds().count(), 12);
+        assert_eq!(config.active_feeds().count(), 15);
         let agencies: HashSet<_> = config
             .active_agencies()
             .map(|agency| agency.id.as_str())
@@ -562,15 +599,50 @@ mod tests {
         }
 
         config.profile = Profile::All;
-        assert_eq!(config.active_feeds().count(), 68);
+        assert_eq!(config.active_feeds().count(), 71);
         assert_eq!(config.active_agencies().count(), 23);
         let cta = config
             .active_agencies()
             .find(|agency| agency.id == "cta")
             .unwrap();
         assert!(cta.static_gtfs.enabled);
-        assert!(cta.feeds.is_empty());
-        assert!(config.active_feeds().all(|(agency, _)| agency.id != "cta"));
+        assert_eq!(
+            cta.feeds.iter().map(|feed| feed.kind).collect::<Vec<_>>(),
+            [
+                FeedKind::VehiclePositions,
+                FeedKind::TripUpdates,
+                FeedKind::Alerts
+            ]
+        );
+        for feed in &cta.feeds {
+            assert!(feed.enabled);
+            assert_eq!(feed.interval_seconds, 30);
+            assert_eq!(feed.query_from_env["key"], "CTA_GTFSRT_API_KEY");
+            assert!(Url::parse(&feed.url).unwrap().query().is_none());
+        }
+    }
+
+    #[test]
+    fn query_credentials_require_https_and_a_unique_parameter() {
+        let endpoint = "https://transitdata.transitchicago.com/GtfsRealtime/VehiclePositions.pb";
+        let http = MANIFEST.replacen(
+            &format!("url = \"{endpoint}\""),
+            &format!(
+                "url = \"{}\"\nallow_insecure_http = true",
+                endpoint.replacen("https", "http", 1)
+            ),
+            1,
+        );
+        assert!(
+            format!("{:#}", Config::from_toml(&http).unwrap_err())
+                .contains("environment-backed query parameters require HTTPS")
+        );
+
+        let duplicate = MANIFEST.replacen(endpoint, &format!("{endpoint}?%6Bey=example"), 1);
+        assert!(
+            format!("{:#}", Config::from_toml(&duplicate).unwrap_err())
+                .contains("duplicate query parameter key")
+        );
     }
 
     #[test]
