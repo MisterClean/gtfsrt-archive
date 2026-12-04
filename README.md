@@ -1,189 +1,766 @@
 # gtfsrt-archive
 
-A Rust collector and lossless historical archive for 23 transit agencies, with
-71 GTFS-Realtime endpoints polled every 30 seconds. Built for a single Railway
-container, a persistent volume, and a private Backblaze B2 bucket.
+[![CI](https://github.com/MisterClean/gtfsrt-archive/actions/workflows/ci.yml/badge.svg)](https://github.com/MisterClean/gtfsrt-archive/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![unsafe: forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](Cargo.toml)
 
-The project is being prepared for open source. Source code is Apache-2.0. Independent implementation, inspired by gtfsrt.io.
+**A lightweight, memory-safe archiver for GTFS-Realtime feeds.**
+
+Transit agencies publish GTFS-Realtime as a stream of snapshots. Each response
+replaces the last one, and most publishers keep no history. gtfsrt-archive keeps
+every response. It polls each feed on a fixed 30-second schedule and writes every
+response to disk durably before counting it as captured. Each day becomes a
+verified, byte-exact archive and query-ready Parquet in S3-compatible object
+storage.
+
+It is one Rust binary with an embedded SQLite journal. You don't need a database
+server, message queue, workflow orchestrator, or Python runtime. Since November
+2026 it has archived 22 US transit agencies around the clock from a single
+container, and the results are published as an [open dataset](#explore-the-public-archive).
+
+## Highlights
+
+- **Lightweight.** Polling three CTA feeds every 30 seconds took a median 19.6 MiB
+  of memory and 0.17% of one CPU core. Production archives 68 feeds from one
+  container with one persistent volume.
+- **Memory-safe and bounded.** The crate forbids `unsafe`. The only C code is
+  in widely used dependencies: SQLite, Zstandard and the TLS crypto library.
+  Response bodies, decompression output, schedule ZIPs, Parquet batches and
+  upload parts all have hard size limits. Heavy maintenance runs in a separate
+  lower-priority process with its own 768 MiB address-space limit, and Linux is
+  told to prefer killing that process over the collector.
+- **Every slot is accounted for.** Each scheduled poll produces a record: a
+  success, a `304` unchanged response, a categorized failure, or an explicit gap
+  (`offline`, `backoff`, `scheduler_delay`, `disk_pressure` or `shutdown`). The
+  collector doesn't send catch-up bursts after an outage or invent snapshots to
+  fill one.
+- **Lossless.** It stores the exact decoded response bytes, so you can replay
+  any observation byte for byte. Unknown fields, agency extensions, empty feeds
+  and repeated identical responses are all kept.
+- **Crash-safe.** A capture is acknowledged only after its body is fsynced and
+  its record is committed to SQLite (WAL mode, `synchronous=FULL`). Tests kill
+  the process with SIGKILL at each write boundary.
+- **Verified, never destructive.** Every upload is read back and checked against
+  its SHA-256 before it counts, and manifests are published after the files they
+  list. The archiver never deletes archived history. It removes local copies
+  only after remote coverage and a restore audit pass.
+- **Query-ready.** Nightly Parquet uses the same tables as
+  [gtfsrt.io](https://gtfsrt.io) (`vehicle_positions`, `trip_updates`,
+  `service_alerts` and others), partitioned by UTC date and feed URL. DuckDB,
+  Polars and Spark can read it directly.
+- **Schedules included.** Static GTFS ZIPs are versioned by content hash, with
+  a record of where and when each was retrieved. You can match historical
+  realtime data to the schedule that was in effect at the time.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Explore the public archive](#explore-the-public-archive)
+- [How it works](#how-it-works)
+- [Guarantees](#guarantees)
+- [The archive](#the-archive)
+- [Configuration](#configuration)
+- [Commands](#commands)
+- [Monitoring](#monitoring)
+- [Deployment](#deployment)
+- [Resource footprint](#resource-footprint)
+- [Covered agencies](#covered-agencies)
+- [Project status](#project-status)
+- [Documentation](#documentation)
+- [Development](#development)
+- [Acknowledgements and license](#acknowledgements-and-license)
+
+## Quick start
+
+You need Rust 1.89 or newer and a C compiler (for the bundled SQLite and
+Zstandard). CI and the Docker image pin Rust 1.99.0. Protobuf bindings are
+generated in pure Rust and TLS uses rustls, so you don't need `protoc`, OpenSSL
+or a database server.
+
+```bash
+git clone https://github.com/MisterClean/gtfsrt-archive.git
+cd gtfsrt-archive
+cargo build --release --locked
+```
+
+To put `gtfsrt-archive` on your `PATH`, you can also run
+`cargo install --locked --path .`.
+
+Validate the feed manifest. This makes no network requests.
+
+```bash
+./target/release/gtfsrt-archive validate-config
+```
+
+```text
+23 agencies, 71 configured feeds; 15 active feeds (Canary)
+```
+
+Start archiving the default `canary` profile into `./data`:
+
+```bash
+./target/release/gtfsrt-archive run
+```
+
+You don't need cloud credentials to try it. Without them, the archiver logs that
+it has no remote backup and keeps everything on local disk. The CTA feeds are
+skipped with a warning unless `CTA_GTFSRT_API_KEY` is set. To collect all 71
+feeds, add `--profile all`.
+
+In another terminal, check what it's doing:
+
+```bash
+./target/release/gtfsrt-archive status
+```
+
+```bash
+curl -s localhost:8080/health
+```
+
+Stop it with Ctrl-C or SIGTERM. The journal stays consistent, and when you
+restart, the time it was down is recorded as `offline` gaps.
+
+### With Docker
+
+```bash
+docker build -t gtfsrt-archive .
+```
+
+```bash
+docker run -d --name gtfsrt-archive \
+  -v gtfsrt-data:/data -p 8080:8080 \
+  gtfsrt-archive
+```
+
+The image runs `gtfsrt-archive run` on the `canary` profile with its data
+directory at `/data`. Add `-e ARCHIVE_PROFILE=all` to collect every feed. To
+upload to object storage, also pass the
+[storage variables](#environment-variables).
+
+## Explore the public archive
+
+The query tables for 22 agencies are mirrored to
+`https://data.transitalmanac.app/compat/v1/`, with history starting on
+November 14, 2026. CTA's realtime data stays private; its schedules are public.
+
+There are two entry points:
+
+- [`inventory.json`](https://data.transitalmanac.app/compat/v1/inventory.json)
+  lists one entry per feed, with its date range, row count and size.
+- `commits/agency=<id>/date=<YYYY-MM-DD>/manifest.json` lists the immutable
+  files for one agency and day, with their checksums and row counts.
+
+This DuckDB query reads one day of MBTA vehicle positions over HTTPS:
+
+```sql
+SET VARIABLE vehicle_positions = (
+  SELECT 'https://data.transitalmanac.app/' || f.path
+  FROM read_json_auto('https://data.transitalmanac.app/compat/v1/commits/agency=mbta/date=2026-12-01/manifest.json') AS m,
+       unnest(m.files) AS t(f)
+  WHERE f.table = 'vehicle_positions'
+);
+
+SELECT route_id,
+       count(DISTINCT vehicle_id)      AS vehicles,
+       count(DISTINCT fetch_timestamp) AS polls,
+       count(*)                        AS observations
+FROM read_parquet(getvariable('vehicle_positions'))
+GROUP BY route_id
+ORDER BY observations DESC
+LIMIT 5;
+```
+
+```text
+┌──────────┬──────────┬───────┬──────────────┐
+│ route_id │ vehicles │ polls │ observations │
+├──────────┼──────────┼───────┼──────────────┤
+│ Red      │       30 │  2560 │        46001 │
+│ Green-D  │       91 │  2566 │        37586 │
+│ Orange   │       33 │  2484 │        35550 │
+│ Green-E  │       75 │  2526 │        34703 │
+│ 66       │       62 │  2572 │        31947 │
+└──────────┴──────────┴───────┴──────────────┘
+```
+
+For scale, MBTA's trip updates for that day are 71.8 million stop-level rows in
+a single 474 MB file.
+
+Each publisher's terms still apply to its data.
+[`config/public-archive.json`](config/public-archive.json) links each
+publisher's terms where they're known. If a link is missing, the data isn't
+necessarily unrestricted.
 
 ## How it works
 
 ```text
-71 configured endpoints (15 in the canary)
-  → UTC-slot scheduler, bounded requests, explicit errors and missed slots
-  → fsynced Zstandard payloads + SQLite WAL journal
-  → four-observation Zstandard blocks, packed on five-minute maintenance passes
-  → private B2 objects, SHA-256 download verification, commit manifests last
-  → daily agency/date lossless Parquet, sorted states, stop predictions, exact replay
-  → gtfsrt.io-compatible observed rows, feed catalog, private B2 query files
+GTFS-RT endpoints
+  │   fixed 30-second UTC slots · stable per-feed offsets · bounded concurrency
+  ▼
+collector             fetch → decode → validate protobuf → fsync body → commit record
+  │
+  ▼
+data/ (one persistent volume)
+  archive.sqlite      SQLite WAL journal with one row per scheduled slot
+  payloads/           Zstandard response bodies, addressed by SHA-256
+  outbox/             archive objects, laid out exactly as in the bucket
+  │
+  ▼
+maintenance worker    separate process · nice 10 · 768 MiB address-space limit
+  every 5 minutes     pack raw blocks → upload → read back and verify SHA-256
+  nightly             replay Parquet → gtfsrt.io-compatible Parquet → daily report
+  daily               static GTFS check · restore audit · verified local cleanup
+  │
+  ▼
+S3-compatible bucket (Backblaze B2 in production)
+  raw/  quarantine/  parquet/  compat/  static/  manifests/  validation/
 ```
 
-Collection and maintenance run in separate processes. On Linux the maintenance
-process has a separate 768 MiB address-space limit and lower OS priority. Its
-supervisor restarts it independently while collection continues. Railway uses
-one replica and a mounted `/data` volume;
-its filesystem lock also prevents overlapping collectors. No public domain is
-needed. `/health` exposes operational counts on Railway's internal health port.
+`run` starts the collector, the `/health` listener, and a supervisor for the
+maintenance worker. If the worker crashes, the supervisor restarts it with
+backoff (up to 60 seconds) while collection continues.
 
-The worker packs and uploads raw captures every five minutes. The previous UTC
-day becomes eligible for Parquet compaction at 2 a.m. Central (08:00 UTC during
-standard time and 07:00 UTC during daylight time). On spring-forward day the
-batch opens at 3 a.m. Central. Raw upload blocks use
-Zstandard level 9; the latency-sensitive local spool uses level 3. Compression candidates are benchmarked rather than assuming
-the highest compression level is cheapest.
+### Collection
 
-The [compatible query archive](docs/compatibility.md) publishes the six gtfsrt.io
-tables by feed URL and UTC fetch date, with the agency mapping in `feeds.parquet`.
-It preserves repeated observations. The original normalized tables remain the
-lossless replay layer. Both stay private in B2.
+- **Fixed slots.** Each feed is due every `interval_seconds`, offset by a stable
+  hash of its ID so requests spread across the interval. Slots come from the
+  clock, not from when the previous request finished.
+- **Bounded requests.** Each feed has at most one request in flight, with 16
+  requests at a time overall and 4 per host. Requests have a 5-second connect
+  timeout, a 20-second total deadline and a 16 MiB body limit. The client
+  doesn't retry: the next slot is the retry.
+- **No late requests.** If a request can't start within 5 seconds of its slot,
+  the collector records a `scheduler_delay` gap instead of sending it late.
+- **Backoff.** After three consecutive failures, the collector backs off
+  exponentially, up to 15 minutes. HTTP 429 responses wait at least 60 seconds,
+  and `Retry-After` headers are honored. Slots skipped during backoff are
+  recorded as `backoff` gaps.
+- **Validation.** HTTP content encodings (gzip, deflate, br, zstd) are decoded
+  within a fixed size budget. Each body is parsed as a GTFS-Realtime
+  `FeedMessage`, and the header, entity count and vehicle timestamps are
+  recorded. Bodies that fail to parse are kept, in quarantine.
+- **Durability.** The body is compressed with Zstandard level 3, fsynced, and
+  linked into the content-addressed spool. Then the capture record and the
+  feed's retry state are committed in one SQLite transaction.
+- **Restarts.** Attempts that were in flight when the process stopped are
+  recorded as `interrupted`. Live polling resumes immediately. The time the
+  process was down is filled in as `offline` gaps by a background task, in
+  small batches.
+- **Disk safety.** When free space gets low, the collector stops starting new
+  requests and records `disk_pressure` gaps, so it always has room left to
+  commit to the journal. New exports and compaction pause when free space
+  falls below 15%, while uploads continue.
+- **Request safety.** Publisher hostnames must resolve to public IP addresses,
+  and URLs with IP-address hosts are rejected. Credentials never follow a
+  redirect to another origin, and redirects from HTTPS to plain HTTP are
+  refused.
 
-Packed raw sources stay on the Railway volume for seven complete UTC days.
-Duplicate spool and derived replay copies can be evicted sooner once remote
-coverage, compatible publication and restore checks pass. See
-[local retention settings](docs/local-retention.md).
+### Maintenance
 
-## Run
+- **Every five minutes**, new captures are exported into raw packs, grouped by
+  feed and UTC day, with up to four bodies per Zstandard level-9 block. A
+  manifest lists every capture record, including failures and gaps. Then
+  everything in the outbox is uploaded (multipart above 8 MiB), read back, and
+  verified. The verification receipt is recorded in the journal.
+- **At 2 a.m. America/Chicago** (3 a.m. on the spring-forward day), the
+  previous UTC day becomes eligible for compaction:
+  1. Each agency-day becomes *replay Parquet*: every capture plus the exact
+     bodies, written as an immutable generation with its manifest written last.
+  2. The replay data is projected into the *gtfsrt.io-compatible tables* by
+     fetch date. The worker uploads these as an immutable generation, copies
+     them to their canonical names in the bucket, verifies them, and then
+     publishes the agency-day commit and the inventory.
+  3. A daily quality report covers every feed's outcomes, freshness,
+     compression, upload volume and schedule linkage.
+- **Each UTC day**, the worker downloads a sample of committed objects,
+  decodes it, and reconstructs one capture byte for byte from Parquet. That
+  audit is required before any local cleanup.
+- **Static GTFS** schedules are checked at startup and then daily, or on each
+  agency's own interval.
 
-Use Rust 1.99 (deployment and CI pin 1.99.0). The lockfile is committed.
+A late capture for a day that is already compacted produces a new cumulative
+generation. Earlier generations stay readable.
 
-```sh
-cargo test --locked
-cargo run --locked -- validate-config
-cargo run --release --locked -- --data-dir data --profile canary run
-```
+## Guarantees
 
-The default profile covers MBTA, IndyGo (MyAvail), Santa Cruz, RIPTA, and CTA.
-`--profile all` selects all 71 endpoints.
-Keep the canary for at least 24 hours and inspect the runbook's acceptance gates
-before expanding. Configuration is explicit in [config/feeds.toml](config/feeds.toml).
-Supply `CTA_GTFSRT_API_KEY` in the collector's environment to archive CTA bus
-and rail vehicle positions, trip updates, and service alerts. If the key is
-missing or empty, the collector logs a startup warning and skips the CTA
-realtime feeds. CTA schedules need no key.
+What the archiver promises:
 
-A full supervisor is `run`; independent commands include `collect`, `worker`,
-`export`, `upload`, `static`, `compact --date YYYY-MM-DD`, `validate`,
-`reconstruct`, `restore`, `restore-audit`, `cache-prune`, `rehydrate --date YYYY-MM-DD`,
-`static-report`, `daily-report --date YYYY-MM-DD`, `benchmark-live`, `status`,
-`retention` and `cost`. See `--help`.
+- A capture counts as durable only after its body is fsynced and its record is
+  committed.
+- Every scheduled slot is accounted for in the journal, as an observation, a
+  failure or a gap with a reason.
+- Every uploaded object is verified by length and SHA-256 before the archiver
+  relies on it. If an existing remote object differs, the upload is rejected
+  and the remote object is left unchanged.
+- Readers see only committed generations, because manifests and commits are
+  published after the files they reference.
+- Local data is removed only after its remote copies are committed and
+  re-verified and a restore audit has passed. Unuploaded data is never removed
+  to free disk space.
+- Only one collector and one maintenance worker can run against a data
+  directory. File locks enforce this.
+- Secrets come from the environment, never from configuration files or archived
+  URLs. A feed's identity in the catalog is its credential-free configured URL.
 
-## Storage credentials
+What it deliberately doesn't do:
 
-Set these **Railway service variables**, using a bucket-scoped B2 application key:
+- It never deletes archived history. Raw deletion is disabled, and
+  `retention` only reports which objects would be eligible. The only remote
+  objects it removes are superseded canonical query aliases under
+  `compat/v1/`. The immutable generations behind them are kept.
+- It never backfills realtime data it didn't observe. Missed slots stay missing
+  and say why.
+- It doesn't make data fresher than the publisher's. Polling faster than a
+  feed updates produces repeated observations, and they're labeled as repeats.
+- It doesn't scale horizontally. Each journal has exactly one collector.
+
+## The archive
+
+### Layers
+
+| Layer | Contents | Use it for |
+| --- | --- | --- |
+| **Raw packs** | Exact bodies in framed Zstandard blocks, with a manifest of every capture record | Disaster recovery and independent byte-exact replay |
+| **Replay Parquet** | `captures` (every attempt, including gaps and errors) and `snapshot_bodies` (exact bytes) per agency and day | Auditing coverage and reconstructing any observation |
+| **Compatible Parquet** | One row per observed vehicle, stop-time update or alert entity, in the gtfsrt.io schemas | Analysis in DuckDB, Polars, Spark and similar tools |
+| **Static GTFS** | Original schedule ZIPs and metadata, keyed by SHA-256 | Interpreting historical realtime data |
+
+The compatible tables are a projection. Unknown fields and unprojected
+extensions live in the replay and raw layers.
+
+### Object layout
 
 ```text
-ARCHIVE_S3_BUCKET
-ARCHIVE_S3_ENDPOINT
-ARCHIVE_S3_REGION
-AWS_ACCESS_KEY_ID
-AWS_SECRET_ACCESS_KEY
+raw/v1/feed=<feed>/date=<YYYY-MM-DD>/<sha256>.gtfr.zst             valid bodies
+quarantine/v1/feed=<feed>/date=<YYYY-MM-DD>/<sha256>.gtfr.zst      invalid bodies, kept separately
+manifests/raw/v1/<first-seq>-<last-seq>-<sha256>.json.zst          capture records for a sequence range
+parquet/v1/<table>/agency=<id>/date=<YYYY-MM-DD>/<gen>-<part>.parquet
+manifests/parquet/v1/agency=<id>/date=<YYYY-MM-DD>/<gen>.json       replay generation commit
+compat/v1/<table>/date=<YYYY-MM-DD>/base64url=<feed-url>/data.parquet
+compat/v1/generations/<gen>/…                                       immutable copies of the above
+compat/v1/commits/agency=<id>/date=<YYYY-MM-DD>/manifest.json       consistent agency-day snapshot
+compat/v1/feeds.parquet · inventory.json · schedules.json           catalogs
+static/<agency>/versions/<sha256>/{feed.zip,metadata.json}          schedule versions
+static/<agency>/checks/…                                            every schedule check
+validation/…                                                        health, restore audits, daily reports
 ```
 
-Use a private bucket, read/list/write access only, and separate deletion access
-from the collector. Never apply a blanket raw-prefix lifecycle rule. The service
-can collect locally without B2 credentials, but logs clearly report that it has
-no remote backup. Monitor volume capacity while resolving any upload failure.
+The local `data/outbox/` directory uses exactly the same keys. Read through
+commits and manifests rather than bucket listings, because superseded or
+partially published generations can coexist with current ones. The
+compatible layer's six tables are `vehicle_positions`, `trip_updates`,
+`service_alerts`, `trip_modifications`, `shapes` and `stops`.
 
-Every upload is read back and SHA-256 verified before it is marked uploaded.
-The worker also downloads and decodes committed samples daily, recording the
-restore audit under `validation/restore/`.
-Existing conflicting objects are rejected. Run only one uploader per archive
-prefix: the B2 workflow does not rely on unsupported S3 conditional writes.
-Readers select committed manifests, not wildcard unions of every generation.
+### Time
 
-Once a closed UTC day's Parquet and raw objects are committed and restore checks
-pass, the worker evicts verified local copies and old capture rows. It retains
-the current day's working data, compact health rollups, manifests and schedules.
-Late historical captures trigger exact rehydration from B2 before recompaction.
-Raw exports and uploads continue while a background daily compaction runs.
-Closed-day reports include per-feed outcomes, separate header and vehicle ages,
-compression by table, upload evidence, and static trip/stop linkage uncertainty.
+- Collector times (`scheduled_at`, `started_at`, `completed_at`) are UTC Unix
+  milliseconds. Publisher timestamps are stored separately and are never mixed
+  with collector times.
+- Replay Parquet is partitioned by the UTC date of the scheduled slot. The
+  compatible tables are partitioned by the UTC date the request started, and
+  `fetch_timestamp` is UTC microseconds.
+- GTFS service dates and times keep the publisher's strings, including times
+  past `24:00:00`.
 
-## Data, fidelity and queries
+To verify a restored generation and replay a single observation:
 
-[Schema documentation](docs/schemas.md) defines the versioned analytical tables,
-nullability, state identity, membership and reconstruction. Observation timestamps
-and publisher timestamps are separate. Empty feeds, repeated observations,
-entity ordering, disappearances, deletion flags and prediction revisions survive.
-
-Typed rows are deduplicated by complete entity state within bounded batches;
-capture membership connects every observation to its states. Trip keys include
-service date and start time when supplied. Full snapshot bytes preserve unknown
-fields, extensions and exact serialization. Deduplication references never reach
-into a batch with an earlier retention deadline.
-
-Daily partitions are organized by schema version, table, agency and UTC scheduled
-date. Tables are sharded around 128 MiB when large. Small daily files are retained
-initially; weekly compaction is a later measured optimization, not a prerequisite
-for correctness. Load only files referenced by the latest committed cumulative
-manifest for each agency/date. See [schema docs](docs/schemas.md) for details.
-
-## Benchmark and operational gates
-
-### CTA collector benchmark
-
-On December 4, 2026, the release build ran for six minutes on an Apple M1 Pro
-with macOS 26.5 and Rust 1.99.1. It polled CTA vehicle positions, trip updates,
-and service alerts every 30 seconds and recorded all 36 scheduled captures.
-The benchmark used `cargo build --release --locked` and the `collect` command
-with a CTA-only manifest and a fresh local data directory.
-
-| Metric | Six-minute run |
-| --- | ---: |
-| CPU time | 0.61 seconds total, averaging 0.17% of one core |
-| Busiest rolling one-second CPU window | 3.3% of one core |
-| Resident memory | 19.6 MiB median, 22.2 MiB sampled peak |
-| Poll start delay | 4 ms at the 95th percentile |
-| HTTP request and body download | 65 ms median, 8.4 s slowest |
-| SQLite journal and WAL at shutdown | 2.3 MiB |
-| Local Zstandard payload spool at shutdown | 2.7 MiB |
-
-Resident memory was sampled every 200 ms. A one-minute repeat averaged 0.20%
-of one core by macOS process-exit accounting. SQLite passed its integrity
-check and all 36 saved payloads matched their journal hashes.
-
-These figures cover live polling and local persistence on macOS. Export,
-compaction, and production measurements are documented separately.
-[Archive benchmarks](docs/benchmark.md) · [Benchmarked revision](https://github.com/MisterClean/gtfsrt-archive/commit/27ec7398c8188874291f90978db7acbc17c34286)
-
-### Archive benchmarks and rollout
-
-```sh
-cargo build --release --locked
-./target/release/gtfsrt-archive benchmark /path/to/evidence bench-output
-./target/release/gtfsrt-archive benchmark-live data/outbox bench-output --start YYYY-MM-DD --end-exclusive YYYY-MM-DD
-./target/release/gtfsrt-archive cost --memory-gb 0.2 --cpu 0.05 --disk-gb 10 --egress-gb 55 --b2-gb 250
+```bash
+gtfsrt-archive validate RESTORE_DIR/MANIFEST_KEY
 ```
 
-The original fixture includes four responses per endpoint.
-[Benchmark results](docs/benchmark.md) distinguish measured results from
-extrapolations. [Costs](docs/costs.md) shows current provider rates and scenarios.
-The 24-hour canary, seven-day all-feed measurements and production deletion gate
-require actual elapsed collection time and cannot be replaced by unit tests.
+```bash
+gtfsrt-archive reconstruct RESTORE_DIR/MANIFEST_KEY ATTEMPT_ID observation.pb
+```
 
-Raw deletion is currently **disabled**. `retention` produces an object-level dry
-run with age, coverage, restore evidence and reasons to retain each object. Never
-remove unuploaded local data to free disk. Follow
-[runbooks](docs/runbooks.md) for outage recovery and rollout.
-The [acceptance matrix](docs/acceptance.md) maps every specification section to
-its implementation evidence and remaining rollout gates.
+## Configuration
+
+### Feed manifest
+
+[`config/feeds.toml`](config/feeds.toml) lists every agency and every expanded
+feed URL. The process won't start if the manifest doesn't validate.
+Validation checks expected counts, duplicate IDs and URLs, HTTPS use, header
+safety and URL shape.
+
+```toml
+version = "2026-12-04.1"   # bump on every change; recorded on each capture
+
+[expected]                 # validation fails unless the manifest matches
+agencies = 23
+vehicle_positions = 24
+trip_updates = 24
+alerts = 23
+
+[collector]
+user_agent = "gtfsrt-archive/0.1 (+https://github.com/MisterClean/gtfsrt-archive)"
+connect_timeout_seconds = 5
+request_timeout_seconds = 20
+max_concurrent_requests = 16
+max_requests_per_host = 4
+max_response_bytes = 16777216
+
+[[agencies]]
+id = "mbta"
+name = "MBTA"
+canary = true              # included in the default `canary` profile
+
+[agencies.static_gtfs]
+url = "https://cdn.mbta.com/MBTA_GTFS.zip"
+
+[[agencies.feeds]]
+id = "mbta-vp"
+kind = "vehicle_positions" # vehicle_positions | trip_updates | alerts
+url = "https://cdn.mbta.com/realtime/VehiclePositions.pb"
+interval_seconds = 30
+```
+
+Feed options:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `id` | required | Stable, path-safe ID (lowercase letters, digits, `-`, `_`). Never reuse an ID for a different URL. |
+| `kind` | required | `vehicle_positions`, `trip_updates` or `alerts` |
+| `url` | required | The full feed URL, including any query string. Must be HTTPS unless `allow_insecure_http = true`. |
+| `interval_seconds` | `30` | Polling interval |
+| `enabled` | `true` | Set to `false` to stop polling this feed without removing it from the manifest |
+| `conditional` | `false` | Send `If-None-Match` and `If-Modified-Since`. A `304` is recorded as `unchanged` and references the previous body. |
+| `headers` | `{}` | Fixed request headers. Credential headers are rejected here; use `headers_from_env`. |
+| `headers_from_env` | `{}` | Header name → environment variable name (HTTPS only) |
+| `query_from_env` | `{}` | Query parameter → environment variable name (HTTPS only; redirects disabled) |
+| `allow_insecure_http` | `false` | Allow plain HTTP for legacy publishers |
+
+Agency options are `id`, `name`, `enabled`, `canary`, and a `static_gtfs`
+table. The `static_gtfs` table takes `url`, `enabled`, `check_interval_seconds` (default
+86400), `max_download_bytes` (default 128 MiB), `max_expanded_bytes` (default
+1 GiB), `headers`, `headers_from_env`, `redirect_origins`, and `backfill` (a
+list of pinned historical ZIPs, each with its URL, retrieval time and SHA-256).
+
+Here's a feed that needs an API key. The key never appears in the manifest or
+the archive:
+
+```toml
+[[agencies.feeds]]
+id = "cta-vp"
+kind = "vehicle_positions"
+url = "https://transitdata.transitchicago.com/GtfsRealtime/VehiclePositions.pb"
+query_from_env = { key = "CTA_GTFSRT_API_KEY" }
+```
+
+If the variable is missing, the collector skips that feed with a warning and
+keeps collecting the others. The [onboarding runbook](docs/runbooks.md#add-a-publisher)
+covers adding a publisher end to end.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ARCHIVE_DATA_DIR` | `data` (`/data` in Docker) | The journal, spool and outbox (`--data-dir`) |
+| `ARCHIVE_CONFIG` | `config/feeds.toml` | The feed manifest (`--config`) |
+| `ARCHIVE_PROFILE` | `canary` | `canary` (agencies marked `canary = true`) or `all` (`--profile`) |
+| `ARCHIVE_S3_BUCKET` | unset | Object storage bucket. If unset, the archiver runs in local-only mode. |
+| `ARCHIVE_S3_ENDPOINT` | — | HTTPS S3 endpoint, for example `https://s3.us-west-004.backblazeb2.com` |
+| `ARCHIVE_S3_REGION` | — | For example, `us-west-004` |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | — | Bucket-scoped key with list, read and write access and **no delete** |
+| `ARCHIVE_WORKER_MEMORY_MB` | `768` | Address-space limit for the maintenance worker, in MiB (Linux) |
+| `ARCHIVE_LOCAL_RAW_DAYS` | `7` | Complete UTC days of packed raw data to keep locally (1–365) |
+| `ARCHIVE_LOCAL_CACHE_DAYS` | `1` | Days to keep the verified spool and replay cache locally (1–365) |
+| `PORT` | `8080` | Port for the `/health` listener (and for `serve-compatible`) |
+| `RUST_LOG` | `info` | Log filter. Logs are JSON lines on stderr. |
+| `MALLOC_ARENA_MAX` | `2` | Limits glibc allocator arenas. Set in the Docker image, and set for the worker on Linux. |
+| `CTA_GTFSRT_API_KEY` | unset | Enables the CTA realtime feeds |
+
+<details>
+<summary>Variables for optional services</summary>
+
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `ARCHIVE_PUBLISH_COMPATIBLE_SCHEDULES` | `worker` | Publish the schedule Parquet catalog every three hours |
+| `ARCHIVE_STATIC_READ_ACCESS_KEY_ID`, `ARCHIVE_STATIC_READ_SECRET_ACCESS_KEY` | `compatible-schedules` | Separate read-only key for `static/` |
+| `ARCHIVE_GATEWAY_TOKEN` | `serve-compatible` | Bearer token, at least 32 ASCII characters |
+| `ARCHIVE_GATEWAY_BIND` | `serve-compatible` | Listen address (defaults to all interfaces on `$PORT`) |
+| `ARCHIVE_GATEWAY_PUBLIC_POLICY` | `serve-compatible` | Enables the filtered `/public/compat/v1/` API |
+| `ARCHIVE_BENCHMARK_ID`, `ARCHIVE_BENCHMARK_START`, `ARCHIVE_BENCHMARK_END_EXCLUSIVE` | `worker` | Runs one benchmark inside the worker |
+
+</details>
+
+[`.env.example`](.env.example) lists the common variables. The binary doesn't
+load `.env` files, so set the variables in your shell or your platform's
+settings.
+
+## Commands
+
+Global flags: `--config`, `--data-dir`, `--profile`. Run `gtfsrt-archive <command> --help` for details.
+
+| Command | What it does |
+| --- | --- |
+| **Run** | |
+| `run` | Runs the collector, the supervised maintenance worker and `/health`. Use this in production. |
+| `collect` | Runs the collector only: no uploads, compaction or health listener |
+| `worker` | Runs the maintenance worker only. `run` normally starts it for you. |
+| `validate-config` | Checks the manifest and prints feed counts. Makes no network requests. |
+| `status` | Prints the health report from the journal. Read-only. |
+| **Maintain** | |
+| `export` · `upload` | Packs new captures into raw blocks, and uploads and verifies the outbox |
+| `compact --date D` | Builds replay Parquet for UTC date `D`, restoring evicted inputs first |
+| `compatible-export` · `compatible-publish` | Builds and publishes the gtfsrt.io-compatible tables |
+| `compatible-schedules` | Publishes archived schedules as Parquet for browser clients |
+| `daily-report --date D` | Writes the quality and cost report for a closed UTC day |
+| `cache-prune` · `rehydrate --date D` | Removes verified local copies, or restores an evicted day from the bucket |
+| **Verify and restore** | |
+| `restore KEY SHA256 OUT` | Downloads one object and verifies it before writing |
+| `restore-audit` | Runs the daily sample audit now |
+| `validate MANIFEST` | Checks a restored generation's hashes, schemas, row counts and coverage |
+| `reconstruct MANIFEST ATTEMPT OUT` | Writes the exact bytes of one observation |
+| `retention` | Dry run that lists which objects would be eligible for deletion, page by page. It never deletes anything. |
+| **Static GTFS** | |
+| `static` | Checks every schedule now |
+| `static-import` | Imports a historical ZIP with its source URL, retrieval time and SHA-256 |
+| `static-report MANIFEST` | Resolves trip and stop references against the archived schedules |
+| **Serve and measure** | |
+| `serve-compatible` | Authenticated read-only HTTP gateway for the compatible tables (GET, HEAD and byte ranges) |
+| `benchmark` · `benchmark-live` | Compares compression and layout options on fixtures or on committed days |
+| `cost` | Prints a cost-planning scenario from stated inputs |
+
+Commands that write to the journal or outbox take the same locks as the
+worker. If the worker is running, they exit with an error instead of
+interfering. To run them, stop `run` first or work on a copy of the volume.
+
+## Monitoring
+
+`status` and `GET /health` return the same JSON report. It's computed from
+the journal, so it reflects what was actually committed. Here's an abbreviated
+example with illustrative values:
+
+```json
+{
+  "timestamp": "2026-12-04T18:00:00Z",
+  "attempts_last_24h": 195840,
+  "outcomes_last_24h": { "success": 195522, "failed": 277, "skipped": 41 },
+  "gap_categories_last_24h": { "offline": 41 },
+  "on_time_fraction_all_recorded_slots": 0.9997,
+  "oldest_unuploaded_age_seconds": 212,
+  "upload_backlog_warning": false,
+  "offline_recovery_pending_ranges": 0,
+  "disk_used_fraction": 0.41,
+  "spool": { "bytes": 1873412096, "growth_bytes_per_hour": 31000000, "hours_until_reserve": 610.2 },
+  "remote_configured": true,
+  "raw_deletion_enabled": false,
+  "feeds": {
+    "mbta-vp": {
+      "consecutive_failures": 0,
+      "request_state": { "state": "ready" },
+      "last_valid": { "scheduled_at": 1796407170123, "feed_timestamp": 1796407169, "entity_count": 512 }
+    }
+  }
+}
+```
+
+The worker logs warnings when:
+
+- Disk use reaches 70%. At 85% it logs an urgent alert.
+- The oldest unuploaded capture is more than 15 minutes old.
+- A feed fails three times in a row.
+- At the recent growth rate, the payload spool would reach the 15% disk
+  reserve within six hours.
+
+Every five minutes, the worker writes a health snapshot to
+`validation/health/`. Each closed day gets an immutable
+[daily report](docs/daily-reports.md) with per-feed outcomes, missed slots,
+feed-header age and vehicle age (tracked separately), compression, uploaded
+bytes and static schedule linkage.
+
+`request_state` is `ready`, `retrying` or `backoff` (with `until_ms`). It shows
+whether the feed can be polled under the retry policy. It doesn't show whether
+the publisher's data is fresh, so check `last_valid` and the timestamps too.
+See the [request state contract](docs/state-machines.md#request-state-contract).
+
+## Deployment
+
+Production needs:
+
+1. **One replica with a persistent volume** mounted at `ARCHIVE_DATA_DIR`.
+   Never run two collectors against the same journal. Turn off overlapping
+   deploys so the old container stops before the new one starts. A short
+   rollover is recorded as `offline` gaps.
+2. **A private S3-compatible bucket.** Use a key scoped to that bucket with
+   `listBuckets`, `listFiles`, `readFiles` and `writeFiles`, and leave out
+   `deleteFiles`. Don't add lifecycle expiration rules to the archive prefixes.
+   Run only one uploader per bucket prefix.
+3. **Enough disk space.** The volume holds seven days of packed raw data, the
+   current working set, any upload backlog, and the 15% reserve. For all feeds,
+   about 60 GB is a reasonable starting size. Adjust it based on measured
+   daily growth.
+4. **A gradual rollout.** Start with the `canary` profile, review a full day,
+   and then switch to `all`. The [runbook](docs/runbooks.md) lists the checks.
+
+The reference deployment runs on Railway with a Backblaze B2 bucket. Railway
+builds the root `Dockerfile` and deploys from `main` after CI passes. See
+[docs/deployment.md](docs/deployment.md) for the deployment record and
+[docs/costs.md](docs/costs.md) for the cost model. The archiver uses
+`object_store` with path-style requests, so any S3-compatible service that
+supports server-side copy should work, but only B2 has been tested.
+
+The public dataset is served in two stages.
+[`serve-compatible`](docs/almanac.md) exposes an allowlisted, token-protected
+view of the bucket. A [Cloudflare Workflow](deploy/cloudflare/README.md)
+copies approved files from that view to R2 and verifies them. The bucket
+itself stays private.
+
+## Resource footprint
+
+| Scenario | Result |
+| --- | --- |
+| Collector, 3 CTA feeds, 6 minutes (macOS on an M1 Pro, release build) | 19.6 MiB median RSS, 22.2 MiB peak; 0.17% of one core; 4 ms p95 start delay; all 36 slots captured |
+| Collector, 68 loopback feeds, 62 seconds (Debian, glibc, `MALLOC_ARENA_MAX=2`) | 26.8 MiB mean RSS; 0 late starts |
+| Production, 68 feeds, 24 hours (December 1, 2026) | 195,847 scheduled attempts; 9.33 GB of decoded protobuf |
+| Production nightly compaction | 22 agency-days compacted to Parquet in 332 seconds |
+
+Container memory graphs can look much larger than these numbers. They include
+the kernel's page cache for the SQLite journal and spool, which the kernel can
+reclaim. The worker advises Linux to drop cached pages after bulk reads of
+spool and upload files. [docs/benchmark.md](docs/benchmark.md) covers compression choices,
+measurements of every layout option, and the production memory investigation.
+
+## Covered agencies
+
+The manifest configures 71 feeds from 23 agencies. Agencies marked
+**canary** are in the default profile.
+
+<details>
+<summary>Show all 23 agencies</summary>
+
+| Agency | ID | Feeds | Notes |
+| --- | --- | --- | --- |
+| MBTA (Boston) | `mbta` | VP · TU · Alerts | **canary** |
+| Chicago Transit Authority | `cta` | VP · TU · Alerts | **canary**; needs `CTA_GTFSRT_API_KEY`; pinned historical schedules from Mobility Database |
+| IndyGo (Indianapolis) | `indygo` | VP · TU · Alerts | **canary**; MyAvail |
+| RIPTA (Rhode Island) | `ripta` | VP · TU · Alerts | **canary**; plain HTTP on port 81 |
+| Santa Cruz METRO | `santa-cruz` | VP · TU · Alerts | **canary**; needs specific request headers |
+| CTtransit (Connecticut) | `cttransit` | VP · TU · Alerts | |
+| Pittsburgh Regional Transit | `prt` | Bus and rail: VP · TU · Alerts each | Bus and rail share one schedule |
+| Denver RTD | `rtd` | VP · TU · Alerts | |
+| CDOT Bustang (Colorado) | `bustang` | VP · TU | No alerts feed |
+| Whatcom Transportation Authority | `wta` | VP · TU · Alerts | |
+| Santa Barbara MTD | `sbmtd` | VP · TU · Alerts | |
+| Sacramento RT | `sacrt` | VP · TU · Alerts | |
+| Riverside Transit Agency | `rta` | VP · TU · Alerts | |
+| Gardena GTrans | `gtrans` | VP · TU · Alerts | |
+| Akron METRO | `akron-metro` | VP · TU · Alerts | MyAvail |
+| Kalamazoo Metro Transit | `kmetro` | VP · TU · Alerts | MyAvail |
+| Lextran (Lexington) | `lextran` | VP · TU · Alerts | MyAvail |
+| GoPasco | `gopasco` | VP · TU · Alerts | MyAvail |
+| SporTran (Shreveport) | `sportran` | VP · TU · Alerts | MyAvail |
+| The Wave (Mobile) | `the-wave` | VP · TU · Alerts | MyAvail |
+| CamTran (Cambria County) | `camtran` | VP · TU · Alerts | MyAvail |
+| CATA (State College) | `cata-sc` | VP · TU · Alerts | MyAvail |
+| WCTA (Greensburg) | `wcta-gb` | VP · TU · Alerts | MyAvail |
+
+VP = vehicle positions, TU = trip updates.
+
+</details>
+
+## Project status
+
+- **In production.** Collection has run continuously since November 14, 2026.
+  All 68 feeds from the 22 non-CTA agencies have been collected since
+  November 15. CTA realtime support was added on December 4, 2026.
+- **Remote deletion is off** and stays off until the sign-off checklist in the
+  [runbook](docs/runbooks.md#decide-when-to-expand-or-change-retention) is
+  complete. Raw data is kept indefinitely until then.
+- **Versioned formats.** Object paths and schemas carry a version (`v1`), and
+  each capture records the configuration version that produced it.
+- **Remaining work** is tracked in the [acceptance matrix](docs/acceptance.md).
+  It includes the open rollout gates, weekly merging of small files, and
+  narrowing storage key permissions.
+
+## Documentation
+
+| Document | Covers |
+| --- | --- |
+| [Runbooks](docs/runbooks.md) | Deploying, adding a publisher, diagnosing failures, restoring, and changing retention |
+| [Parquet schemas](docs/schemas.md) | Replay tables, manifests, generations, validation and reconstruction |
+| [Compatible archive](docs/compatibility.md) | The gtfsrt.io-compatible tables, bucket layout, publication and recovery |
+| [Static GTFS](docs/static-gtfs.md) | Schedule versioning, historical imports and linkage reports |
+| [Daily reports](docs/daily-reports.md) | Quality and cost reports for each closed day |
+| [Local retention](docs/local-retention.md) | Local eviction rules and settings |
+| [State machines](docs/state-machines.md) | Every durable workflow, its owner and its recovery contract |
+| [Benchmarks](docs/benchmark.md) | Compression and layout comparisons, plus production memory measurements |
+| [Costs](docs/costs.md) | Provider rates, the cost formula and planning scenarios |
+| [Deployment](docs/deployment.md) | The Railway and B2 deployment record |
+| [Transit Almanac](docs/almanac.md) | The read gateway, schedule publication and public policy |
+| [Public R2 mirror](deploy/cloudflare/README.md) | The Cloudflare Workflow that publishes the open dataset |
+| [Specification](docs/implementation-specification.md) · [Acceptance](docs/acceptance.md) · [Audit](docs/audit-2026-11-14.md) | The original requirements and the evidence for each |
+| [Evidence](docs/evidence/) | Machine-readable measurements cited throughout the docs |
 
 ## Development
 
-GitHub Actions runs formatting, Clippy, tests and configuration validation.
-Railway follows `main` with **Wait for CI** enabled: a successful push builds
-the Dockerfile and deploys the collector. See [deployment details](docs/deployment.md).
-
-The [state-machine inventory](docs/state-machines.md) maps collection, publication,
-recovery and retention transitions to their owners and durable evidence. It also
-defines the per-feed `request_state` exposed by `status` and `/health`.
-
-```sh
+```bash
 cargo fmt --all --check
+```
+
+```bash
 cargo clippy --locked --all-targets -- -D warnings
+```
+
+```bash
 cargo test --locked
 ```
 
-Official GTFS-Realtime protocol definitions are vendored with their source commit,
-checksum and license in [proto/](proto/). Bindings are generated at build time by
-the pure Rust protobuf compiler; no system `protoc` is required.
+```bash
+cargo run --locked -- validate-config
+```
+
+```bash
+node --test deploy/cloudflare/*.test.mjs
+```
+
+CI runs all five on every push and pull request. Beyond the unit tests, the
+suite:
+
+- kills a child process with SIGKILL at each journal write boundary,
+- serves timeouts and 429 responses over loopback HTTP,
+- stalls object-store uploads, and
+- checks the compatible tables against a pinned copy of the upstream schema
+  contract.
+
+Three tests are `#[ignore]`d by default. One is a helper that the crash tests
+launch in a subprocess, and the other two need live B2 credentials or archived
+agency payloads.
+
+```text
+src/
+  main.rs            CLI, process wiring and the /health listener
+  collector.rs       slot scheduler, HTTP fetching, validation and backoff
+  journal.rs         SQLite journal and content-addressed payload spool
+  raw.rs             raw pack framing and manifests
+  archive/           replay Parquet, validation, reconstruction and benchmarks
+  compat/            gtfsrt.io-compatible projections
+  storage/           uploads, verification, publication, eviction, retention and gateway
+  static_gtfs/       schedule archiving, imports and linkage reports
+  reporting.rs       daily quality and cost reports
+  monitoring.rs      spool growth sampling
+  supervisor.rs      worker limits and restart policy
+config/              feed manifest and public archive policy
+proto/               vendored gtfs-realtime.proto, with its source commit and checksum
+deploy/cloudflare/   public R2 mirror
+docs/                design, operations and evidence
+```
+
+Contributors should read [AGENTS.md](AGENTS.md). In short: preserve protobuf
+field presence and unknown fields, never commit credentials or live agency
+payloads, and never enable raw deletion without verified coverage and restore
+evidence.
+
+## Acknowledgements and license
+
+- The compatible tables implement the published data interface of
+  [Jarvus Innovations' GTFS Realtime Archiver](https://github.com/JarvusInnovations/gtfs-realtime-archiver),
+  whose schemas [gtfsrt.io](https://gtfsrt.io) uses. This is an independent
+  implementation that includes none of that project's code. The upstream
+  project is AGPL-3.0.
+- The GTFS-Realtime protocol definition is vendored unmodified from
+  [google/transit](https://github.com/google/transit) under Apache-2.0. See
+  [proto/](proto/).
+- Historical CTA schedules come from the
+  [Mobility Database](https://mobilitydatabase.org/feeds/gtfs/mdb-389).
+
+The source code is licensed under [Apache-2.0](LICENSE). Archived transit data
+belongs to its publishers and is subject to their terms.
