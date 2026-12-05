@@ -139,9 +139,10 @@ upload to object storage, also pass the
 
 ## Explore the public archive
 
-The query tables for 22 agencies are mirrored to
+The query tables for 23 agencies are mirrored to
 `https://data.transitalmanac.app/compat/v1/`, with history starting on
-November 14, 2026. CTA's realtime data stays private; its schedules are public.
+November 14, 2026. CTA bus and rail share realtime feeds, with daily files
+starting on December 4, 2026.
 
 There are two entry points:
 

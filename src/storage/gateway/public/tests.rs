@@ -181,10 +181,6 @@ fn public_policy_covers_the_configured_agencies_and_exact_feed_urls() -> Result<
             published.schedule_url.as_deref(),
             Some(configured.static_gtfs.url.as_str())
         );
-        if configured.id == "cta" {
-            assert!(published.feeds.is_empty(), "CTA realtime is private");
-            continue;
-        }
         assert_eq!(
             published.feeds.len(),
             configured.feeds.len(),
@@ -226,6 +222,7 @@ fn public_inventory_labels_pittsburgh_bus_and_rail_separately() -> Result<()> {
 fn public_query_and_legacy_urls_are_exact_allowlisted_identifiers() {
     let feed = |kind, url: &str| Feed {
         id: "test".into(),
+        additional_tables: Vec::new(),
         kind,
         url: url.into(),
         system_id: None,

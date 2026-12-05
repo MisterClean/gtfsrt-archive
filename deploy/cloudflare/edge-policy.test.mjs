@@ -23,6 +23,12 @@ test('full policy fits the zone limits and protects each configured feed type se
     }
   }
   const schedules = rules.find(rule => rule.ref === 'almanac_archive_schedules');
+  const root = rules.find(rule => rule.ref === 'almanac_archive_root');
+  const tripFeed = [...policy.feeds].find(([, feed]) => feed.agency === 'cta' && feed.table === 'trip_updates')[0];
+  for (const table of ['trip_modifications', 'shapes']) {
+    assert(root.expression.includes(`/${table}/date=*/base64url=${tripFeed}/data.parquet`));
+    assert(!root.expression.includes(`/${table}/date=*/base64url=*/data.parquet`));
+  }
   for (const key of policy.schedules.keys()) assert(schedules.expression.includes(`${key}/_feed_digest=v1:*`));
   assert(!rules.some(rule => rule.expression.includes('unapproved-feed-key')));
 });

@@ -31,6 +31,8 @@ struct Feed {
     id: String,
     kind: FeedKind,
     url: String,
+    #[serde(default)]
+    additional_tables: Vec<String>,
     system_id: Option<String>,
     system_name: Option<String>,
 }
@@ -44,6 +46,10 @@ impl Feed {
         }
     }
 
+    fn tables(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.table()).chain(self.additional_tables.iter().map(String::as_str))
+    }
+
     fn partition(&self) -> String {
         format!("base64url={}", base64url(&self.url))
     }
@@ -51,7 +57,7 @@ impl Feed {
 
 pub(super) struct PublicArchive {
     agencies: HashMap<String, Agency>,
-    feeds: HashMap<String, &'static str>,
+    feeds: HashMap<String, Vec<String>>,
     schedules: HashMap<String, String>,
 }
 
@@ -105,7 +111,15 @@ impl PublicArchive {
                     "invalid public feed system"
                 );
                 ensure!(
-                    feeds.insert(feed.partition(), feed.table()).is_none(),
+                    feed.additional_tables
+                        .iter()
+                        .all(|table| feed.kind == FeedKind::TripUpdates
+                            && matches!(table.as_str(), "trip_modifications" | "shapes")),
+                    "unsupported additional public table"
+                );
+                let tables = feed.tables().map(str::to_owned).collect();
+                ensure!(
+                    feeds.insert(feed.partition(), tables).is_none(),
                     "duplicate public feed route"
                 );
             }
@@ -139,7 +153,10 @@ impl PublicArchive {
                 if hex_digest(generation)
                     && day_partition(date)
                     && feed_partition(feed)
-                    && self.feeds.get(*feed) == Some(table) =>
+                    && self
+                        .feeds
+                        .get(*feed)
+                        .is_some_and(|tables| tables.iter().any(|allowed| allowed == table)) =>
             {
                 Some(PublicObject::Parquet)
             }
@@ -435,13 +452,12 @@ fn public_manifest(agency: &Agency, key: &str, bytes: &[u8]) -> Result<Value> {
         .files
         .iter()
         .filter_map(|file| {
-            let feed = agency
-                .feeds
-                .iter()
-                .find(|feed| file.feed_id == feed.id && file.table == feed.table())?;
+            let feed = agency.feeds.iter().find(|feed| {
+                file.feed_id == feed.id && feed.tables().any(|table| file.table == table)
+            })?;
             let partition = format!(
                 "{}/date={}/{}/data.parquet",
-                feed.table(),
+                file.table,
                 manifest.date,
                 feed.partition()
             );

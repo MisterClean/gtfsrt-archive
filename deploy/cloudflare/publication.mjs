@@ -35,7 +35,12 @@ export function publicationPolicy(rows) {
     for (const feed of agency.feeds) {
       const key = encodeUrl(feed.url);
       if (!Object.hasOwn(TABLES, feed.kind) || !PARTITION.test(key) || feeds.has(key)) throw new Error('Invalid publication feed');
-      feeds.set(key, {agency: agency.id, table: TABLES[feed.kind], url: feed.url});
+      const additional = feed.additional_tables ?? [];
+      if (!Array.isArray(additional) || !additional.every(table =>
+        feed.kind === 'trip_updates' && ['trip_modifications', 'shapes'].includes(table))) {
+        throw new Error('Unsupported additional public table');
+      }
+      feeds.set(key, {agency: agency.id, table: TABLES[feed.kind], additional, url: feed.url});
     }
   }
   if (!agencies.size) throw new Error('Empty publication policy');
@@ -115,10 +120,10 @@ export function publicCommit(manifest, day, policy) {
     const key = typeof file.canonical_key === 'string' ? file.canonical_key.split('/').at(-2)?.slice('base64url='.length) : null;
     const feed = policy.feeds.get(key);
     if (!feed) continue;
-    const partition = `${feed.table}/date=${day.date}/base64url=${key}/data.parquet`;
+    const partition = `${file.table}/date=${day.date}/base64url=${key}/data.parquet`;
     const canonical = `${ROOT}${partition}`;
     const object = `${ROOT}generations/${manifest.generation}/${partition}`;
-    if (feed.agency !== day.agency || !day.feeds.has(key) || file.table !== feed.table || file.date !== day.date ||
+    if (feed.agency !== day.agency || !day.feeds.has(key) || (file.table !== feed.table && !feed.additional.includes(file.table)) || file.date !== day.date ||
         file.canonical_key !== canonical || file.path !== object || !SHA.test(file.sha256) ||
         !objectSize(file.bytes) || !count(file.rows) || files.has(object)) {
       throw new Error(`Invalid approved member of ${day.key}`);
@@ -156,7 +161,10 @@ function stillApproved(key, policy) {
   let match = /^commits\/agency=([a-z0-9-]+)\/date=\d{4}-\d{2}-\d{2}\/manifest\.json$/.exec(path);
   if (match) return Boolean(policy.agencies.get(match[1])?.feeds.length);
   match = /^generations\/[a-f0-9]{64}\/([a-z_]+)\/date=\d{4}-\d{2}-\d{2}\/base64url=([\w-]+)\/data\.parquet$/.exec(path);
-  if (match) return policy.feeds.get(match[2])?.table === match[1];
+  if (match) {
+    const feed = policy.feeds.get(match[2]);
+    return !!feed && (feed.table === match[1] || feed.additional.includes(match[1]));
+  }
   match = /^schedules\/base64url=([\w-]+)\/_feed_digest=v1:[a-f0-9]{64}\/([a-z_]+)\.parquet$/.exec(path);
   if (match) return policy.schedules.has(match[1]) && (REQUIRED.includes(match[2]) || OPTIONAL.includes(match[2]));
   return null;

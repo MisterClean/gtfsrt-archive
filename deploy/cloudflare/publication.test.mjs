@@ -66,6 +66,19 @@ test('a commit only copies validated generated keys for approved feeds', () => {
   }
 });
 
+test('additional realtime tables require an explicit entry for the originating feed', () => {
+  const trips = {id: 'test', feeds: [{kind: 'trip_updates', url, additional_tables: ['trip_modifications', 'shapes']}]};
+  const expanded = publicationPolicy([trips]);
+  for (const table of trips.feeds[0].additional_tables) {
+    const extra = {...file, table, path: file.path.replace('vehicle_positions', table),
+      canonical_key: file.canonical_key.replace('vehicle_positions', table)};
+    assert.deepEqual(publicCommit({...commit, files: [extra]}, day, expanded).manifest.files, [extra]);
+    assert(stillApproved(extra.path, expanded));
+    assert(!stillApproved(extra.path, policy));
+    assert.throws(() => publicCommit({...commit, files: [extra]}, day, policy));
+  }
+});
+
 test('origin rejects other hosts and keys outside the public namespace before making requests', async () => {
   for (const path of ['raw/file', 'https://elsewhere.example/compat/v1/inventory.json', ROOT + '../raw', ROOT + 'inventory.json?secret=1']) {
     await assert.rejects(origin(path), /Invalid origin key/);

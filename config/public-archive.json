@@ -91,7 +91,24 @@
     "provider": "Chicago Transit Authority",
     "terms": "https://www.transitchicago.com/developers/terms/",
     "schedule_url": "https://www.transitchicago.com/downloads/sch_data/google_transit.zip",
-    "feeds": []
+    "feeds": [
+      {
+        "id": "cta-vp",
+        "url": "https://transitdata.transitchicago.com/GtfsRealtime/VehiclePositions.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "cta-tu",
+        "url": "https://transitdata.transitchicago.com/GtfsRealtime/TripUpdates.pb",
+        "kind": "trip_updates",
+        "additional_tables": ["trip_modifications", "shapes"]
+      },
+      {
+        "id": "cta-alerts",
+        "url": "https://transitdata.transitchicago.com/GtfsRealtime/ServiceAlerts.pb",
+        "kind": "alerts"
+      }
+    ]
   },
   {
     "id": "cttransit",

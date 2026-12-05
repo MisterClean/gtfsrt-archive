@@ -29,6 +29,8 @@ export function edgeRules(config) {
     .map(agency => `${root}commits/agency=${agency.id}/date=*/manifest.json`)) || 'false';
   const realtimeTables = ['vehicle_positions', 'trip_updates', 'service_alerts'];
   const shape = table => `${root}generations/*/${table}/date=*/base64url=*/data.parquet`;
+  const additionalPaths = [...feeds].flatMap(([key, feed]) => feed.additional.map(table =>
+    `${root}generations/*/${table}/date=*/base64url=${key}/data.parquet`));
   const schedulePrefix = `${root}schedules/base64url=`;
   const versions = [...schedules.keys()].map(key =>
     `substring(${path}, ${schedulePrefix.length}) strict wildcard "${key}/_feed_digest=v1:*"`).join(' or ');
@@ -37,7 +39,7 @@ export function edgeRules(config) {
     rule('almanac_archive_root', 'Block unapproved namespaces, methods, agencies and realtime paths',
       `not (http.request.method in {"GET" "HEAD" "OPTIONS"} and (${path} in {"${root}inventory.json" "${root}schedules.json"} or ${roots}))` +
       ` or (${prefix('commits')} and not (${days}))` +
-      ` or (${prefix('generations')} and not (${patterns(realtimeTables.map(shape))}))`),
+      ` or (${prefix('generations')} and not (${patterns([...realtimeTables.map(shape), ...additionalPaths])}))`),
   ];
   for (const table of realtimeTables) {
     const keys = [...feeds].filter(([, feed]) => feed.table === table).map(([key]) => `"${key}"`).join(' ');

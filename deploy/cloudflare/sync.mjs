@@ -66,7 +66,9 @@ async function copyDay(bucket, item, holdLease) {
   }
   await holdLease();
   await saveJson(bucket, day.key, manifest);
-  return files.map(({feedKey, data}) => ({feedKey, bytes: data.bytes, rows: data.rows}));
+  // The origin inventory counts only each feed's primary table.
+  return files.filter(({feedKey, data}) => data.table === policy.feeds.get(feedKey).table)
+    .map(({feedKey, data}) => ({feedKey, bytes: data.bytes, rows: data.rows}));
 }
 
 async function copySchedule(bucket, item) {
