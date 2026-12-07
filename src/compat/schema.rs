@@ -10,7 +10,19 @@ pub(super) enum Table {
     TripModifications,
     Shapes,
     Stops,
+    TripUpdatePolls,
+    TripUpdateStates,
+    TripUpdateStopOutcomes,
+    TripUpdateSnapshots,
 }
+
+/// The tables that replace `trip_updates` when a feed-day is reduced.
+pub(crate) const REDUCED_TRIP_UPDATE_TABLES: [&str; 4] = [
+    "trip_update_polls",
+    "trip_update_states",
+    "trip_update_stop_outcomes",
+    "trip_update_snapshots",
+];
 
 impl Table {
     pub(super) fn name(self) -> &'static str {
@@ -21,11 +33,138 @@ impl Table {
             Self::TripModifications => "trip_modifications",
             Self::Shapes => "shapes",
             Self::Stops => "stops",
+            Self::TripUpdatePolls => REDUCED_TRIP_UPDATE_TABLES[0],
+            Self::TripUpdateStates => REDUCED_TRIP_UPDATE_TABLES[1],
+            Self::TripUpdateStopOutcomes => REDUCED_TRIP_UPDATE_TABLES[2],
+            Self::TripUpdateSnapshots => REDUCED_TRIP_UPDATE_TABLES[3],
         }
+    }
+
+    /// Reduced tables carry their own columns instead of the per-row
+    /// observation envelope (`source_file`, `feed_url`, `entity_id`, ...).
+    fn reduced_fields(self) -> Option<Vec<Field>> {
+        use DataType::{Boolean, Int32, Int64, UInt32, UInt64, Utf8};
+        let time = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let trip = [
+            ("trip_id", Utf8, true),
+            ("route_id", Utf8, true),
+            ("direction_id", UInt32, true),
+            ("start_time", Utf8, true),
+            ("start_date", Utf8, true),
+            ("entity_id", Utf8, true),
+        ];
+        let stop = [("stop_sequence", UInt32, true), ("stop_id", Utf8, true)];
+        let columns: Vec<(&str, DataType, bool)> = match self {
+            Self::TripUpdatePolls => vec![
+                ("fetch_timestamp", time, false),
+                ("feed_timestamp", UInt64, true),
+                ("feed_version", Utf8, true),
+                ("incrementality", Int32, true),
+                ("entity_count", UInt32, false),
+                ("trip_update_count", UInt32, false),
+                ("stop_time_update_count", UInt32, false),
+                ("in_snapshots", Boolean, false),
+            ],
+            Self::TripUpdateStates => trip
+                .into_iter()
+                .chain([
+                    ("schedule_relationship", Int32, true),
+                    ("vehicle_id", Utf8, true),
+                    ("vehicle_label", Utf8, true),
+                    ("license_plate", Utf8, true),
+                    ("trip_delay", Int32, true),
+                    ("wheelchair_accessible", Int32, true),
+                    ("modified_trip_modifications_id", Utf8, true),
+                    ("modified_trip_affected_trip_id", Utf8, true),
+                    ("modified_trip_start_date", Utf8, true),
+                    ("modified_trip_start_time", Utf8, true),
+                    ("trip_properties_trip_id", Utf8, true),
+                    ("trip_properties_start_date", Utf8, true),
+                    ("trip_properties_start_time", Utf8, true),
+                    ("trip_properties_shape_id", Utf8, true),
+                    ("trip_properties_trip_headsign", Utf8, true),
+                    ("trip_properties_trip_short_name", Utf8, true),
+                    ("first_seen", time.clone(), false),
+                    ("last_seen", time, false),
+                    ("polls", UInt32, false),
+                    ("first_feed_timestamp", UInt64, true),
+                    ("last_trip_timestamp", UInt64, true),
+                    ("last_stop_time_update_count", UInt32, false),
+                ])
+                .collect(),
+            Self::TripUpdateStopOutcomes => trip
+                .into_iter()
+                .chain(stop)
+                .chain([
+                    ("first_seen", time.clone(), false),
+                    ("last_seen", time.clone(), false),
+                    ("polls", UInt32, false),
+                    ("prediction_revisions", UInt32, false),
+                    ("first_feed_timestamp", UInt64, true),
+                    ("last_feed_timestamp", UInt64, true),
+                    ("first_arrival_time", Int64, true),
+                    ("first_arrival_delay", Int32, true),
+                    ("first_departure_time", Int64, true),
+                    ("first_departure_delay", Int32, true),
+                    ("last_arrival_time", Int64, true),
+                    ("last_arrival_delay", Int32, true),
+                    ("last_arrival_uncertainty", Int32, true),
+                    ("last_departure_time", Int64, true),
+                    ("last_departure_delay", Int32, true),
+                    ("last_departure_uncertainty", Int32, true),
+                    ("last_stop_schedule_relationship", Int32, true),
+                    ("ever_skipped", Boolean, false),
+                    ("first_skipped_at", time, true),
+                    ("ever_no_data", Boolean, false),
+                    ("last_arrival_scheduled_time", Int64, true),
+                    ("last_departure_scheduled_time", Int64, true),
+                    ("last_departure_occupancy_status", Int32, true),
+                    ("last_assigned_stop_id", Utf8, true),
+                    ("last_stop_headsign", Utf8, true),
+                    ("last_pickup_type", Int32, true),
+                    ("last_drop_off_type", Int32, true),
+                ])
+                .collect(),
+            Self::TripUpdateSnapshots => [
+                ("fetch_timestamp", time, false),
+                ("feed_timestamp", UInt64, true),
+            ]
+            .into_iter()
+            .chain(trip)
+            .chain(stop)
+            .chain([
+                ("arrival_time", Int64, true),
+                ("arrival_delay", Int32, true),
+                ("arrival_uncertainty", Int32, true),
+                ("departure_time", Int64, true),
+                ("departure_delay", Int32, true),
+                ("departure_uncertainty", Int32, true),
+                ("stop_schedule_relationship", Int32, true),
+                ("arrival_scheduled_time", Int64, true),
+                ("departure_scheduled_time", Int64, true),
+                ("departure_occupancy_status", Int32, true),
+                ("assigned_stop_id", Utf8, true),
+                ("stop_headsign", Utf8, true),
+                ("pickup_type", Int32, true),
+                ("drop_off_type", Int32, true),
+            ])
+            .collect(),
+            _ => return None,
+        };
+        Some(
+            columns
+                .into_iter()
+                .map(|(name, ty, nullable)| Field::new(name, ty, nullable))
+                .collect(),
+        )
     }
 
     pub(super) fn schema(self) -> SchemaRef {
         use DataType::{Boolean, Float32, Float64, Int32, Int64, UInt32, UInt64, Utf8};
+
+        if let Some(fields) = self.reduced_fields() {
+            return Arc::new(Schema::new(fields));
+        }
 
         let payload: &[(&str, DataType)] = match self {
             Self::VehiclePositions => &[
@@ -148,6 +287,10 @@ impl Table {
                 ("modifications_json", Utf8),
             ],
             Self::Shapes => &[("shape_id", Utf8), ("encoded_polyline", Utf8)],
+            Self::TripUpdatePolls
+            | Self::TripUpdateStates
+            | Self::TripUpdateStopOutcomes
+            | Self::TripUpdateSnapshots => unreachable!("reduced tables have their own schema"),
             Self::Stops => &[
                 ("stop_id", Utf8),
                 ("stop_code_translations_json", Utf8),

@@ -704,3 +704,70 @@ async fn live_b2_publication() -> Result<()> {
     raw::durable_write(&report, &serde_json::to_vec_pretty(&evidence)?)?;
     Ok(())
 }
+
+#[test]
+fn reduced_trip_update_days_extend_coverage_without_counting_toward_totals() -> Result<()> {
+    let feed = compat::CompatFeed {
+        feed_id: "sample-trips".into(),
+        feed_name: "Trips".into(),
+        feed_type: "trip_updates".into(),
+        agency_id: AGENCY.into(),
+        agency_name: "Sample".into(),
+        system_id: None,
+        system_name: None,
+        url: "https://example.test/trips.pb".into(),
+        base64url: "aHR0cHM6Ly9leGFtcGxlLnRlc3QvdHJpcHMucGI".into(),
+        interval_seconds: 30,
+        schedule_url: None,
+    };
+    let file = |date: NaiveDate, table: &str, rows: u64| compat::CompatFile {
+        table: table.into(),
+        feed_id: feed.feed_id.clone(),
+        date,
+        path: format!("{table}/{date}.parquet"),
+        key: format!("generations/g/{table}/{date}"),
+        canonical_key: format!("compat/v1/{table}/{date}"),
+        bytes: rows * 10,
+        sha256: "0".repeat(64),
+        rows,
+    };
+    let manifest = |date: NaiveDate, files: Vec<compat::CompatFile>| CompatManifest {
+        schema_version: 1,
+        agency: AGENCY.into(),
+        date,
+        generation: "g".into(),
+        last_sequence: 1,
+        sources: Vec::new(),
+        feeds: vec![feed.clone()],
+        files,
+    };
+    let full = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+    let reduced = full.succ_opt().unwrap();
+    let mut entries = BTreeMap::new();
+    add_to_inventory(
+        &mut entries,
+        &manifest(full, vec![file(full, "trip_updates", 7)]),
+    )?;
+    add_to_inventory(
+        &mut entries,
+        &manifest(
+            reduced,
+            compat::REDUCED_TRIP_UPDATE_TABLES
+                .iter()
+                .map(|table| file(reduced, table, 100))
+                .collect(),
+        ),
+    )?;
+    // A day with no trip update files at all does not count.
+    add_to_inventory(
+        &mut entries,
+        &manifest(reduced.succ_opt().unwrap(), Vec::new()),
+    )?;
+    let rows: Vec<_> = entries.into_values().collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["date_min"], full.to_string());
+    assert_eq!(rows[0]["date_max"], reduced.to_string());
+    assert_eq!(rows[0]["total_records"], 7);
+    assert_eq!(rows[0]["total_bytes"], 70);
+    Ok(())
+}

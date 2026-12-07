@@ -184,7 +184,10 @@ LIMIT 5;
 ```
 
 For scale, MBTA's trip updates for that day are 71.8 million stop-level rows in
-a single 474 MB file.
+a single 474 MB file. From December 10, 2026, MBTA, CTA, Denver RTD and
+CTtransit publish [reduced trip updates](docs/reduced-trip-updates.md) instead:
+trip status runs, each stop's first and last prediction, and five-minute
+prediction snapshots, at 11 to 15 percent of the size.
 
 Each publisher's terms still apply to its data.
 [`config/public-archive.json`](config/public-archive.json) links each
@@ -349,7 +352,9 @@ The local `data/outbox/` directory uses exactly the same keys. Read through
 commits and manifests rather than bucket listings, because superseded or
 partially published generations can coexist with current ones. The
 compatible layer's six tables are `vehicle_positions`, `trip_updates`,
-`service_alerts`, `trip_modifications`, `shapes` and `stops`.
+`service_alerts`, `trip_modifications`, `shapes` and `stops`. Agencies with
+the `reduced_trip_updates` flag get four `trip_update_*` tables in place of
+`trip_updates`.
 
 ### Time
 
@@ -382,7 +387,7 @@ Validation checks expected counts, duplicate IDs and URLs, HTTPS use, header
 safety and URL shape.
 
 ```toml
-version = "2026-12-04.1"   # bump on every change; recorded on each capture
+version = "2026-12-07.1"   # bump on every change; recorded on each capture
 
 [expected]                 # validation fails unless the manifest matches
 agencies = 23
@@ -428,11 +433,24 @@ Feed options:
 | `query_from_env` | `{}` | Query parameter → environment variable name (HTTPS only; redirects disabled) |
 | `allow_insecure_http` | `false` | Allow plain HTTP for legacy publishers |
 
-Agency options are `id`, `name`, `enabled`, `canary`, and a `static_gtfs`
-table. The `static_gtfs` table takes `url`, `enabled`, `check_interval_seconds` (default
+Agency options are `id`, `name`, `enabled`, `canary`, a `features` table and
+a `static_gtfs` table. The `static_gtfs` table takes `url`, `enabled`, `check_interval_seconds` (default
 86400), `max_download_bytes` (default 128 MiB), `max_expanded_bytes` (default
 1 GiB), `headers`, `headers_from_env`, `redirect_origins`, and `backfill` (a
 list of pinned historical ZIPs, each with its URL, retrieval time and SHA-256).
+
+Feature flags go in a top-level `[features]` table, which applies to every
+agency, or in an agency's own `[agencies.features]` table, which replaces the
+top-level setting for that agency. There's one flag so far:
+
+```toml
+[agencies.features.reduced_trip_updates]
+enabled = true          # write four small tables instead of trip_updates
+since = "2026-12-10"    # first UTC fetch day to reduce; required when enabled
+```
+
+[Reduced trip updates](docs/reduced-trip-updates.md) covers what it keeps,
+how to roll it out and back, and how to query the result.
 
 Here's a feed that needs an API key. The key never appears in the manifest or
 the archive:
@@ -679,6 +697,7 @@ VP = vehicle positions, TU = trip updates.
 | [Runbooks](docs/runbooks.md) | Deploying, adding a publisher, diagnosing failures, restoring, and changing retention |
 | [Parquet schemas](docs/schemas.md) | Replay tables, manifests, generations, validation and reconstruction |
 | [Compatible archive](docs/compatibility.md) | The gtfsrt.io-compatible tables, bucket layout, publication and recovery |
+| [Reduced trip updates](docs/reduced-trip-updates.md) | The feature flag that replaces `trip_updates` with four smaller tables, their columns and example queries |
 | [Static GTFS](docs/static-gtfs.md) | Schedule versioning, historical imports and linkage reports |
 | [Daily reports](docs/daily-reports.md) | Quality and cost reports for each closed day |
 | [Local retention](docs/local-retention.md) | Local eviction rules and settings |

@@ -1,4 +1,4 @@
-version = "2026-12-04.1"
+version = "2026-12-07.1"
 profile = "canary"
 
 [expected]
@@ -15,10 +15,20 @@ max_concurrent_requests = 16
 max_requests_per_host = 4
 max_response_bytes = 16777216
 
+# App-wide feature flags. An agency's own [agencies.features] table overrides
+# them. See docs/reduced-trip-updates.md before changing reduced_trip_updates.
+[features.reduced_trip_updates]
+enabled = false
+
 [[agencies]]
 id = "mbta"
 name = "MBTA"
 canary = true
+
+# Replaces the full trip_updates table from this UTC fetch day on.
+[agencies.features.reduced_trip_updates]
+enabled = true
+since = "2026-12-10"
 
 [agencies.static_gtfs]
 url = "https://cdn.mbta.com/MBTA_GTFS.zip"
@@ -45,6 +55,11 @@ interval_seconds = 30
 id = "cttransit"
 name = "CTtransit"
 canary = false
+
+# Replaces the full trip_updates table from this UTC fetch day on.
+[agencies.features.reduced_trip_updates]
+enabled = true
+since = "2026-12-10"
 
 [agencies.static_gtfs]
 url = "https://www.cttransit.com/sites/default/files/gtfs/googlect_transit.zip"
@@ -146,6 +161,11 @@ interval_seconds = 30
 id = "rtd"
 name = "Denver RTD"
 canary = false
+
+# Replaces the full trip_updates table from this UTC fetch day on.
+[agencies.features.reduced_trip_updates]
+enabled = true
+since = "2026-12-10"
 
 [agencies.static_gtfs]
 url = "https://www.rtd-denver.com/files/gtfs/google_transit.zip"
@@ -613,6 +633,11 @@ interval_seconds = 30
 id = "cta"
 name = "Chicago Transit Authority"
 canary = true
+
+# Replaces the full trip_updates table from this UTC fetch day on.
+[agencies.features.reduced_trip_updates]
+enabled = true
+since = "2026-12-10"
 
 [agencies.static_gtfs]
 url = "https://www.transitchicago.com/downloads/sch_data/google_transit.zip"

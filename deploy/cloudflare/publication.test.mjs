@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {ROOT, agencyDays, enqueueWorkflows, inventoryRows, origin, publicationPolicy, publicCommit, scheduleReceipts, scheduleRows, stillApproved} from './publication.mjs';
+import {ROOT, REDUCED, agencyDays, enqueueWorkflows, inventoryRows, origin, publicationPolicy, publicCommit, scheduleReceipts, scheduleRows, stillApproved} from './publication.mjs';
 
 const date = '2026-11-25';
 const url = 'https://transit.example/public.pb';
@@ -77,6 +77,22 @@ test('additional realtime tables require an explicit entry for the originating f
     assert(!stillApproved(extra.path, policy));
     assert.throws(() => publicCommit({...commit, files: [extra]}, day, policy));
   }
+});
+
+test('reduced trip update tables are published together and only for trip update feeds', () => {
+  const reduced = {id: 'test', feeds: [{kind: 'trip_updates', url, additional_tables: ['trip_modifications', ...REDUCED]}]};
+  const expanded = publicationPolicy([reduced]);
+  for (const table of REDUCED) {
+    const extra = {...file, table, path: file.path.replace('vehicle_positions', table),
+      canonical_key: file.canonical_key.replace('vehicle_positions', table)};
+    assert.deepEqual(publicCommit({...commit, files: [extra]}, day, expanded).manifest.files, [extra]);
+    assert(stillApproved(extra.path, expanded));
+    assert(!stillApproved(extra.path, policy));
+  }
+  assert.throws(() => publicationPolicy([{id: 'test', feeds: [{kind: 'trip_updates', url, additional_tables: REDUCED.slice(1)}]}]),
+    /published together/);
+  assert.throws(() => publicationPolicy([{id: 'test', feeds: [{kind: 'vehicle_positions', url, additional_tables: REDUCED}]}]),
+    /Unsupported/);
 });
 
 test('origin rejects other hosts and keys outside the public namespace before making requests', async () => {

@@ -98,7 +98,7 @@ pub(super) fn project(
     Ok(())
 }
 
-fn enum_number<E: Enum>(value: Option<EnumOrUnknown<E>>) -> Option<i32> {
+pub(super) fn enum_number<E: Enum>(value: Option<EnumOrUnknown<E>>) -> Option<i32> {
     // The upstream proto2 parser moves unrecognized enum codes to unknown
     // fields; its HasField reads false. Original bytes retain them separately.
     value.and_then(|value| value.enum_value().ok().map(|_| value.value()))
@@ -188,7 +188,10 @@ fn vehicle_position(
     ])
 }
 
-fn trip_update(tu: &TripUpdate, mut emit: impl FnMut(&[Cell<'_>]) -> Result<()>) -> Result<()> {
+pub(super) fn trip_update(
+    tu: &TripUpdate,
+    mut emit: impl FnMut(&[Cell<'_>]) -> Result<()>,
+) -> Result<()> {
     let trip = tu.trip.as_ref();
     let [
         trip_id,

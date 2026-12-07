@@ -6,6 +6,7 @@
 //! and [semantics](https://github.com/JarvusInnovations/gtfs-realtime-archiver/blob/a634bbb5bc5048e090750599c2c624461474bc39/specs/behaviors/compaction.md).
 //! The lossless capture archive remains the source for original protobuf.
 
+mod reduced;
 mod rows;
 mod schema;
 #[cfg(test)]
@@ -26,9 +27,13 @@ use uuid::Uuid;
 
 use crate::archive::{DiskReserve, read_manifest_metadata, visit_parsed_snapshots};
 use crate::config::{AgencyConfig, Config, FeedConfig, FeedKind};
+use reduced::Reducer;
 use rows::{Row, project};
 use schema::Table;
 use writer::{Cell, Writer};
+
+pub(crate) use reduced::FORMAT_ID as REDUCED_TRIP_UPDATES_FORMAT;
+pub(crate) use schema::REDUCED_TRIP_UPDATE_TABLES;
 
 const ROOT: &str = "compat/v1";
 const SCHEMA_VERSION: u32 = 1;
@@ -127,6 +132,10 @@ impl CompatManifest {
 /// returned immutable paths after verifying completeness of its inputs.
 /// Serialize exports to a given directory with the archive maintenance lock;
 /// an export removes any staging directories left by an interrupted export.
+///
+/// When `config` enables reduced trip updates for the agency on `date`, each
+/// trip update feed gets the four reduced tables instead of `trip_updates`.
+/// Its other tables (trip modifications, shapes, stops) are unchanged.
 pub fn export_manifests(
     inputs: &[PathBuf],
     config: &Config,
@@ -192,13 +201,19 @@ fn export_with_reserve(
         .unwrap_or(0);
 
     // Unambiguous, deterministic fingerprint of the semantic inputs and format.
+    // Full exports keep their original fingerprint; reduced ones add their format.
+    let reduce = config.reduced_trip_updates(agency, date);
     let mut digest = Sha256::new();
     digest.update(FORMAT_ID);
+    if reduce {
+        digest.update(REDUCED_TRIP_UPDATES_FORMAT);
+    }
     digest.update(serde_json::to_vec(&(agency, date, &sources, &feeds))?);
     let generation = hex::encode(digest.finalize());
     let generation_key = format!("{ROOT}/generations/{generation}");
     let stage = Stage::new(out_dir)?;
     let mut writers = BTreeMap::<(Table, &str), Writer>::new();
+    let mut reducers = BTreeMap::<&str, Reducer>::new();
 
     for (input, source) in by_day.into_values() {
         let visited = visit_parsed_snapshots(input, |seq, capture, message| {
@@ -216,7 +231,26 @@ fn export_with_reserve(
                 format!("capture {seq} has unconfigured feed {}", capture.feed_id)
             })?;
             let source_file = source_file(feed, fetch);
+            let reduced = reduce && *kind == FeedKind::TripUpdates;
+            if reduced {
+                let reducer = match reducers.entry(feed.feed_id.as_str()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let path =
+                            stage
+                                .root
+                                .join(relative_path(Table::TripUpdateSnapshots, date, feed));
+                        entry.insert(Reducer::new(&path, reserve)?)
+                    }
+                };
+                reducer
+                    .push(fetch.timestamp_micros(), message)
+                    .with_context(|| format!("reduce trip updates from capture {seq}"))?;
+            }
             project(*kind, message, |table, row: Row<'_>| {
+                if reduced && table == Table::TripUpdates {
+                    return Ok(());
+                }
                 let writer = match writers.entry((table, feed.feed_id.as_str())) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
@@ -238,11 +272,26 @@ fn export_with_reserve(
         );
     }
 
-    let mut files = Vec::new();
+    let mut outputs = BTreeMap::new();
     for ((table, feed_id), writer) in writers {
         let rows = writer
             .close()
             .with_context(|| format!("finalize {} projection for feed {feed_id}", table.name()))?;
+        outputs.insert((table, feed_id), rows);
+    }
+    for (feed_id, reducer) in reducers {
+        let (_, feed) = feeds_by_id
+            .get(feed_id)
+            .context("reduced trip updates lost their configured feed")?;
+        let tables = reducer
+            .close(|table| stage.root.join(relative_path(table, date, feed)))
+            .with_context(|| format!("finalize reduced trip updates for feed {feed_id}"))?;
+        for (table, rows) in tables {
+            outputs.insert((table, feed_id), rows);
+        }
+    }
+    let mut files = Vec::new();
+    for ((table, feed_id), rows) in outputs {
         let (_, feed) = feeds_by_id
             .get(feed_id)
             .context("compatibility writer lost its configured feed")?;

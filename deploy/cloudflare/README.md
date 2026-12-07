@@ -49,6 +49,11 @@ unrelated rules. When migrating from the earlier four-rule policy, remove its
 `almanac_archive_commits` and `almanac_archive_realtime` rules as part of that
 same update; they would otherwise continue blocking the expanded policy. The rules are
 scoped to `data.transitalmanac.app` and only cover the public R2 namespace.
+Approving [reduced trip updates](../../docs/reduced-trip-updates.md#publish-the-tables)
+for a feed adds a check to the trip updates rule. The free plan's
+4,096-character limit leaves room for about 11 such feeds. Apply the rules and
+redeploy the sync before the first reduced day is exported, or the deployed
+sync rejects that day's commit.
 The independent `transitalmanac-r2-revoke` workflow removes generated objects
 for revoked feeds, schedules, and agencies every hour. It reports unexpected
 keys for review. For immediate revocation, run this workflow after updating the

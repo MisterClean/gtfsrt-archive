@@ -3,7 +3,7 @@ use super::{
     SCHEDULE_TABLES, StatusCode, day_partition, feed_partition, header, hex_digest, identifier,
     object_response, parse_range, read_error, read_object,
 };
-use crate::compat::{CompatManifest, base64url};
+use crate::compat::{CompatManifest, REDUCED_TRIP_UPDATE_TABLES, base64url};
 use crate::config::FeedKind;
 use anyhow::{Context, Result, ensure};
 use axum::response::IntoResponse;
@@ -110,12 +110,22 @@ impl PublicArchive {
                     },
                     "invalid public feed system"
                 );
+                // Trip update feeds may also publish trip modifications, shapes
+                // and the reduced trip update tables, each listed explicitly.
                 ensure!(
-                    feed.additional_tables
-                        .iter()
-                        .all(|table| feed.kind == FeedKind::TripUpdates
-                            && matches!(table.as_str(), "trip_modifications" | "shapes")),
+                    feed.additional_tables.iter().all(|table| {
+                        feed.kind == FeedKind::TripUpdates
+                            && (matches!(table.as_str(), "trip_modifications" | "shapes")
+                                || REDUCED_TRIP_UPDATE_TABLES.contains(&table.as_str()))
+                    }),
                     "unsupported additional public table"
+                );
+                let lists =
+                    |table: &&str| feed.additional_tables.iter().any(|listed| listed == table);
+                ensure!(
+                    REDUCED_TRIP_UPDATE_TABLES.iter().all(lists)
+                        || !REDUCED_TRIP_UPDATE_TABLES.iter().any(lists),
+                    "reduced trip update tables are published together"
                 );
                 let tables = feed.tables().map(str::to_owned).collect();
                 ensure!(

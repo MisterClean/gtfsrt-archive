@@ -477,3 +477,151 @@ fn fetch_day_preserves_cross_midnight_and_confirmed_repeats() -> Result<()> {
     assert!(column::<StringArray>(&catalog, "system_id").is_null(0));
     Ok(())
 }
+
+#[test]
+fn reduced_trip_updates_replace_the_full_table_from_their_start_date() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let manifest_text = r#"
+version = "test"
+[expected]
+agencies = 1
+vehicle_positions = 0
+trip_updates = 1
+alerts = 0
+[collector]
+user_agent = "archive-fixture"
+connect_timeout_seconds = 1
+request_timeout_seconds = 3
+max_concurrent_requests = 1
+max_requests_per_host = 1
+max_response_bytes = 1000000
+[[agencies]]
+id = "test"
+name = "Fixture Agency"
+enabled = false
+[agencies.static_gtfs]
+url = "https://example.org/schedule.zip"
+[[agencies.feeds]]
+id = "trips"
+kind = "trip_updates"
+url = "https://example.org/rt?FeedType=Trips"
+"#;
+    let day = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+    let with_flag = |since: NaiveDate| {
+        Config::from_toml(&manifest_text.replacen(
+            "[collector]",
+            &format!("[features.reduced_trip_updates]\nenabled = true\nsince = \"{since}\"\n\n[collector]"),
+            1,
+        ))
+    };
+    let full = Config::from_toml(manifest_text)?;
+    let later = with_flag(day.succ_opt().unwrap())?;
+    let reduced = with_flag(day)?;
+    assert!(!later.reduced_trip_updates("test", day) && reduced.reduced_trip_updates("test", day));
+
+    let midnight = day
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let body = fixture(vec![
+        FeedEntity {
+            id: Some("trip".into()),
+            trip_update: MessageField::some(TripUpdate {
+                trip: MessageField::some(TripDescriptor {
+                    trip_id: Some("T1".into()),
+                    ..Default::default()
+                }),
+                stop_time_update: vec![StopTimeUpdate {
+                    stop_sequence: Some(4),
+                    stop_id: Some("S4".into()),
+                    arrival: MessageField::some(StopTimeEvent {
+                        time: Some(1_796_774_500),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        FeedEntity {
+            id: Some("detour".into()),
+            trip_modifications: MessageField::some(TripModifications::default()),
+            ..Default::default()
+        },
+    ])
+    .write_to_bytes()?;
+    let mut journal = Journal::open(dir.path())?;
+    for (id, offset) in [("first", 150), ("second", 30_150)] {
+        let mut trips = capture(id, midnight + offset - 150, midnight + offset, &body);
+        trips.feed_id = "trips".into();
+        trips.entity_count = Some(2);
+        journal.commit(&trips, Some(&body))?;
+    }
+    let archive = dir.path().join("archive");
+    let mut inputs = compact_test_day(&journal, &archive, day)?;
+    inputs.extend(compact_test_day(
+        &journal,
+        &archive,
+        day.pred_opt().unwrap(),
+    )?);
+
+    let export = dir.path().join("exports");
+    let tables = |manifest: &CompatManifest| {
+        manifest
+            .files
+            .iter()
+            .map(|file| (file.table.clone(), file.rows))
+            .collect::<Vec<_>>()
+    };
+    let baseline = export_with_reserve(&inputs, &full, &export, day, "test", None)?;
+    assert_eq!(
+        tables(&baseline),
+        [
+            ("trip_updates".to_owned(), 2),
+            ("trip_modifications".to_owned(), 2)
+        ]
+    );
+    // A flag that starts later leaves this day's generation untouched.
+    assert_eq!(
+        export_with_reserve(&inputs, &later, &export, day, "test", None)?,
+        baseline
+    );
+
+    let manifest = export_with_reserve(&inputs, &reduced, &export, day, "test", None)?;
+    assert_ne!(manifest.generation, baseline.generation);
+    assert_eq!(
+        tables(&manifest),
+        [
+            ("trip_modifications".to_owned(), 2),
+            ("trip_update_polls".to_owned(), 2),
+            ("trip_update_states".to_owned(), 1),
+            ("trip_update_stop_outcomes".to_owned(), 1),
+            ("trip_update_snapshots".to_owned(), 1),
+        ]
+    );
+    for file in &manifest.files {
+        assert!(file.canonical_key.starts_with(&format!(
+            "compat/v1/{}/date=2026-12-09/base64url=",
+            file.table
+        )));
+        assert!(export.join(&file.path).is_file());
+    }
+    let outcomes = manifest
+        .files
+        .iter()
+        .find(|file| file.table == "trip_update_stop_outcomes")
+        .unwrap();
+    let batch = read(&export.join(&outcomes.path))?;
+    assert_eq!(column::<StringArray>(&batch, "trip_id").value(0), "T1");
+    assert_eq!(
+        column::<TimestampMicrosecondArray>(&batch, "last_seen").value(0),
+        (midnight + 30_150) * 1000
+    );
+    assert_eq!(
+        export_with_reserve(&inputs, &reduced, &export, day, "test", None)?,
+        manifest
+    );
+    Ok(())
+}

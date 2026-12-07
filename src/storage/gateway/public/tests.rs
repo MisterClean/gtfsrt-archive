@@ -145,6 +145,93 @@ fn published_policy_parses_and_rejects_credentials() -> Result<()> {
 }
 
 #[test]
+fn reduced_trip_update_tables_are_served_only_for_feeds_that_list_all_of_them() -> Result<()> {
+    let url = "https://agency.example/trips";
+    let policy = |tables: &str| {
+        format!(
+            r#"[{{"id":"example","provider":"Example","feeds":[
+                {{"id":"trips","kind":"trip_updates","url":"{url}","additional_tables":[{tables}]}},
+                {{"id":"position","kind":"vehicle_positions","url":"{URL}"}}]}}]"#
+        )
+    };
+    let all = REDUCED_TRIP_UPDATE_TABLES
+        .iter()
+        .map(|table| format!("\"{table}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let archive = PublicArchive::parse(policy(&all).as_bytes())?;
+    let path = |table: &str, feed: &str| {
+        format!(
+            "compat/v1/generations/{}/{table}/date=2026-12-09/base64url={feed}/data.parquet",
+            "a".repeat(64)
+        )
+    };
+    for table in REDUCED_TRIP_UPDATE_TABLES {
+        assert!(
+            archive.object(&path(table, &base64url(url))).is_some(),
+            "{table}"
+        );
+        assert!(
+            archive.object(&path(table, &base64url(URL))).is_none(),
+            "{table}"
+        );
+    }
+    assert!(
+        archive
+            .object(&path("trip_updates", &base64url(url)))
+            .is_some()
+    );
+    assert!(
+        archive
+            .object(&path("trip_update_other", &base64url(url)))
+            .is_none()
+    );
+
+    let plain = PublicArchive::parse(policy("").as_bytes())?;
+    assert!(
+        plain
+            .object(&path(REDUCED_TRIP_UPDATE_TABLES[0], &base64url(url)))
+            .is_none()
+    );
+    let partial = format!("\"{}\"", REDUCED_TRIP_UPDATE_TABLES[1]);
+    assert!(PublicArchive::parse(policy(&partial).as_bytes()).is_err());
+    Ok(())
+}
+
+#[test]
+fn agencies_with_reduced_trip_updates_publish_the_reduced_tables() -> Result<()> {
+    let config = crate::config::Config::from_toml(include_str!("../../../../config/feeds.toml"))?;
+    let policy: Vec<Agency> =
+        serde_json::from_slice(include_bytes!("../../../../config/public-archive.json"))?;
+    for agency in &config.agencies {
+        let flag = agency
+            .features
+            .reduced_trip_updates
+            .or(config.features.reduced_trip_updates);
+        let published = policy
+            .iter()
+            .find(|candidate| candidate.id == agency.id)
+            .context("missing agency")?;
+        for feed in published
+            .feeds
+            .iter()
+            .filter(|feed| feed.kind == FeedKind::TripUpdates)
+        {
+            let listed = REDUCED_TRIP_UPDATE_TABLES
+                .iter()
+                .all(|table| feed.additional_tables.iter().any(|listed| listed == table));
+            assert_eq!(
+                listed,
+                flag.is_some_and(|flag| flag.enabled),
+                "{} must publish the reduced tables exactly when it produces them",
+                feed.id
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn schedule_only_agencies_expose_tables_without_realtime_partitions() -> Result<()> {
     let policy = br#"[{"id":"example","provider":"Example","schedule_url":"https://example.com/gtfs.zip","feeds":[]}]"#;
     let archive = PublicArchive::parse(policy)?;

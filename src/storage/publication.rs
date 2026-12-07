@@ -329,11 +329,20 @@ pub async fn prepare_compatibility_before(
             .into_iter()
             .filter_map(|day| sources.get(&(agency.clone(), day)))
             .collect();
-        let signature = sha256(&serde_json::to_vec(&(
-            &configuration,
-            date,
-            inputs.iter().map(|input| &input.hash).collect::<Vec<_>>(),
-        ))?);
+        let hashes: Vec<_> = inputs.iter().map(|input| &input.hash).collect();
+        // Reduced days add their format so that turning the flag on or off, or
+        // moving its start date, re-exports exactly the affected days. Full days
+        // keep their original signature and are not exported again.
+        let signature = if config.reduced_trip_updates(&agency, date) {
+            sha256(&serde_json::to_vec(&(
+                &configuration,
+                date,
+                hashes,
+                compat::REDUCED_TRIP_UPDATES_FORMAT,
+            ))?)
+        } else {
+            sha256(&serde_json::to_vec(&(&configuration, date, hashes))?)
+        };
         let state_key = format!("{JOB_PREFIX}{agency}:{date}");
         if let Some(value) = journal.get_state(&state_key)? {
             let job: ExportJob = serde_json::from_str(&value)?;
@@ -439,14 +448,24 @@ fn add_to_inventory(
     manifest: &CompatManifest,
 ) -> Result<()> {
     for feed in &manifest.feeds {
+        // A day counts toward a feed's date range when it has the feed's own
+        // table or, for trip updates, the reduced tables that replace it. The
+        // totals keep counting only the feed's own table, which the public
+        // mirror verifies file by file.
+        let covered = manifest.files.iter().any(|file| {
+            file.feed_id == feed.feed_id
+                && (file.table == feed.feed_type
+                    || (feed.feed_type == "trip_updates"
+                        && compat::REDUCED_TRIP_UPDATE_TABLES.contains(&file.table.as_str())))
+        });
+        if !covered {
+            continue;
+        }
         let files: Vec<_> = manifest
             .files
             .iter()
             .filter(|file| file.feed_id == feed.feed_id && file.table == feed.feed_type)
             .collect();
-        if files.is_empty() {
-            continue;
-        }
         let entry = entries.entry(feed.url.clone()).or_insert_with(|| {
             serde_json::json!({
                 "url": feed.url, "base64url": feed.base64url,

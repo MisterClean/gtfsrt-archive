@@ -43,6 +43,13 @@ updates and preserve a base row when no stop updates exist; alert rows expand
 informed entities and retain a base row when none exist. Auxiliary structures
 use the upstream JSON-string fields.
 
+An agency with the `reduced_trip_updates` flag gets four smaller tables in
+place of `trip_updates` from the flag's start date: `trip_update_polls`,
+`trip_update_states`, `trip_update_stop_outcomes` and
+`trip_update_snapshots`. They aren't part of the upstream contract. See
+[reduced trip updates](reduced-trip-updates.md) for the flag, the columns and
+example queries.
+
 Repeated successful snapshots remain repeated rows. Compression and dictionary
 encoding reduce physical bytes; they do not erase observation times. Failed and
 valid empty polls remain in the lossless `captures` ledger. Exact payload bytes,
@@ -79,6 +86,9 @@ a mixed generation. For a consistent query, read the agency/day commit and use
 its immutable `files[].path` values. Interrupted publication retries safely.
 Superseded canonical aliases may receive delete markers when a newer projection
 has no corresponding table; immutable generations and raw history are retained.
+Changing the `reduced_trip_updates` flag re-exports exactly the days whose
+format it changes, which is how a day switches between `trip_updates` and the
+reduced tables.
 
 Compatible output and restored source staging respect the 15% volume reserve.
 Uploads above 8 MiB use bounded multipart chunks. A compatible file is limited

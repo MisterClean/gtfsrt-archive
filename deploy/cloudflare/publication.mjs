@@ -9,6 +9,10 @@ const PARTITION = /^[A-Za-z0-9_-]{1,2048}$/;
 const TABLES = {vehicle_positions: 'vehicle_positions', trip_updates: 'trip_updates', alerts: 'service_alerts'};
 const REQUIRED = ['agency', 'routes', 'stops', 'trips', 'stop_times'];
 const OPTIONAL = ['shapes', 'calendar', 'calendar_dates'];
+// Reduced trip updates replace the per-poll trip_updates table for a feed-day.
+// A trip update feed publishes all four or none of them.
+const REDUCED = ['trip_update_polls', 'trip_update_states', 'trip_update_stop_outcomes', 'trip_update_snapshots'];
+const ADDITIONAL = ['trip_modifications', 'shapes', ...REDUCED];
 const METADATA_CACHE = 'public, max-age=60, s-maxage=300, no-transform';
 const DATA_CACHE = 'public, max-age=600, s-maxage=3600, no-transform';
 
@@ -37,8 +41,11 @@ export function publicationPolicy(rows) {
       if (!Object.hasOwn(TABLES, feed.kind) || !PARTITION.test(key) || feeds.has(key)) throw new Error('Invalid publication feed');
       const additional = feed.additional_tables ?? [];
       if (!Array.isArray(additional) || !additional.every(table =>
-        feed.kind === 'trip_updates' && ['trip_modifications', 'shapes'].includes(table))) {
+        feed.kind === 'trip_updates' && ADDITIONAL.includes(table))) {
         throw new Error('Unsupported additional public table');
+      }
+      if (additional.some(table => REDUCED.includes(table)) && !REDUCED.every(table => additional.includes(table))) {
+        throw new Error('Reduced trip update tables are published together');
       }
       feeds.set(key, {agency: agency.id, table: TABLES[feed.kind], additional, url: feed.url});
     }
@@ -212,4 +219,4 @@ async function sourceJson(key, optional = false) {
 }
 
 
-export {ROOT, REQUIRED, OPTIONAL, METADATA_CACHE, DATA_CACHE, inventoryRows, scheduleRows, agencyDays, stillApproved, origin, sourceJson, objectSize};
+export {ROOT, REQUIRED, OPTIONAL, REDUCED, METADATA_CACHE, DATA_CACHE, inventoryRows, scheduleRows, agencyDays, stillApproved, origin, sourceJson, objectSize};

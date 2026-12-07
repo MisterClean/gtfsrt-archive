@@ -88,8 +88,10 @@ public terms links where available. New or changed feed endpoints require an
 explicit policy entry before publication. CTA publishes combined bus and rail
 vehicle positions, trip updates, and service alerts alongside its schedules.
 The CTA day manifest also lists trip modifications and realtime shapes when
-the trip-update feed supplies them. Inventory totals count the primary table
-for each feed.
+the trip-update feed supplies them. Feeds with
+[reduced trip updates](reduced-trip-updates.md) list the four reduced tables
+in `additional_tables`, all four or none. Inventory totals count the primary
+table for each feed.
 Its public feed identifiers omit the API key used for collection.
 The owner confirmed on 2026-12-02
 that direct permissions cover all configured agencies, including anonymous

@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use reqwest::header::{
     AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH,
     PROXY_AUTHORIZATION, RANGE,
@@ -27,7 +27,55 @@ pub struct Config {
     pub profile: Profile,
     pub expected: ExpectedCounts,
     pub collector: CollectorConfig,
+    /// App-wide feature flags. An agency's own `features` entry replaces these.
+    #[serde(default)]
+    pub features: Features,
     pub agencies: Vec<AgencyConfig>,
+}
+
+/// Optional archive behaviour, set app-wide or per agency.
+///
+/// A flag set on an agency replaces the app-wide value of that flag for that
+/// agency, including turning it off. Unset flags fall back to the app-wide value.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Features {
+    /// Publish compact trip update tables instead of one row per stop per poll.
+    /// See `docs/reduced-trip-updates.md`.
+    pub reduced_trip_updates: Option<ReducedTripUpdates>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReducedTripUpdates {
+    pub enabled: bool,
+    /// First UTC fetch day written in reduced form. Earlier days keep the full
+    /// `trip_updates` table, so turning the flag on never rewrites history
+    /// unless this date is moved back. Required when the flag is enabled.
+    pub since: Option<NaiveDate>,
+}
+
+impl ReducedTripUpdates {
+    fn applies_to(self, date: NaiveDate) -> bool {
+        self.enabled && self.since.is_some_and(|since| date >= since)
+    }
+
+    fn validate(self) -> Result<()> {
+        ensure!(
+            !self.enabled || self.since.is_some(),
+            "reduced_trip_updates needs a `since` date (the first UTC fetch day to reduce) when enabled"
+        );
+        Ok(())
+    }
+}
+
+impl Features {
+    fn validate(self) -> Result<()> {
+        if let Some(flag) = self.reduced_trip_updates {
+            flag.validate()?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -67,6 +115,9 @@ pub struct AgencyConfig {
     pub enabled: bool,
     #[serde(default)]
     pub canary: bool,
+    /// Agency overrides for the app-wide feature flags.
+    #[serde(default)]
+    pub features: Features,
     pub static_gtfs: StaticConfig,
     pub feeds: Vec<FeedConfig>,
 }
@@ -160,12 +211,24 @@ impl Config {
         })
     }
 
+    /// Whether `agency`'s trip update feeds are exported in reduced form for
+    /// the UTC fetch day `date`. The agency's flag wins over the app-wide flag.
+    pub fn reduced_trip_updates(&self, agency: &str, date: NaiveDate) -> bool {
+        self.agencies
+            .iter()
+            .find(|config| config.id == agency)
+            .and_then(|config| config.features.reduced_trip_updates)
+            .or(self.features.reduced_trip_updates)
+            .is_some_and(|flag| flag.applies_to(date))
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.version.trim().is_empty(),
             "configuration version must be set"
         );
         self.collector.validate()?;
+        self.features.validate().context("app-wide features")?;
         let mut counts = ExpectedCounts::default();
         let mut agency_ids = HashSet::new();
         let mut feed_ids = HashSet::new();
@@ -191,6 +254,10 @@ impl Config {
                 .static_gtfs
                 .validate()
                 .with_context(|| format!("static GTFS for {}", agency.id))?;
+            agency
+                .features
+                .validate()
+                .with_context(|| format!("features for {}", agency.id))?;
             counts.agencies += 1;
             for feed in &agency.feeds {
                 validate_id(&feed.id)?;
@@ -643,6 +710,95 @@ mod tests {
             format!("{:#}", Config::from_toml(&duplicate).unwrap_err())
                 .contains("duplicate query parameter key")
         );
+    }
+
+    #[test]
+    fn reduced_trip_updates_resolve_by_agency_then_app_and_start_on_their_date() {
+        let day = |text: &str| NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap();
+        let mut config = Config::from_toml(MANIFEST).unwrap();
+        for agency in &mut config.agencies {
+            agency.features = Features::default();
+        }
+        config.features = Features::default();
+        assert!(!config.reduced_trip_updates("mbta", day("2030-01-01")));
+
+        config.features.reduced_trip_updates = Some(ReducedTripUpdates {
+            enabled: true,
+            since: Some(day("2026-12-09")),
+        });
+        assert!(!config.reduced_trip_updates("mbta", day("2026-12-08")));
+        assert!(config.reduced_trip_updates("mbta", day("2026-12-09")));
+        assert!(config.reduced_trip_updates("ripta", day("2026-12-10")));
+
+        let agency = config
+            .agencies
+            .iter_mut()
+            .find(|agency| agency.id == "ripta")
+            .unwrap();
+        agency.features.reduced_trip_updates = Some(ReducedTripUpdates {
+            enabled: false,
+            since: None,
+        });
+        assert!(!config.reduced_trip_updates("ripta", day("2026-12-10")));
+        assert!(config.reduced_trip_updates("mbta", day("2026-12-10")));
+
+        config.features = Features::default();
+        let agency = config
+            .agencies
+            .iter_mut()
+            .find(|agency| agency.id == "ripta")
+            .unwrap();
+        agency.features.reduced_trip_updates = Some(ReducedTripUpdates {
+            enabled: true,
+            since: Some(day("2026-12-01")),
+        });
+        assert!(config.reduced_trip_updates("ripta", day("2026-12-01")));
+        assert!(!config.reduced_trip_updates("mbta", day("2026-12-10")));
+    }
+
+    #[test]
+    fn enabled_reduced_trip_updates_need_a_start_date() {
+        // Start from the checked-in manifest without its own flag tables.
+        let mut manifest = String::new();
+        let mut in_features = false;
+        for line in MANIFEST.lines() {
+            if line.starts_with('[') {
+                in_features =
+                    line.starts_with("[features.") || line.starts_with("[agencies.features.");
+            }
+            if !in_features {
+                manifest.push_str(line);
+                manifest.push('\n');
+            }
+        }
+        assert!(Config::from_toml(&manifest).is_ok());
+        let app = manifest.replacen(
+            "[collector]",
+            "[features.reduced_trip_updates]\nenabled = true\n\n[collector]",
+            1,
+        );
+        assert!(
+            format!("{:#}", Config::from_toml(&app).unwrap_err()).contains("needs a `since` date")
+        );
+        let agency = manifest.replacen(
+            "canary = true\n",
+            "canary = true\n\n[agencies.features.reduced_trip_updates]\nenabled = true\n",
+            1,
+        );
+        let error = format!("{:#}", Config::from_toml(&agency).unwrap_err());
+        assert!(error.contains("features for mbta") && error.contains("needs a `since` date"));
+        let disabled = manifest.replacen(
+            "[collector]",
+            "[features.reduced_trip_updates]\nenabled = false\n\n[collector]",
+            1,
+        );
+        assert!(Config::from_toml(&disabled).is_ok());
+        let unknown = manifest.replacen(
+            "[collector]",
+            "[features.reduced_trip_updates]\nenabled = false\nsnapshot_minutes = 5\n\n[collector]",
+            1,
+        );
+        assert!(Config::from_toml(&unknown).is_err());
     }
 
     #[test]

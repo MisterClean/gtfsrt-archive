@@ -23,7 +23,9 @@ New generations declare `"layout": "replay_only"` and contain the two exact-repl
 tables below. A manifest without `layout` uses the original full schema, which
 includes the extra entity and analytical tables. Existing full generations remain
 readable. For observation-level analysis on newer dates, use the
-[compatible projections](compatibility.md).
+[compatible projections](compatibility.md). Agencies with the flag on get
+[reduced trip updates](reduced-trip-updates.md) in place of `trip_updates`;
+the replay tables keep every trip update response either way.
 
 ## Capture identity and time
 

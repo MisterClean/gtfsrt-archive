@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {edgeRules, generationFeedOffset} from './edge-policy.mjs';
-import {inventoryRows, publicationPolicy, stillApproved} from './publication.mjs';
+import {REDUCED, inventoryRows, publicationPolicy, stillApproved} from './publication.mjs';
 
 const config = JSON.parse(readFileSync(new URL('../../config/public-archive.json', import.meta.url), 'utf8'));
 
@@ -43,4 +43,27 @@ test('a schedule-only source publishes schedule tables without authorizing realt
   assert(!rules.find(rule => rule.ref === 'almanac_archive_root').expression.includes('agency=schedule-only'));
   assert.deepEqual(inventoryRows([], policy), []);
   assert.equal(stillApproved('compat/v1/commits/agency=schedule-only/date=2026-10-05/manifest.json', policy), false);
+});
+
+test('reduced trip update tables share one root wildcard limited to their names and approved feeds', () => {
+  const policy = publicationPolicy(config);
+  const rules = edgeRules(config);
+  const root = rules.find(rule => rule.ref === 'almanac_archive_root');
+  const trips = rules.find(rule => rule.ref === 'almanac_archive_trip_updates');
+  const reduced = [...policy.feeds].filter(([, feed]) => feed.additional.includes(REDUCED[0]));
+  assert(reduced.length > 0, 'the checked-in policy publishes reduced trip updates');
+  assert(root.expression.includes('/generations/*/trip_update_*/date=*/base64url=*/data.parquet'));
+  for (const table of REDUCED) {
+    assert(!root.expression.includes(`/${table}/`), `${table} is listed per feed in the root rule`);
+    assert(trips.expression.includes(`/generations/*/${table}/date=*/base64url=*/data.parquet`));
+  }
+  for (const [key, feed] of policy.feeds) {
+    const listed = trips.expression.includes(`ends_with(http.request.uri.path, "/base64url=${key}/data.parquet")`);
+    assert.equal(listed, reduced.some(([candidate]) => candidate === key), `${feed.agency} ${feed.table}`);
+  }
+
+  const withoutReduced = config.map(agency => ({...agency, feeds: agency.feeds.map(feed =>
+    ({...feed, additional_tables: (feed.additional_tables ?? []).filter(table => !REDUCED.includes(table))}))}));
+  const plain = edgeRules(withoutReduced);
+  assert(!plain.some(rule => rule.expression.includes('trip_update_')));
 });

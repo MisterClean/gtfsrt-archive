@@ -101,7 +101,14 @@
         "id": "cta-tu",
         "url": "https://transitdata.transitchicago.com/GtfsRealtime/TripUpdates.pb",
         "kind": "trip_updates",
-        "additional_tables": ["trip_modifications", "shapes"]
+        "additional_tables": [
+          "trip_modifications",
+          "shapes",
+          "trip_update_polls",
+          "trip_update_states",
+          "trip_update_stop_outcomes",
+          "trip_update_snapshots"
+        ]
       },
       {
         "id": "cta-alerts",
@@ -124,7 +131,13 @@
       {
         "id": "cttransit-tu",
         "url": "https://cttprdtmgtfs.ctttrpcloud.com/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb",
-        "kind": "trip_updates"
+        "kind": "trip_updates",
+        "additional_tables": [
+          "trip_update_polls",
+          "trip_update_states",
+          "trip_update_stop_outcomes",
+          "trip_update_snapshots"
+        ]
       },
       {
         "id": "cttransit-alerts",
@@ -262,7 +275,13 @@
       {
         "id": "mbta-tu",
         "url": "https://cdn.mbta.com/realtime/TripUpdates.pb",
-        "kind": "trip_updates"
+        "kind": "trip_updates",
+        "additional_tables": [
+          "trip_update_polls",
+          "trip_update_states",
+          "trip_update_stop_outcomes",
+          "trip_update_snapshots"
+        ]
       },
       {
         "id": "mbta-alerts",
@@ -381,7 +400,13 @@
       {
         "id": "rtd-tu",
         "url": "https://open-data.rtd-denver.com/files/gtfs-rt/rtd/TripUpdate.pb",
-        "kind": "trip_updates"
+        "kind": "trip_updates",
+        "additional_tables": [
+          "trip_update_polls",
+          "trip_update_states",
+          "trip_update_stop_outcomes",
+          "trip_update_snapshots"
+        ]
       },
       {
         "id": "rtd-alerts",
