@@ -3,7 +3,7 @@
 use super::{UploadDestination, publication::replace_bytes, upload_verified};
 use crate::{
     compat::base64url,
-    config::validate_id,
+    config::{Config, validate_id},
     model::sha256,
     static_gtfs::{ImportReceipt, open_gtfs_zip},
 };
@@ -204,7 +204,7 @@ struct ArchiveKeys {
     import_receipts: BTreeMap<ObjectPath, Vec<ObjectPath>>,
 }
 
-async fn archive_keys(store: &dyn ObjectStore) -> Result<ArchiveKeys> {
+async fn archive_keys(store: &dyn ObjectStore, config: Option<&Config>) -> Result<ArchiveKeys> {
     let prefix = ObjectPath::from("static");
     let agencies = store.list_with_delimiter(Some(&prefix)).await?;
     let mut keys = ArchiveKeys::default();
@@ -212,7 +212,9 @@ async fn archive_keys(store: &dyn ObjectStore) -> Result<ArchiveKeys> {
         let Some(id) = agency.as_ref().strip_prefix("static/") else {
             continue;
         };
-        if validate_id(id).is_err() {
+        if validate_id(id).is_err()
+            || config.is_some_and(|config| !config.agencies.iter().any(|agency| agency.id == id))
+        {
             continue;
         }
         let versions = agency.join("versions");
@@ -581,6 +583,25 @@ pub async fn publish_compatible_schedules(
     source: &UploadDestination,
     destination: &UploadDestination,
 ) -> Result<SchedulePublication> {
+    publish_schedules(staging, source, destination, None).await
+}
+
+/// Refresh the service catalog using only schedule sources in the feed manifest.
+pub async fn publish_configured_schedules(
+    staging: &Path,
+    source: &UploadDestination,
+    destination: &UploadDestination,
+    config: &Config,
+) -> Result<SchedulePublication> {
+    publish_schedules(staging, source, destination, Some(config)).await
+}
+
+async fn publish_schedules(
+    staging: &Path,
+    source: &UploadDestination,
+    destination: &UploadDestination,
+    config: Option<&Config>,
+) -> Result<SchedulePublication> {
     fs::create_dir_all(staging)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -591,7 +612,7 @@ pub async fn publish_compatible_schedules(
     FileExt::try_lock_exclusive(&lock)
         .context("another schedule publisher holds this staging directory")?;
 
-    let keys = archive_keys(source.store.as_ref()).await?;
+    let keys = archive_keys(source.store.as_ref(), config).await?;
     let previous = read_json::<Vec<ScheduleCatalog>>(
         destination.store.as_ref(),
         &ObjectPath::from(CATALOG_KEY),
@@ -600,6 +621,14 @@ pub async fn publish_compatible_schedules(
     .unwrap_or_default();
     let mut catalogs: BTreeMap<_, BTreeMap<_, _>> = previous
         .into_iter()
+        .filter(|catalog| {
+            config.is_none_or(|config| {
+                config
+                    .agencies
+                    .iter()
+                    .any(|agency| agency.static_gtfs.url == catalog.schedule_url)
+            })
+        })
         .map(|catalog| {
             (
                 catalog.schedule_url,

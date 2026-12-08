@@ -306,10 +306,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Commands::CompatibleSchedules => {
             let destination = storage::require_store()?;
             let source = storage::static_read_destination()?;
-            let summary = storage::publish_compatible_schedules(
+            let summary = storage::publish_configured_schedules(
                 &cli.data_dir,
                 source.as_deref().unwrap_or(&destination),
                 &destination,
+                &load_config(&cli)?,
             )
             .await?;
             println!("{}", serde_json::to_string(&summary)?);
@@ -614,7 +615,7 @@ async fn worker(
                             Err(error) => tracing::error!(error=%format!("{error:#}"), "compatible publication failed; source cleanup remains gated"),
                         }
                         if schedule_refresh_due.is_some_and(|due| Instant::now() >= due) {
-                            if let Err(error) = refresh_worker_schedules(&data, store).await {
+                            if let Err(error) = refresh_worker_schedules(&data, store, &config).await {
                                 tracing::error!(error=%format!("{error:#}"), "compatible schedule refresh failed");
                             }
                             schedule_refresh_due = Some(Instant::now() + SCHEDULE_REFRESH_INTERVAL);
@@ -666,12 +667,16 @@ async fn worker(
     Ok(())
 }
 
-async fn refresh_worker_schedules(data: &Path, store: &storage::UploadDestination) -> Result<()> {
+async fn refresh_worker_schedules(
+    data: &Path,
+    store: &storage::UploadDestination,
+    config: &Config,
+) -> Result<()> {
     if !maintenance_has_space(data)? {
         tracing::warn!("disk pressure: compatible schedule refresh deferred");
         return Ok(());
     }
-    let summary = storage::publish_compatible_schedules(data, store, store).await?;
+    let summary = storage::publish_configured_schedules(data, store, store, config).await?;
     tracing::info!(
         checked_versions = summary.checked_versions,
         published_versions = summary.published_versions,

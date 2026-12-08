@@ -7,13 +7,10 @@ static downloads run at once, independent of realtime polling. Use
 `gtfsrt-archive static` to request a check outside the schedule. Pittsburgh's bus
 and rail feeds share the Pittsburgh Regional Transit schedule.
 
-Chicago Transit Authority (`cta`) uses one schedule for its bus and rail
-realtime feeds. The schedule is available without a realtime API key.
-The worker imports the pinned September 16 and November 11, 2026 CTA snapshots
-from Mobility Database before checking the publisher. Each historical entry
-in `static_gtfs.backfill` specifies an immutable HTTPS URL, its original
-retrieval time, and the expected ZIP SHA-256. Failed imports retry on later
-checks. A durable import record prevents repeat downloads.
+The worker imports any pinned historical snapshots before checking the
+publisher. Each entry in `static_gtfs.backfill` specifies an immutable HTTPS
+URL, its original retrieval time, and the expected ZIP SHA-256. Failed imports
+retry on later checks. A durable import record prevents repeat downloads.
 
 Static downloads use ETag and Last-Modified validators from the last valid
 version of the configured source. A successful 304 is linked to that
@@ -45,13 +42,12 @@ They can include dates on which a particular trip has no service.
 
 ## Import an archived schedule
 
-Use a local ZIP from an immutable archive, such as
-[Mobility Database's CTA history](https://mobilitydatabase.org/feeds/gtfs/mdb-389).
+Use a local ZIP from an immutable archive.
 Supply the archive's retrieval timestamp in UTC and the SHA-256 of the ZIP
 when available. The service calendar dates come from the ZIP.
 
 ```sh
-gtfsrt-archive static-import --agency cta \
+gtfsrt-archive static-import --agency "$agency_id" \
   --source-url "$archive_url" --retrieved-at "$retrieved_at" \
   --sha256 "$zip_sha256" "$zip_path"
 ```

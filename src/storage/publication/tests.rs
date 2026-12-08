@@ -260,7 +260,7 @@ async fn requires_verified_immutable_receipts_then_publishes_query_files_idempot
         assert!(fixture.publish().await.is_err());
         fixture.assert_missing(&file.canonical_key).await?;
         fixture.assert_missing(&commit_key).await?;
-        fixture.assert_missing("compat/v1/inventory.json").await?;
+        assert!(fixture.inventory().await?.is_empty());
     }
     fixture.journal.set_state(&receipt_key, &original)?;
 
@@ -396,12 +396,18 @@ async fn replacement_inventory_preserves_commit_order_and_counts_each_day_once()
 
     first.feeds[0].agency_name = "Earliest name".into();
     first.files[0].rows = 20;
-    let rows = inventory_with_commit(fixture.data(), &key, &serde_json::to_string(&first)?)?;
+    let rows = read_inventory(
+        fixture.data(),
+        &fixture.config,
+        Some((&key, &serde_json::to_string(&first)?)),
+    )?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["agency_name"], "Earliest name");
     assert_eq!(rows[0]["date_min"], first.date.to_string());
     assert_eq!(rows[0]["date_max"], later.date.to_string());
     assert_eq!(rows[0]["total_records"], 30);
+    fixture.config.agencies.clear();
+    assert!(read_inventory(fixture.data(), &fixture.config, None)?.is_empty());
     Ok(())
 }
 

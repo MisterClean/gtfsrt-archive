@@ -85,12 +85,9 @@ only bucket-scoped read access to `compat/v1/`.
 
 The policy names the exact realtime feed URLs, schedule URLs, providers, and
 public terms links where available. New or changed feed endpoints require an
-explicit policy entry before publication. CTA publishes combined bus and rail
-vehicle positions, trip updates, and service alerts alongside its schedules.
-The CTA day manifest also lists trip modifications and realtime shapes when
-the trip-update feed supplies them. Inventory totals count the primary table
-for each feed.
-Its public feed identifiers omit the API key used for collection.
+explicit policy entry before publication. An approved trip-update feed can also
+publish trip modifications and realtime shapes. Inventory totals count the
+primary table for each feed. Public feed identifiers omit collection API keys.
 The owner confirmed on 2026-12-02
 that direct permissions cover all configured agencies, including anonymous
 downloads of Pittsburgh data. A missing public terms link does not imply that

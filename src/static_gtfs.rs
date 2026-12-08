@@ -1031,7 +1031,7 @@ mod tests {
             let data = tempfile::tempdir()?;
             let mut config = Config::from_toml(include_str!("../config/feeds.toml"))?;
             for agency in &mut config.agencies {
-                agency.enabled = agency.id == "cta";
+                agency.enabled = agency.id == "mbta";
                 if agency.enabled {
                     agency.static_gtfs.url = format!("http://{address}/live");
                     agency.static_gtfs.backfill = vec![crate::config::StaticBackfill {
@@ -1053,7 +1053,7 @@ mod tests {
                 )
                 .await
             };
-            let versions = data.path().join("outbox/static/cta/versions");
+            let versions = data.path().join("outbox/static/mbta/versions");
             fetch().await?;
             assert!(versions.join(&live_hash).join("feed.zip").is_file());
             assert!(!versions.join(&historical_hash).exists());
@@ -1165,7 +1165,7 @@ mod tests {
         let invalid = import_static(
             &config,
             data.path(),
-            "cta",
+            "mbta",
             url,
             retrieved_at,
             &zip,
@@ -1182,7 +1182,7 @@ mod tests {
         let imported = import_static(
             &config,
             data.path(),
-            "cta",
+            "mbta",
             url,
             retrieved_at,
             &zip,
@@ -1190,22 +1190,19 @@ mod tests {
         )?;
         assert!(imported.archived);
         let outbox = data.path().join("outbox");
-        let directory = outbox.join(format!("static/cta/versions/{hash}"));
+        let directory = outbox.join(format!("static/mbta/versions/{hash}"));
         assert_eq!(fs::read(directory.join("feed.zip"))?, payload);
         let version: serde_json::Value =
             serde_json::from_reader(File::open(directory.join("metadata.json"))?)?;
         assert_eq!(version["retrieved_at"], serde_json::to_value(retrieved_at)?);
-        assert_eq!(
-            version["source_url"],
-            "https://www.transitchicago.com/downloads/sch_data/google_transit.zip"
-        );
+        assert_eq!(version["source_url"], "https://cdn.mbta.com/MBTA_GTFS.zip");
         let path = outbox.join(&imported.receipt_key);
         let receipt = fs::read(&path)?;
-        let again = import_static(&config, data.path(), "cta", url, retrieved_at, &zip, None)?;
+        let again = import_static(&config, data.path(), "mbta", url, retrieved_at, &zip, None)?;
         assert!(!again.archived);
         assert_eq!(again.receipt_key, imported.receipt_key);
         assert_eq!(fs::read(path)?, receipt);
-        assert!(!data.path().join("static-state/cta/current.json").exists());
+        assert!(!data.path().join("static-state/mbta/current.json").exists());
         Ok(())
     }
 

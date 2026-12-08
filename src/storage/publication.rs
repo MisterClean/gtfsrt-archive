@@ -312,6 +312,13 @@ pub async fn prepare_compatibility_before(
     let sources = latest_sources(data)?;
     let mut targets = BTreeSet::new();
     for (agency, date) in sources.keys() {
+        if !config
+            .agencies
+            .iter()
+            .any(|configured| configured.id == *agency)
+        {
+            continue;
+        }
         if *date < compact_before {
             targets.insert((agency.clone(), *date));
         }
@@ -486,21 +493,34 @@ fn add_to_inventory(
     Ok(())
 }
 
-fn inventory_with_commit(data: &Path, key: &str, value: &str) -> Result<Vec<serde_json::Value>> {
+fn read_inventory(
+    data: &Path,
+    config: &Config,
+    candidate: Option<(&str, &str)>,
+) -> Result<Vec<serde_json::Value>> {
     let db = readonly(data)?;
     // Fold in the candidate in the original commit-key order. Its journal state
     // can advance only after the replacement inventory is verified remotely.
     let mut query = db.prepare(
         "SELECT key,value FROM state WHERE key GLOB ?1 AND key != ?2
-         UNION ALL SELECT ?2,?3 ORDER BY 1",
+         UNION ALL SELECT ?2,?3 WHERE ?3 IS NOT NULL ORDER BY 1",
     )?;
-    let mut rows = query.query([&format!("{PUBLISHED_PREFIX}*"), key, value])?;
+    let (key, value) = candidate.map_or(("", None), |(key, value)| (key, Some(value)));
+    let mut rows = query.query([
+        Some(format!("{PUBLISHED_PREFIX}*").as_str()),
+        Some(key),
+        value,
+    ])?;
     let mut entries = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        add_to_inventory(
-            &mut entries,
-            &serde_json::from_str(row.get_ref(1)?.as_str()?)?,
-        )?;
+        let manifest: CompatManifest = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        if config
+            .agencies
+            .iter()
+            .any(|agency| agency.id == manifest.agency)
+        {
+            add_to_inventory(&mut entries, &manifest)?;
+        }
     }
     Ok(entries.into_values().collect())
 }
@@ -530,6 +550,13 @@ pub async fn publish_compatibility(
         compat::write_feed_catalog(config, &path)?;
         replace_bytes(&destination, "compat/v1/feeds.parquet", fs::read(&path)?).await?;
         fs::remove_file(path)?;
+        let inventory = read_inventory(data, config, None)?;
+        replace_bytes(
+            &destination,
+            "compat/v1/inventory.json",
+            serde_json::to_vec(&inventory)?,
+        )
+        .await?;
         journal.set_state("compat_catalog_signature", &catalog_signature)?;
     }
     let mut published = BTreeMap::new();
@@ -542,8 +569,17 @@ pub async fn publish_compatibility(
     let sources = latest_sources(data)?;
     let mut last_error = None;
     let mut jobs = Vec::new();
-    visit_state(data, JOB_PREFIX, |_, value| {
-        jobs.push(value.to_owned());
+    visit_state(data, JOB_PREFIX, |key, value| {
+        let (agency, _) = key[JOB_PREFIX.len()..]
+            .split_once(':')
+            .context("invalid compatibility job key")?;
+        if config
+            .agencies
+            .iter()
+            .any(|configured| configured.id == agency)
+        {
+            jobs.push(value.to_owned());
+        }
         Ok(())
     })?;
     for value in jobs {
@@ -657,7 +693,7 @@ pub async fn publish_compatibility(
             );
             replace_bytes(&destination, &commit, bytes).await?;
             let serialized = serde_json::to_string(&manifest)?;
-            let inventory = inventory_with_commit(data, &key, &serialized)?;
+            let inventory = read_inventory(data, config, Some((&key, &serialized)))?;
             replace_bytes(
                 &destination,
                 "compat/v1/inventory.json",

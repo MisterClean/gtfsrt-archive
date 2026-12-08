@@ -20,9 +20,8 @@ container, and the results are published as an [open dataset](#explore-the-publi
 
 ## Highlights
 
-- **Lightweight.** Polling three CTA feeds every 30 seconds took a median 19.6 MiB
-  of memory and 0.17% of one CPU core. Production archives 68 feeds from one
-  container with one persistent volume.
+- **Lightweight.** Production archives 68 feeds from one container with one
+  persistent volume.
 - **Memory-safe and bounded.** The crate forbids `unsafe`. The only C code is
   in widely used dependencies: SQLite, Zstandard and the TLS crypto library.
   Response bodies, decompression output, schedule ZIPs, Parquet batches and
@@ -93,7 +92,7 @@ Validate the feed manifest. This makes no network requests.
 ```
 
 ```text
-23 agencies, 71 configured feeds; 15 active feeds (Canary)
+22 agencies, 68 configured feeds; 12 active feeds (Canary)
 ```
 
 Start archiving the default `canary` profile into `./data`:
@@ -103,8 +102,7 @@ Start archiving the default `canary` profile into `./data`:
 ```
 
 You don't need cloud credentials to try it. Without them, the archiver logs that
-it has no remote backup and keeps everything on local disk. The CTA feeds are
-skipped with a warning unless `CTA_GTFSRT_API_KEY` is set. To collect all 71
+it has no remote backup and keeps everything on local disk. To collect all 68
 feeds, add `--profile all`.
 
 In another terminal, check what it's doing:
@@ -139,10 +137,9 @@ upload to object storage, also pass the
 
 ## Explore the public archive
 
-The query tables for 23 agencies are mirrored to
+The query tables for 22 agencies are mirrored to
 `https://data.transitalmanac.app/compat/v1/`, with history starting on
-November 14, 2026. CTA bus and rail share realtime feeds, with daily files
-starting on December 4, 2026.
+November 14, 2026.
 
 There are two entry points:
 
@@ -439,10 +436,10 @@ the archive:
 
 ```toml
 [[agencies.feeds]]
-id = "cta-vp"
+id = "example-vp"
 kind = "vehicle_positions"
-url = "https://transitdata.transitchicago.com/GtfsRealtime/VehiclePositions.pb"
-query_from_env = { key = "CTA_GTFSRT_API_KEY" }
+url = "https://example.com/gtfs-rt/VehiclePositions.pb"
+query_from_env = { key = "EXAMPLE_GTFSRT_API_KEY" }
 ```
 
 If the variable is missing, the collector skips that feed with a warning and
@@ -466,7 +463,6 @@ covers adding a publisher end to end.
 | `PORT` | `8080` | Port for the `/health` listener (and for `serve-compatible`) |
 | `RUST_LOG` | `info` | Log filter. Logs are JSON lines on stderr. |
 | `MALLOC_ARENA_MAX` | `2` | Limits glibc allocator arenas. Set in the Docker image, and set for the worker on Linux. |
-| `CTA_GTFSRT_API_KEY` | unset | Enables the CTA realtime feeds |
 
 <details>
 <summary>Variables for optional services</summary>
@@ -609,7 +605,6 @@ itself stays private.
 
 | Scenario | Result |
 | --- | --- |
-| Collector, 3 CTA feeds, 6 minutes (macOS on an M1 Pro, release build) | 19.6 MiB median RSS, 22.2 MiB peak; 0.17% of one core; 4 ms p95 start delay; all 36 slots captured |
 | Collector, 68 loopback feeds, 62 seconds (Debian, glibc, `MALLOC_ARENA_MAX=2`) | 26.8 MiB mean RSS; 0 late starts |
 | Production, 68 feeds, 24 hours (December 1, 2026) | 195,847 scheduled attempts; 9.33 GB of decoded protobuf |
 | Production nightly compaction | 22 agency-days compacted to Parquet in 332 seconds |
@@ -622,16 +617,15 @@ measurements of every layout option, and the production memory investigation.
 
 ## Covered agencies
 
-The manifest configures 71 feeds from 23 agencies. Agencies marked
+The manifest configures 68 feeds from 22 agencies. Agencies marked
 **canary** are in the default profile.
 
 <details>
-<summary>Show all 23 agencies</summary>
+<summary>Show all 22 agencies</summary>
 
 | Agency | ID | Feeds | Notes |
 | --- | --- | --- | --- |
 | MBTA (Boston) | `mbta` | VP · TU · Alerts | **canary** |
-| Chicago Transit Authority | `cta` | VP · TU · Alerts | **canary**; needs `CTA_GTFSRT_API_KEY`; pinned historical schedules from Mobility Database |
 | IndyGo (Indianapolis) | `indygo` | VP · TU · Alerts | **canary**; MyAvail |
 | RIPTA (Rhode Island) | `ripta` | VP · TU · Alerts | **canary**; plain HTTP on port 81 |
 | Santa Cruz METRO | `santa-cruz` | VP · TU · Alerts | **canary**; needs specific request headers |
@@ -661,8 +655,7 @@ VP = vehicle positions, TU = trip updates.
 ## Project status
 
 - **In production.** Collection has run continuously since November 14, 2026.
-  All 68 feeds from the 22 non-CTA agencies have been collected since
-  November 15. CTA realtime support was added on December 4, 2026.
+  All 68 configured feeds have been collected since November 15.
 - **Remote deletion is off** and stays off until the sign-off checklist in the
   [runbook](docs/runbooks.md#decide-when-to-expand-or-change-retention) is
   complete. Raw data is kept indefinitely until then.
@@ -760,8 +753,6 @@ evidence.
 - The GTFS-Realtime protocol definition is vendored unmodified from
   [google/transit](https://github.com/google/transit) under Apache-2.0. See
   [proto/](proto/).
-- Historical CTA schedules come from the
-  [Mobility Database](https://mobilitydatabase.org/feeds/gtfs/mdb-389).
 
 The source code is licensed under [Apache-2.0](LICENSE). Archived transit data
 belongs to its publishers and is subject to their terms.

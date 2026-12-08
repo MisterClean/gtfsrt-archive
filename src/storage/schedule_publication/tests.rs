@@ -206,11 +206,11 @@ async fn importing_a_live_zip_preserves_artifacts_and_adds_earlier_catalog_prove
     let home = tempfile::tempdir()?;
     let source = Arc::new(store());
     let destination = store();
-    let url = "https://www.transitchicago.com/downloads/sch_data/google_transit.zip";
-    archive_zip(&source, "cta", url, "2026-11-14T00:00:00Z", "007", false).await?;
+    let url = "https://cdn.mbta.com/MBTA_GTFS.zip";
+    archive_zip(&source, "mbta", url, "2026-11-14T00:00:00Z", "007", false).await?;
     publish_compatible_schedules(home.path(), &source, &destination).await?;
 
-    let metadata_key = archive_keys(source.store.as_ref())
+    let metadata_key = archive_keys(source.store.as_ref(), None)
         .await?
         .version_metadata
         .remove(0);
@@ -236,7 +236,7 @@ async fn importing_a_live_zip_preserves_artifacts_and_adds_earlier_catalog_prove
     let imported = crate::static_gtfs::import_static(
         &config,
         home.path(),
-        "cta",
+        "mbta",
         "https://example.test/earlier.zip",
         earlier,
         &local_zip,
@@ -263,6 +263,16 @@ async fn importing_a_live_zip_preserves_artifacts_and_adds_earlier_catalog_prove
         source.store.get(&metadata_key).await?.bytes().await?,
         metadata_bytes
     );
+    assert_eq!(
+        destination.store.get(&commit_key).await?.bytes().await?,
+        commit_bytes
+    );
+    let mut remaining = config;
+    remaining.agencies.retain(|agency| agency.id != "mbta");
+    let summary =
+        publish_configured_schedules(home.path(), &source, &destination, &remaining).await?;
+    assert_eq!(summary.checked_versions, 0);
+    assert_eq!(summary.catalog_sources, 0);
     assert_eq!(
         destination.store.get(&commit_key).await?.bytes().await?,
         commit_bytes

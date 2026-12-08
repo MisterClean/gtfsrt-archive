@@ -573,21 +573,21 @@ mod tests {
         assert_eq!(
             config.expected,
             ExpectedCounts {
-                agencies: 23,
-                vehicle_positions: 24,
-                trip_updates: 24,
-                alerts: 23,
+                agencies: 22,
+                vehicle_positions: 23,
+                trip_updates: 23,
+                alerts: 22,
             }
         );
 
-        assert_eq!(config.active_feeds().count(), 15);
+        assert_eq!(config.active_feeds().count(), 12);
         let agencies: HashSet<_> = config
             .active_agencies()
             .map(|agency| agency.id.as_str())
             .collect();
         assert_eq!(
             agencies,
-            HashSet::from(["mbta", "ripta", "santa-cruz", "indygo", "cta"])
+            HashSet::from(["mbta", "ripta", "santa-cruz", "indygo"])
         );
         for (_, feed) in config
             .active_feeds()
@@ -599,33 +599,19 @@ mod tests {
         }
 
         config.profile = Profile::All;
-        assert_eq!(config.active_feeds().count(), 71);
-        assert_eq!(config.active_agencies().count(), 23);
-        let cta = config
-            .active_agencies()
-            .find(|agency| agency.id == "cta")
-            .unwrap();
-        assert!(cta.static_gtfs.enabled);
-        assert_eq!(
-            cta.feeds.iter().map(|feed| feed.kind).collect::<Vec<_>>(),
-            [
-                FeedKind::VehiclePositions,
-                FeedKind::TripUpdates,
-                FeedKind::Alerts
-            ]
-        );
-        for feed in &cta.feeds {
-            assert!(feed.enabled);
-            assert_eq!(feed.interval_seconds, 30);
-            assert_eq!(feed.query_from_env["key"], "CTA_GTFSRT_API_KEY");
-            assert!(Url::parse(&feed.url).unwrap().query().is_none());
-        }
+        assert_eq!(config.active_feeds().count(), 68);
+        assert_eq!(config.active_agencies().count(), 22);
     }
 
     #[test]
     fn query_credentials_require_https_and_a_unique_parameter() {
-        let endpoint = "https://transitdata.transitchicago.com/GtfsRealtime/VehiclePositions.pb";
-        let http = MANIFEST.replacen(
+        let endpoint = "https://cdn.mbta.com/realtime/VehiclePositions.pb";
+        let manifest = MANIFEST.replacen(
+            &format!("url = \"{endpoint}\""),
+            &format!("url = \"{endpoint}\"\nquery_from_env = {{ key = \"TEST_FEED_API_KEY\" }}"),
+            1,
+        );
+        let http = manifest.replacen(
             &format!("url = \"{endpoint}\""),
             &format!(
                 "url = \"{}\"\nallow_insecure_http = true",
@@ -638,7 +624,7 @@ mod tests {
                 .contains("environment-backed query parameters require HTTPS")
         );
 
-        let duplicate = MANIFEST.replacen(endpoint, &format!("{endpoint}?%6Bey=example"), 1);
+        let duplicate = manifest.replacen(endpoint, &format!("{endpoint}?%6Bey=example"), 1);
         assert!(
             format!("{:#}", Config::from_toml(&duplicate).unwrap_err())
                 .contains("duplicate query parameter key")
@@ -647,7 +633,7 @@ mod tests {
 
     #[test]
     fn manifest_rejects_mismatched_counts_and_duplicate_urls() {
-        let wrong_counts = MANIFEST.replacen("agencies = 23", "agencies = 22", 1);
+        let wrong_counts = MANIFEST.replacen("agencies = 22", "agencies = 23", 1);
         assert!(
             Config::from_toml(&wrong_counts)
                 .unwrap_err()

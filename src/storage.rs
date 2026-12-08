@@ -9,7 +9,9 @@ mod retention;
 mod schedule_publication;
 
 pub use gateway::serve_compatible;
-pub use schedule_publication::{SchedulePublication, publish_compatible_schedules};
+pub use schedule_publication::{
+    SchedulePublication, publish_compatible_schedules, publish_configured_schedules,
+};
 
 pub use publication::{
     enable_compatibility, prepare_compatibility, prepare_compatibility_before,
