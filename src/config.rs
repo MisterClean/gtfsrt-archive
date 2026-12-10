@@ -568,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn checked_in_manifest_selects_canary_without_removing_any_endpoints() {
+    fn checked_in_manifest_selects_only_enabled_feeds_in_each_profile() {
         let mut config = Config::from_toml(MANIFEST).unwrap();
         assert_eq!(
             config.expected,
@@ -580,7 +580,13 @@ mod tests {
             }
         );
 
-        assert_eq!(config.active_feeds().count(), 12);
+        assert_eq!(config.active_feeds().count(), 11);
+        let mbta_feeds: HashSet<_> = config
+            .active_feeds()
+            .filter(|(agency, _)| agency.id == "mbta")
+            .map(|(_, feed)| feed.id.as_str())
+            .collect();
+        assert_eq!(mbta_feeds, HashSet::from(["mbta-vp", "mbta-alerts"]));
         let agencies: HashSet<_> = config
             .active_agencies()
             .map(|agency| agency.id.as_str())
@@ -599,7 +605,8 @@ mod tests {
         }
 
         config.profile = Profile::All;
-        assert_eq!(config.active_feeds().count(), 68);
+        assert_eq!(config.active_feeds().count(), 67);
+        assert!(!config.active_feeds().any(|(_, feed)| feed.id == "mbta-tu"));
         assert_eq!(config.active_agencies().count(), 22);
     }
 

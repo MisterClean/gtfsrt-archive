@@ -1,4 +1,4 @@
-version = "2026-12-08.1"
+version = "2026-12-10.1"
 profile = "canary"
 
 [expected]
@@ -33,6 +33,7 @@ interval_seconds = 30
 id = "mbta-tu"
 kind = "trip_updates"
 url = "https://cdn.mbta.com/realtime/TripUpdates.pb"
+enabled = false
 interval_seconds = 30
 
 [[agencies.feeds]]

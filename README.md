@@ -20,7 +20,7 @@ container, and the results are published as an [open dataset](#explore-the-publi
 
 ## Highlights
 
-- **Lightweight.** Production archives 68 feeds from one container with one
+- **Lightweight.** Production archives 67 feeds from one container with one
   persistent volume.
 - **Memory-safe and bounded.** The crate forbids `unsafe`. The only C code is
   in widely used dependencies: SQLite, Zstandard and the TLS crypto library.
@@ -379,13 +379,13 @@ Validation checks expected counts, duplicate IDs and URLs, HTTPS use, header
 safety and URL shape.
 
 ```toml
-version = "2026-12-04.1"   # bump on every change; recorded on each capture
+version = "2026-12-10.1"   # bump on every change; recorded on each capture
 
-[expected]                 # validation fails unless the manifest matches
-agencies = 23
-vehicle_positions = 24
-trip_updates = 24
-alerts = 23
+[expected]                 # counts include disabled entries
+agencies = 22
+vehicle_positions = 23
+trip_updates = 23
+alerts = 22
 
 [collector]
 user_agent = "gtfsrt-archive/0.1 (+https://github.com/MisterClean/gtfsrt-archive)"
@@ -617,7 +617,7 @@ measurements of every layout option, and the production memory investigation.
 
 ## Covered agencies
 
-The manifest configures 68 feeds from 22 agencies. Agencies marked
+The manifest enables 67 feeds from 22 agencies. Agencies marked
 **canary** are in the default profile.
 
 <details>
@@ -625,7 +625,7 @@ The manifest configures 68 feeds from 22 agencies. Agencies marked
 
 | Agency | ID | Feeds | Notes |
 | --- | --- | --- | --- |
-| MBTA (Boston) | `mbta` | VP · TU · Alerts | **canary** |
+| MBTA (Boston) | `mbta` | VP · Alerts | **canary** |
 | IndyGo (Indianapolis) | `indygo` | VP · TU · Alerts | **canary**; MyAvail |
 | RIPTA (Rhode Island) | `ripta` | VP · TU · Alerts | **canary**; plain HTTP on port 81 |
 | Santa Cruz METRO | `santa-cruz` | VP · TU · Alerts | **canary**; needs specific request headers |
@@ -654,8 +654,8 @@ VP = vehicle positions, TU = trip updates.
 
 ## Project status
 
-- **In production.** Collection has run continuously since November 14, 2026.
-  All 68 configured feeds have been collected since November 15.
+- **In production.** Collection began November 14, 2026. MBTA Trip Updates
+  capture was disabled December 10, 2026. Historical captures are in the archive.
 - **Remote deletion is off** and stays off until the sign-off checklist in the
   [runbook](docs/runbooks.md#decide-when-to-expand-or-change-retention) is
   complete. Raw data is kept indefinitely until then.
