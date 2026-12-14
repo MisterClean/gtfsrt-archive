@@ -8,9 +8,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::Utc;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::journal::Journal;
+use crate::journal::{Journal, read_state, write_state};
 
 const STATE_KEY: &str = "monitoring:spool:v1";
 const MIN_SAMPLE_INTERVAL_MS: i64 = 60_000;
@@ -50,7 +51,7 @@ impl State {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Usage {
     bytes: u64,
     files: u64,
@@ -99,39 +100,156 @@ fn file_bytes(metadata: &Metadata) -> Result<u64> {
     }
 }
 
-// The journal stores immutable files in one level of hash-shard directories.
-// Keep just the current root entry and one open shard iterator as the spool grows.
-fn scan_level(root: &Path, usage: &mut Usage, descend: bool) -> Result<()> {
-    let Some(entries) = if_present(fs::read_dir(root))? else {
-        return Ok(());
-    };
-    for entry in entries {
+// Payloads are immutable and published by hard link. A create or unlink
+// changes the directory, even if the process dies before SQLite commits.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Stamp {
+    inode: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+fn stamp(path: &Path) -> Result<Stamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        anyhow::ensure!(meta.is_dir(), "invalid spool shard");
+        Ok(Stamp {
+            inode: meta.ino(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    anyhow::bail!("allocated spool bytes require a Unix filesystem")
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Shard {
+    stamp: Stamp,
+    usage: Usage,
+}
+
+fn shard_key(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_str()?;
+    (name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("monitoring:spool-shard:v1:{name}"))
+}
+
+impl Shard {
+    // The cache lock must span this read, the filesystem change and the
+    // journal commit. Never apply a delta to an unverified baseline.
+    pub(crate) fn load(db: &Connection, dir: &Path) -> Result<Option<Self>> {
+        let Some(key) = shard_key(dir) else {
+            return Ok(None);
+        };
+        let Some(encoded) = read_state(db, &key)? else {
+            return Ok(None);
+        };
+        let Ok(shard) = serde_json::from_str::<Self>(&encoded) else {
+            return Ok(None);
+        };
+        Ok((shard.stamp == stamp(dir)?).then_some(shard))
+    }
+
+    pub(crate) fn add(&mut self, file: &Metadata) -> Result<()> {
+        self.usage.add(file)
+    }
+
+    pub(crate) fn remove(&mut self, file: &Metadata) -> Result<()> {
+        self.usage.bytes = self
+            .usage
+            .bytes
+            .checked_sub(file_bytes(file)?)
+            .context("inconsistent allocated spool bytes")?;
+        self.usage.files = self
+            .usage
+            .files
+            .checked_sub(1)
+            .context("inconsistent spool file count")?;
+        Ok(())
+    }
+
+    pub(crate) fn save(&mut self, db: &Connection, dir: &Path) -> Result<()> {
+        let key = shard_key(dir).context("invalid shard name")?;
+        self.stamp = stamp(dir)?;
+        write_state(db, &key, &serde_json::to_string(self)?)
+    }
+}
+
+fn scan_files(dir: &Path) -> Result<Usage> {
+    let mut usage = Usage::default();
+    for entry in fs::read_dir(dir)? {
         let Some(entry) = if_present(entry)? else {
             continue;
         };
-        if entry.file_name() == ".staging" {
-            continue;
+        if entry.file_name() != ".staging"
+            && let Some(meta) = if_present(entry.metadata())?
+            && meta.is_file()
+        {
+            usage.add(&meta)?;
         }
-        // DirEntry metadata describes the link itself as a symlink.
-        let Some(metadata) = if_present(entry.metadata())? else {
-            continue;
-        };
-        if metadata.is_file() {
-            usage.add(&metadata)?;
-        } else if descend && metadata.is_dir() {
-            scan_level(&entry.path(), usage, false)?;
-        }
-    }
-    Ok(())
-}
-
-fn spool_usage(root: &Path) -> Result<Usage> {
-    let mut usage = Usage::default();
-    if if_present(fs::symlink_metadata(root))?.is_some_and(|metadata| metadata.is_dir()) {
-        scan_level(root, &mut usage, true)
-            .with_context(|| format!("measure payload spool {}", root.display()))?;
     }
     Ok(usage)
+}
+
+// Hold the lock for at most one shard. The first inventory and recovery
+// after a crash must let the collector publish between directories.
+fn spool_usage(root: &Path, journal: &Journal, audit: Option<&str>) -> Result<Usage> {
+    let mut total = Usage::default();
+    if !if_present(fs::symlink_metadata(root))?.is_some_and(|m| m.is_dir()) {
+        return Ok(total);
+    }
+    let mut scanned = 0;
+    let mut reused = 0;
+    for entry in fs::read_dir(root)? {
+        let Some(entry) = if_present(entry)? else {
+            continue;
+        };
+        if entry.file_name() == ".staging" || entry.file_name() == ".cache.lock" {
+            continue;
+        }
+        let Some(meta) = if_present(entry.metadata())? else {
+            continue;
+        };
+        if meta.is_file() {
+            total.add(&meta)?;
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let dir = entry.path();
+        let _lock = journal.shared_cache_lock()?;
+        let usage = if !audit.is_some_and(|name| entry.file_name() == name)
+            && let Some(shard) = Shard::load(journal.connection(), &dir)?
+        {
+            reused += 1;
+            shard.usage
+        } else {
+            // Also count any nonstandard directories, without caching them.
+            let mut shard = Shard {
+                stamp: stamp(&dir)?,
+                usage: scan_files(&dir)?,
+            };
+            if shard_key(&dir).is_some() && stamp(&dir)? == shard.stamp {
+                shard.save(journal.connection(), &dir)?;
+            }
+            scanned += 1;
+            shard.usage
+        };
+        total.bytes = total
+            .bytes
+            .checked_add(usage.bytes)
+            .context("spool byte count overflow")?;
+        total.files = total
+            .files
+            .checked_add(usage.files)
+            .context("spool file count overflow")?;
+    }
+    tracing::info!(scanned, reused, "spool inventory complete");
+    Ok(total)
 }
 
 fn forecast(
@@ -174,7 +292,7 @@ pub fn sample_spool(data: &Path) -> Result<Option<SpoolSample>> {
     sample_at(data, Utc::now().timestamp_millis())
 }
 
-fn sample_at(data: &Path, now_ms: i64) -> Result<Option<SpoolSample>> {
+pub(crate) fn sample_at(data: &Path, now_ms: i64) -> Result<Option<SpoolSample>> {
     let journal = Journal::open(data)?;
     let mut state = State::load(&journal)?;
     if state
@@ -183,13 +301,21 @@ fn sample_at(data: &Path, now_ms: i64) -> Result<Option<SpoolSample>> {
     {
         return Ok(state.sample);
     }
+    // Audit one of the 256 immutable shards each hour as a backstop for
+    // coarse timestamps or out-of-band edits that preserve directory times.
+    let hour = now_ms.div_euclid(3_600_000);
+    let audit = state
+        .scan_started_at_ms
+        .filter(|previous| previous.div_euclid(3_600_000) != hour)
+        .map(|_| format!("{:02x}", hour.rem_euclid(256)));
+
     // Persist the throttle before traversal so a failed or interrupted scan
     // cannot repeatedly restart on immediate maintenance passes.
     state.scan_started_at_ms = Some(now_ms);
     state.persist(&journal)?;
 
     let spool = data.join("payloads");
-    let usage = spool_usage(&spool)?;
+    let usage = spool_usage(&spool, &journal, audit.as_deref())?;
     let filesystem = fs2::statvfs(data).context("measure spool volume headroom")?;
     let volume = Volume {
         available: filesystem.available_space(),
@@ -222,11 +348,12 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("id"))?;
         std::os::unix::fs::symlink(outside.join("foreign.zst"), shard.join("pointer.zst"))?;
 
-        let actual = spool_usage(&root)?;
+        let journal = Journal::open(directory.path())?;
+        let actual = spool_usage(&root, &journal, None)?;
         assert_eq!(actual.files, 1);
         assert_eq!(actual.bytes, file_bytes(&stored.metadata()?)?);
-        assert_eq!(spool_usage(&root.join("gone"))?.files, 0);
-        assert_eq!(spool_usage(&root.join("id"))?.files, 0);
+        assert_eq!(spool_usage(&root.join("gone"), &journal, None)?.files, 0);
+        assert_eq!(spool_usage(&root.join("id"), &journal, None)?.files, 0);
         Ok(())
     }
 
@@ -246,6 +373,41 @@ mod tests {
         assert_eq!(latest.sampled_at_ms, 70_000);
         let journal = Journal::open_readonly(data)?;
         assert_eq!(cached_spool(&journal)?, Some(latest));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconciles_stale_missing_corrupt_and_rotating_shards() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let data = directory.path();
+        let dir = data.join("payloads/01");
+        let journal = Journal::open(data)?;
+        fs::create_dir(&dir)?;
+        let file = dir.join("original");
+        fs::write(&file, b"first")?;
+        let first = sample_at(data, 0)?.unwrap();
+        assert_eq!(first.files, 1);
+        let key = shard_key(&dir).unwrap();
+        let mut stale: Shard = serde_json::from_str(&journal.get_state(&key)?.unwrap())?;
+        stale.stamp.inode = 0;
+        journal.set_state(&key, &serde_json::to_string(&stale)?)?;
+        fs::write(dir.join("orphan"), b"published before a crash")?;
+        assert!(Shard::load(journal.connection(), &dir)?.is_none());
+        let second = sample_at(data, 60_000)?.unwrap();
+        assert_eq!(second.files, 2);
+        assert_eq!(second.bytes, scan_files(&dir)?.bytes);
+        journal.set_state(&key, "broken")?;
+        assert_eq!(sample_at(data, 120_000)?.unwrap().files, 2);
+        assert!(Shard::load(journal.connection(), &dir)?.is_some());
+        // In-place changes violate the immutable-file convention. The
+        // scheduled audit can still repair them without a directory change.
+        fs::write(&file, vec![0x41; 131_072])?;
+        let audited = sample_at(data, 3_600_000)?.unwrap();
+        assert_eq!(audited.bytes, scan_files(&dir)?.bytes);
+        assert!(audited.bytes > second.bytes);
+        fs::rename(&dir, data.join("missing"))?;
+        assert_eq!(sample_at(data, 3_660_000)?.unwrap().files, 0);
         Ok(())
     }
 

@@ -564,6 +564,15 @@ Every five minutes, the worker writes a health snapshot to
 feed-header age and vehicle age (tracked separately), compression, uploaded
 bytes and static schedule linkage.
 
+The first spool inventory counts allocated filesystem blocks in each hash
+directory. New hard links, restores and verified removals update the counts
+in the journal transaction. Repeated captures of the same payload add
+nothing. The worker recounts a directory if its identity or timestamps no
+longer match, and audits one of the 256 directories per hour in rotation.
+In-place edits to immutable files can go undetected until that audit.
+Sampling excludes staging files, symlinks and the cache lock. The disk
+reserve check still uses live filesystem space before collection.
+
 `request_state` is `ready`, `retrying` or `backoff` (with `until_ms`). It shows
 whether the feed can be polled under the retry policy. It doesn't show whether
 the publisher's data is fresh, so check `last_valid` and the timestamps too.
@@ -614,7 +623,13 @@ Container memory graphs can look much larger than these numbers. They include
 the kernel's page cache for the SQLite journal and spool, which the kernel can
 reclaim. The worker advises Linux to release cached pages after bulk spool
 reads, uploads and replay processing. Health checks read indexed fields from
-the journal. See the [production audit and local comparisons](docs/benchmark.md#december-13-2026-production-audit)
+the journal. Between jobs the Linux worker measures resident database pages
+using `fincore`. At 256 MiB or more it asks Linux to release clean pages via
+GNU `dd` with `iflag=nocache count=0`, at most once per 30 minutes per worker.
+The [separate processes](https://sqlite.org/howtocorrupt.html#_posix_advisory_locks_canceled_by_a_separate_thread_doing_close_)
+avoid closing the database file in an SQLite client. The hint never targets
+the WAL or shared memory. Missing utilities log a warning. Cold reads may
+take longer. See the [production audit and local comparisons](docs/benchmark.md#december-13-2026-production-audit)
 and the [Railway usage breakdown](docs/costs.md).
 
 ## Covered agencies

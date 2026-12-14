@@ -408,3 +408,31 @@ Check scheduler delays, offline gaps, SQLite errors, worker restarts,
 upload age, daily reporting, all 22 agency publications and restore audits.
 Leave raw deletion disabled. Confirm any savings against the project usage
 report before changing replica limits.
+
+### Follow-up on spool inventory and database residency
+
+The first 20-minute comparison after deploying `94b9726` showed 1.912 GB
+of time-weighted RAM versus 1.704 GB immediately before it. CPU fell from
+0.0368 to 0.0182 vCPU. The Linux console showed all 977,608,704 bytes of
+`archive.sqlite` resident after the first index build. The short prebuilt
+fixture above did not predict that production result.
+
+For the next release, a disposable arm64 Linux container with Rust 1.99.0
+ran the test-profile sampler against 256 directories of 1,378 files each.
+Every 31st file starting at zero contained 8,100 bytes. The rest were empty.
+The driver cleared only the sample throttle between calls and independently
+summed allocated blocks. These single observations measure traversal cost,
+not production RAM savings.
+
+| Pass | Files | Allocated bytes | Elapsed |
+| --- | ---: | ---: | ---: |
+| First inventory | 352,768 | 94,371,840 | 3.631 s |
+| Reuse saved counts | 352,768 | 94,371,840 | 9.76 ms |
+| Add an untracked 12 KiB file and reconcile | 352,769 | 94,384,128 | 15.12 ms |
+
+On the production Debian base image, a separate process requested release of
+a clean, synthetic 32 MiB file. `fincore` reported 33,554,432 resident bytes
+before and zero after. The Linux test suite also checks isolation, writer
+exclusion and commit visibility with an open WAL transaction during advice.
+The collector still needs hot pages. Measure first inventory separately
+from subsequent runs that reopen the checkpoints on the existing volume.

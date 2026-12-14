@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::model::{Capture, sha256};
+use crate::monitoring::Shard;
 
 #[cfg(all(test, unix))]
 mod crash_tests;
@@ -382,10 +383,10 @@ impl Journal {
         payload: Option<&[u8]>,
         state: Option<(&str, &str)>,
     ) -> Result<()> {
-        let _lock = self.shared_cache_lock()?;
-        match (&capture.payload_sha256, capture.payload_length, payload) {
+        let _lock = self.publication_lock(payload.is_some())?;
+        let added = match (&capture.payload_sha256, capture.payload_length, payload) {
             (Some(hash), Some(length), Some(payload)) => {
-                self.store_verified_payload(hash, length, payload)?;
+                self.store_verified_payload(hash, length, payload)?
             }
             (Some(hash), Some(length), None) => {
                 let body = self.read_payload(hash)?;
@@ -393,12 +394,14 @@ impl Journal {
                     body.len() as u64 == length,
                     "referenced payload length mismatch"
                 );
+                None
             }
-            (None, None, None) => {}
+            (None, None, None) => None,
             _ => anyhow::bail!("incomplete capture payload metadata"),
-        }
+        };
         let transaction = self.db.transaction()?;
         insert_capture(&transaction, capture)?;
+        save_allocation(&transaction, added)?;
         transaction.execute(
             "DELETE FROM pending_attempts WHERE attempt_id = ?1",
             [&capture.attempt_id],
@@ -430,7 +433,7 @@ impl Journal {
             .context("open local cache lock")
     }
 
-    fn shared_cache_lock(&self) -> Result<File> {
+    pub(crate) fn shared_cache_lock(&self) -> Result<File> {
         let lock = self.open_cache_lock()?;
         fs2::FileExt::lock_shared(&lock).context("lock local cache for payload publication")?;
         Ok(lock)
@@ -442,7 +445,22 @@ impl Journal {
         Ok(lock)
     }
 
-    fn store_verified_payload(&self, hash: &str, length: u64, payload: &[u8]) -> Result<()> {
+    // Serialize directory changes with inventory and cleanup. Operations
+    // that only reference an existing body can still proceed concurrently.
+    fn publication_lock(&self, writes_payload: bool) -> Result<File> {
+        if writes_payload {
+            self.exclusive_cache_lock()
+        } else {
+            self.shared_cache_lock()
+        }
+    }
+
+    fn store_verified_payload(
+        &self,
+        hash: &str,
+        length: u64,
+        payload: &[u8],
+    ) -> Result<Option<(PathBuf, Shard)>> {
         ensure!(
             payload.len() as u64 == length,
             "capture payload length mismatch"
@@ -508,7 +526,7 @@ impl Journal {
             .optional()?)
     }
 
-    fn store_payload(&self, hash: &str, payload: &[u8]) -> Result<()> {
+    fn store_payload(&self, hash: &str, payload: &[u8]) -> Result<Option<(PathBuf, Shard)>> {
         let destination = self.payload_path(hash)?;
         let shard = destination.parent().context("payload path has no parent")?;
         if destination.try_exists()? {
@@ -516,13 +534,15 @@ impl Journal {
                 self.read_payload(hash)? == payload,
                 "existing payload differs for {hash}"
             );
-            return sync_directory(shard);
+            sync_directory(shard)?;
+            return Ok(None);
         }
 
         create_directory(shard)?;
         let staging = self.spool.join(".staging");
         create_directory(&staging)?;
         let temporary = staging.join(Uuid::new_v4().to_string());
+        let mut added = None;
         let result = (|| -> Result<()> {
             let file = OpenOptions::new()
                 .write(true)
@@ -535,9 +555,11 @@ impl Journal {
                 writer.flush()?;
                 crash_tests::pause_at_boundary()?;
             }
-            writer.finish()?.sync_all()?;
+            let file = writer.finish()?;
+            file.sync_all()?;
+            let tracked = track_allocation(&self.db, shard, |entry| entry.add(&file.metadata()?));
             match fs::hard_link(&temporary, &destination) {
-                Ok(()) => {}
+                Ok(()) => added = tracked.map(|entry| (shard.to_owned(), entry)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     ensure!(
                         self.read_payload(hash)? == payload,
@@ -550,7 +572,8 @@ impl Journal {
         })();
         let cleanup = fs::remove_file(temporary);
         result.with_context(|| format!("persist payload {hash}"))?;
-        cleanup.context("remove payload staging file")
+        cleanup.context("remove payload staging file")?;
+        Ok(added)
     }
 
     fn payload_path(&self, hash: &str) -> Result<PathBuf> {
@@ -648,13 +671,12 @@ impl Journal {
             .optional()?)
     }
 
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.db
+    }
+
     pub fn get_state(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .db
-            .query_row("SELECT value FROM state WHERE key = ?1", [key], |row| {
-                row.get(0)
-            })
-            .optional()?)
+        read_state(&self.db, key)
     }
 
     pub fn set_state(&self, key: &str, value: &str) -> Result<()> {
@@ -828,7 +850,7 @@ impl Journal {
                 && sequence <= partition.last_sequence,
             "rehydrated capture lies outside marked partition"
         );
-        let _lock = self.shared_cache_lock()?;
+        let _lock = self.publication_lock(payload.is_some())?;
         let date = partition.date.to_string();
         ensure!(
             partition_marker(&self.db, &date, &partition.agency)?.as_ref() == Some(partition),
@@ -850,7 +872,7 @@ impl Journal {
                 "conflicting capture identity at sequence {sequence}"
             );
         }
-        if capture.is_valid() {
+        let added = if capture.is_valid() {
             let hash = capture
                 .payload_sha256
                 .as_deref()
@@ -862,21 +884,24 @@ impl Journal {
             if !self.payload_path(hash)?.try_exists()? {
                 self.check_restore_space(payload.len())?;
             }
-            self.store_verified_payload(hash, length, payload)?;
+            self.store_verified_payload(hash, length, payload)?
         } else {
             ensure!(
                 payload.is_none(),
                 "failed capture body belongs to the raw archive"
             );
-        }
+            None
+        };
+        let transaction = self.db.transaction()?;
         if existing.is_none() {
-            self.db.execute(
+            transaction.execute(
                 "INSERT INTO captures(sequence, attempt_id, agency_id, feed_id, scheduled_at, record)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![sequence, capture.attempt_id, capture.agency_id, capture.feed_id, capture.scheduled_at, record],
             ).context("restore historical capture sequence")?;
         }
-        Ok(())
+        save_allocation(&transaction, added)?;
+        transaction.commit().context("commit restored capture")
     }
 
     fn check_restore_space(&self, payload_bytes: usize) -> Result<()> {
@@ -986,8 +1011,18 @@ impl Journal {
             )?;
             if !referenced {
                 let path = payload_path(&self.spool, &hash)?;
+                let dir = path.parent().context("missing payload shard")?;
+                let tracked = track_allocation(&transaction, dir, |entry| {
+                    entry.remove(&fs::symlink_metadata(&path)?)
+                });
                 match fs::remove_file(&path) {
-                    Ok(()) => removed += 1,
+                    Ok(()) => {
+                        removed += 1;
+                        save_allocation(
+                            &transaction,
+                            tracked.map(|entry| (dir.to_owned(), entry)),
+                        )?;
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                     Err(error) => {
                         return Err(error)
@@ -1197,7 +1232,45 @@ fn insert_capture(transaction: &Transaction<'_>, capture: &Capture) -> Result<()
     Ok(())
 }
 
-fn write_state(db: &Connection, key: &str, value: &str) -> Result<()> {
+// Accounting is advisory. A missing or stale shard checkpoint is rebuilt
+// on the next sample and must not prevent durable capture or cleanup.
+fn track_allocation(
+    db: &Connection,
+    dir: &Path,
+    update: impl FnOnce(&mut Shard) -> Result<()>,
+) -> Option<Shard> {
+    let mut tracked = match Shard::load(db, dir) {
+        Ok(shard) => shard?,
+        Err(error) => {
+            tracing::warn!(%error, "cannot load spool checkpoint");
+            return None;
+        }
+    };
+    if let Err(error) = update(&mut tracked) {
+        tracing::warn!(%error, "spool shard needs reconciliation");
+        return None;
+    }
+    Some(tracked)
+}
+
+fn save_allocation(db: &Connection, change: Option<(PathBuf, Shard)>) -> Result<()> {
+    if let Some((dir, mut entry)) = change {
+        // A SQLite write error can roll back the entire transaction. Never
+        // perform further writes after one, even for advisory state.
+        entry.save(db, &dir)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_state(db: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT value FROM state WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+pub(crate) fn write_state(db: &Connection, key: &str, value: &str) -> Result<()> {
     db.execute(
         "INSERT INTO state (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1831,6 +1904,54 @@ mod tests {
         assert_eq!(both_days.outcomes["failed"], 1);
         assert_eq!(both_days.outcomes["skipped"], 1);
         assert_eq!(both_days.gap_categories["offline"], 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spool_checkpoint_follows_publication_dedup_cleanup_and_restore() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let data = tempfile::tempdir()?;
+        let body = b"tracked body";
+        let digest = sha256(body);
+        let mut journal = Journal::open(data.path())?;
+        let path = journal.payload_path(&digest)?;
+        let dir = path.parent().unwrap();
+        fs::create_dir(dir)?;
+        crate::monitoring::sample_spool(data.path())?;
+        let key = format!("monitoring:spool-shard:v1:{}", &digest[..2]);
+        let check = |journal: &Journal, files: u64| -> Result<()> {
+            // Verify the delta before another sample could repair it.
+            assert!(Shard::load(journal.connection(), dir)?.is_some());
+            let row: serde_json::Value = serde_json::from_str(&journal.get_state(&key)?.unwrap())?;
+            assert_eq!(row["usage"]["files"], files);
+            let bytes = if files == 0 {
+                0
+            } else {
+                path.metadata()?.blocks() * 512
+            };
+            assert_eq!(row["usage"]["bytes"], bytes);
+            Ok(())
+        };
+        check(&journal, 0)?;
+        let first = capture(1_000, Some(body));
+        journal.commit(&first, Some(body))?;
+        check(&journal, 1)?;
+        let duplicate = capture(2_000, Some(body));
+        journal.commit(&duplicate, Some(body))?;
+        check(&journal, 1)?;
+        set_raw_cursors(&journal, 2)?;
+        let marker = test_partition(2, 2);
+        assert!(journal.evict_partition(&marker)?);
+        assert_eq!(journal.collect_payload_garbage(10)?, 1);
+        check(&journal, 0)?;
+        drop(journal);
+        let mut restored = Journal::open(data.path())?;
+        restored.allow_test_restore_space();
+        restored.rehydrate_capture(&marker, 1, &first, Some(body))?;
+        restored.rehydrate_capture(&marker, 1, &first, Some(body))?;
+        check(&restored, 1)?;
+        assert_eq!(restored.read_payload(&digest)?, body);
         Ok(())
     }
 

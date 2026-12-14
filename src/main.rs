@@ -1,3 +1,5 @@
+mod journal_cache;
+
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use clap::{Parser, Subcommand};
@@ -577,6 +579,7 @@ async fn worker(
     let mut interval = tokio::time::interval(Duration::from_secs(300));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut background = tokio::task::JoinSet::new();
+    let mut journal_cache = journal_cache::JournalCache::default();
     let mut prefer_report = true;
     let mut schedule_refresh_due = publish_compatible_schedules.then(Instant::now);
     loop {
@@ -646,6 +649,7 @@ async fn worker(
                     }
                 }
                 if background.is_empty() {
+                    journal_cache.maintain(&data).await;
                     let dir = data.clone();
                     let report_config = config.clone();
                     let report_store = store.clone();
