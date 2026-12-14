@@ -121,12 +121,18 @@ fn sigkill_during_temporary_write_discards_only_unfinished_payload() -> Result<(
 #[test]
 fn sigkill_before_commit_rolls_back_capture_and_preserves_adoptable_payload() -> Result<()> {
     let data = tempfile::tempdir()?;
+    let shard = &sha256(CRASHED_PAYLOAD)[..2];
+    fs::create_dir_all(data.path().join("payloads").join(shard))?;
+    let sample = crate::monitoring::sample_at(data.path(), 0)?.unwrap();
+    assert_eq!(sample.files, 0);
     kill_writer_at(data.path(), Boundary::BeforeJournalCommit)?;
     let mut journal = Journal::open(data.path())?;
     assert_baseline(&journal, 1, "baseline")?;
     let hash = sha256(CRASHED_PAYLOAD);
     let path = journal.payload_path(&hash)?;
     let orphan_inode = fs::metadata(&path)?.ino();
+    let recovered = crate::monitoring::sample_at(data.path(), 60_000)?.unwrap();
+    assert_eq!(recovered.files, 2, "include the uncommitted hard link");
     assert_eq!(journal.read_payload(&hash)?, CRASHED_PAYLOAD);
 
     recover_twice(&mut journal)?;
@@ -137,6 +143,9 @@ fn sigkill_before_commit_rolls_back_capture_and_preserves_adoptable_payload() ->
         Some(CRASHED_PAYLOAD),
     )?;
     assert_eq!(fs::metadata(path)?.ino(), orphan_inode);
+    let adopted = crate::monitoring::sample_at(data.path(), 120_000)?.unwrap();
+    assert_eq!(adopted.files, 2);
+    assert_eq!(adopted.bytes, recovered.bytes);
     recover_twice(&mut journal)?;
     assert_eq!(journal.latest_sequence()?, 3);
     let adopted = &journal.captures_after(2, 1)?[0].1;
