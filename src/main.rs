@@ -148,6 +148,12 @@ enum Commands {
     },
     /// Download and decode committed remote samples once per UTC day.
     RestoreAudit,
+    /// Rebuild closed UTC days in private temporary storage and compare with B2 (LIST/GET only).
+    VerifyRaw {
+        /// Repeat for multiple dates to share the raw manifest scan.
+        #[arg(long, required = true)]
+        date: Vec<NaiveDate>,
+    },
     Restore {
         key: String,
         sha256: String,
@@ -193,6 +199,11 @@ fn main() -> Result<()> {
 
 async fn dispatch(cli: Cli) -> Result<()> {
     match &cli.command {
+        Commands::VerifyRaw { date } => {
+            let store = storage::require_store()?;
+            let results = storage::verify_raw(&store, date).await?;
+            println!("{}", serde_json::to_string_pretty(&results)?);
+        }
         Commands::ValidateConfig => {
             let config = load_config(&cli)?;
             println!(

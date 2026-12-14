@@ -109,6 +109,64 @@ A failed check leaves the previous valid schedule available. Inspect metadata
 coverage and resolve historical schedule candidates as described in
 [Static GTFS archives](static-gtfs.md).
 
+## Verify a full day from B2 raw packs
+
+Run the optimized binary on a separate machine with scratch space. Leave the
+collector running. Use the same S3 endpoint, region and bucket settings as the
+archive, with credentials limited to listing and reading the private raw,
+quarantine, manifest, daily report and replay objects. The verifier issues only
+LIST and GET requests. It ignores the collector data directory and never opens
+the live journal, polls feeds, uploads, changes retention or republishes files.
+
+```sh
+cargo run --release --locked -- verify-raw \
+  --date 2026-12-11 --date 2026-12-12 --date 2026-12-13
+```
+
+Choose closed **scheduled UTC dates** with published daily reports and the
+`replay_only` layout. The report pins the source set with the greatest final
+sequence. The reader checks continuity of the entire v1 manifest key listing.
+It fetches and hashes the page containing the earliest published sequence
+and every subsequent page through the listing boundary, including later
+backfills. It downloads packs only for the selected dates. Combining dates
+shares the manifest scan. The bulk read loops pace request starts at about
+10 per second and allow up to four concurrent GETs. Allow for one request per
+pack reference and downloading the published Parquet once for comparison.
+Use a separate read key where possible. B2 can apply an account-wide request
+limit even with separate keys. Check the collector's structured log field
+`fields.message` for upload failures and rising upload age during a large run.
+
+The verifier uses a new private directory under the system temporary directory.
+Set `TMPDIR` to a private local filesystem with ample free space. The scratch
+budget is 15% of the initially free space, with a minimum free-space floor of
+1 GiB. It stages one day of compressed bodies and attempt metadata in temporary
+SQLite and writes one agency's Parquet at a time. Normal exit removes scratch.
+An abrupt process kill can leave sensitive data in a `gtfsrt-verify-*` directory.
+Keep it private and confirm its owner and process status before cleanup.
+
+The process writes progress to stderr and emits a JSON array on stdout after
+all requested dates pass. For each date, the verifier checks the following.
+
+1. Raw manifest keys and hashes, consecutive sequence ranges from the first
+   manifest, exact record counts, unique attempt IDs within the day and each
+   required body occurrence in its feed, date and validity group.
+2. Exact hashes and lengths for raw and quarantined bodies, including repeated
+   references to bytes stored once within a block. Quarantine bytes stay out of
+   the replay tables.
+3. One generation digest per agency, covering every sequence and serialized
+   capture field. This verifies v1's inferred ordinals against the published
+   source set. A second check compares the regenerated manifest, table rows,
+   file lengths and SHA-256 values with the published manifest and the actual
+   bytes fetched from B2.
+
+Any discrepancy or failed read exits nonzero. A generation change during a
+check requires another run. Keep the collector on v1 and investigate a mismatch
+before attempting any migration. A successful run establishes parity with that
+published source set through the scanned raw history. The check does not
+inspect earlier pages for extra rows outside the published interval or
+detect polls missing from both archives. Use the daily report for schedule
+coverage and the collector health endpoint for the unuploaded tail.
+
 ## Restore and verify a sample
 
 The maintenance worker performs one remote sample audit per UTC date when a

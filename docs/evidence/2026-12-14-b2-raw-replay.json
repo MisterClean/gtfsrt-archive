@@ -1,0 +1,114 @@
+{
+  "verification": "B2 raw v1 to replay_only Parquet",
+  "result": "passed",
+  "scope": "Rebuilt the reported scheduled UTC dates from private B2 raw objects. Compared every generated replay shard by SHA-256 and size to the published manifest and a fresh GET. Verified quarantine separately.",
+  "source_base_commit": "0a829b055a520188d635e8c9502fc47c3094b097",
+  "local_source_sha256": {
+    "Cargo.lock": "b9aa2e8bb55af082f757badb75f39b6129585558a807754f892f61f5df4de30c",
+    "src/archive.rs": "2d8af47227d9b3287bf78f1f431b8299ade860a015261a81f783adfc641aad1e",
+    "src/main.rs": "eadbd0e4aa74ff380cda5addc282a55d4f56440b1f7dcb658dab845aeabbec2c",
+    "src/reporting.rs": "dc008368b68b4ef1fd92e3fad1335ef0647532e8ee26deebc05da27c5c87af66",
+    "src/storage.rs": "0739be4d8bdc1ffbeb05a98954e2f3f79d433db18fe3d4baf3fdb69b9c2f313e",
+    "src/storage/cache.rs": "9c1d601c4ad7b6482a8e537749091c2a433ce625d2b4745733c259c6a38c7289",
+    "src/storage/verify_raw.rs": "d45c6dacca32586b3ae73a049809973f6dfcf63f37aedc7fb9de4688b7a3f47e"
+  },
+  "platform": "Darwin arm64",
+  "build": "cargo build --locked --release --config 'profile.release.lto=false'",
+  "command": "gtfsrt-archive verify-raw --date 2026-12-11 --date 2026-12-12 --date 2026-12-13",
+  "scan": {
+    "started_utc": "2026-12-14T19:22:53.103032Z",
+    "last_comparison_utc": "2026-12-14T21:40:42.807672Z",
+    "completed_utc_by_date": {
+      "2026-12-11": "2026-12-14T20:12:27.640119Z",
+      "2026-12-12": "2026-12-14T20:57:43.231534Z",
+      "2026-12-13": "2026-12-14T21:40:42.807672Z"
+    },
+    "input_manifest_pages_scanned": 2487,
+    "raw_high_water_at_listing": 5837849,
+    "maximum_bulk_get_starts_per_second": 10,
+    "maximum_concurrent_bulk_gets": 4
+  },
+  "totals": {
+    "attempts": 578880,
+    "valid_bodies": 569649,
+    "quarantined_bodies": 231,
+    "packs_checked": 65593,
+    "parquet_shards": 135,
+    "parquet_bytes": 1707420773,
+    "outcomes": {
+      "success": 569649,
+      "skipped": 8687,
+      "failed": 544
+    },
+    "agency_days": 66,
+    "raw_manifest_day_references": 2079
+  },
+  "days": [
+    {
+      "date": "2026-12-11",
+      "source_set_sha256": "c0696e554ffd5392fe84e4cbed815c972b04a7457ded4408f7a47512cf3c9182",
+      "agencies": 22,
+      "first_sequence": 5103424,
+      "last_sequence": 5296383,
+      "attempts": 192960,
+      "outcomes": {
+        "failed": 230,
+        "skipped": 2582,
+        "success": 190148
+      },
+      "valid_bodies": 190148,
+      "quarantined_bodies": 141,
+      "raw_manifests": 667,
+      "packs_checked": 21762,
+      "parquet_shards": 46,
+      "parquet_bytes": 795972317
+    },
+    {
+      "date": "2026-12-12",
+      "source_set_sha256": "94a3de054bcd030a773f62fbaa94af378cfca08bda60154dc86cf3b97930c19b",
+      "agencies": 22,
+      "first_sequence": 5296384,
+      "last_sequence": 5489343,
+      "attempts": 192960,
+      "outcomes": {
+        "failed": 55,
+        "skipped": 326,
+        "success": 192579
+      },
+      "valid_bodies": 192579,
+      "quarantined_bodies": 18,
+      "raw_manifests": 713,
+      "packs_checked": 22365,
+      "parquet_shards": 45,
+      "parquet_bytes": 531713679
+    },
+    {
+      "date": "2026-12-13",
+      "source_set_sha256": "e176480cc9a062aa78bf31b345c545bf561a9458eb99a4d8045967d619b66e0f",
+      "agencies": 22,
+      "first_sequence": 5489344,
+      "last_sequence": 5682303,
+      "attempts": 192960,
+      "outcomes": {
+        "failed": 259,
+        "skipped": 5779,
+        "success": 186922
+      },
+      "valid_bodies": 186922,
+      "quarantined_bodies": 72,
+      "raw_manifests": 699,
+      "packs_checked": 21466,
+      "parquet_shards": 44,
+      "parquet_bytes": 379734777
+    }
+  ],
+  "collector_observation": {
+    "initial_run": "Higher concurrency triggered B2 throttling. One collector upload failed at 19:15:51 UTC with local copies retained. After pausing the verifier, 140 objects were verified at 19:22:07 UTC.",
+    "successful_run": {
+      "upload_cycles_verified": 27,
+      "upload_failures": 0,
+      "maximum_sampled_oldest_unuploaded_seconds": 304
+    }
+  },
+  "limitations": "Parity with published days only. The verifier checks global manifest-key continuity, reads from the page containing the earliest reported attempt through the listing boundary and checks all raw packs for those dates. It cannot prove a never-recorded poll, nor does it verify compatible projections or later arrivals beyond that boundary."
+}

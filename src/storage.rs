@@ -1,5 +1,7 @@
 //! Single-writer S3-compatible upload with SHA-256 read-back verification.
 mod audit;
+mod verify_raw;
+pub use verify_raw::{RawVerification, verify_raw};
 mod cache;
 mod gateway;
 #[cfg(test)]

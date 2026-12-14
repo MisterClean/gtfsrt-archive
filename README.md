@@ -505,6 +505,7 @@ Global flags: `--config`, `--data-dir`, `--profile`. Run `gtfsrt-archive <comman
 | `restore KEY SHA256 OUT` | Downloads one object and verifies it before writing |
 | `restore-audit` | Runs the daily sample audit now |
 | `validate MANIFEST` | Checks a restored generation's hashes, schemas, row counts and coverage |
+| [`verify-raw --date D`](docs/runbooks.md#verify-a-full-day-from-b2-raw-packs) | Rebuilds a closed UTC day's replay Parquet from B2 raw packs in temporary storage and verifies the published shards. Repeat `--date` to share a manifest scan. |
 | `reconstruct MANIFEST ATTEMPT OUT` | Writes the exact bytes of one observation |
 | `retention` | Dry run that lists which objects would be eligible for deletion, page by page. It never deletes anything. |
 | **Static GTFS** | |
@@ -686,6 +687,7 @@ VP = vehicle positions, TU = trip updates.
 
 | Document | Covers |
 | --- | --- |
+| [Archive v2 implementation plan](docs/v2-implementation-plan.md) | Proposed B2 source of truth, Railway nightly job, capture reconciliation, cutover and rollback |
 | [Runbooks](docs/runbooks.md) | Deploying, adding a publisher, diagnosing failures, restoring, and changing retention |
 | [Parquet schemas](docs/schemas.md) | Replay tables, manifests, generations, validation and reconstruction |
 | [Compatible archive](docs/compatibility.md) | The gtfsrt.io-compatible tables, bucket layout, publication and recovery |

@@ -809,7 +809,11 @@ fn raw_receipts_after(data_dir: &Path, cursor: &str) -> Result<Vec<UploadReceipt
 
 pub(super) fn read_raw_manifest(path: &Path, verified: &UploadReceipt) -> Result<RawManifest> {
     let compressed = read_local_manifest(path, verified)?;
-    let mut decoder = zstd::stream::read::Decoder::new(compressed.as_slice())?;
+    decode_raw_manifest(&compressed)
+}
+
+pub(super) fn decode_raw_manifest(compressed: &[u8]) -> Result<RawManifest> {
+    let mut decoder = zstd::stream::read::Decoder::new(compressed)?;
     decoder.window_log_max(25)?;
     let mut data = Vec::new();
     decoder

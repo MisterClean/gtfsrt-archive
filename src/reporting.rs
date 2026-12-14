@@ -59,17 +59,30 @@ impl ClosedDay {
     }
 }
 
-#[derive(Serialize)]
-struct ParquetSource {
-    agency: String,
-    generation: String,
-    manifest_key: String,
-    manifest_sha256: String,
-    capture_count: u64,
-    first_sequence: i64,
-    last_sequence: i64,
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ParquetSource {
+    pub agency: String,
+    pub generation: String,
+    pub manifest_key: String,
+    pub manifest_sha256: String,
+    pub capture_count: u64,
+    pub first_sequence: i64,
+    pub last_sequence: i64,
     verified_at: i64,
-    manifest_bytes: u64,
+    pub manifest_bytes: u64,
+}
+
+pub(crate) fn source_digest(
+    date: NaiveDate,
+    attempts: u64,
+    last_sequence: i64,
+    sources: &[&ParquetSource],
+) -> Result<String> {
+    let coverage = Coverage {
+        attempts,
+        last_sequence,
+    };
+    Ok(sha256(&serde_json::to_vec(&(date, coverage, sources))?))
 }
 
 struct Partition {
@@ -789,7 +802,8 @@ fn plan_day(data: &Path, date: NaiveDate) -> Result<Option<(File, PlannedDay)>> 
         .iter()
         .map(|partition| &partition.source)
         .collect();
-    let source_set_sha256 = sha256(&serde_json::to_vec(&(date, coverage, sources))?);
+    let source_set_sha256 =
+        source_digest(date, coverage.attempts, coverage.last_sequence, &sources)?;
     let key = format!("{REPORT_PREFIX}/date={date}/{source_set_sha256}.json");
     let marker = ReportMarker {
         coverage,
