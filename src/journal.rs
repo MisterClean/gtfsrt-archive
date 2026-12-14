@@ -35,12 +35,21 @@ const HEALTH_COUNTS: &str = "
     CASE WHEN json_extract(record, '$.validation_status') = 'valid'
           AND json_extract(record, '$.entity_count') = 0 THEN 1 ELSE 0 END AS empty,
     COALESCE(json_extract(record, '$.payload_length'), 0) AS payload_bytes";
-const LIVE_HEALTH_ROWS: &str = "
-    NOT EXISTS (
-        SELECT 1 FROM evicted_partitions AS marker
-        WHERE marker.agency = c.agency_id AND c.sequence <= marker.last_sequence
-          AND c.scheduled_at >= marker.start_at AND c.scheduled_at < marker.end_at
-    )";
+// During a partial restore, the rollup still owns the original sequences.
+// Drive this lookup from the small marker table. Normally every probe of
+// captures_agency_scheduled is empty. Late arrivals have higher sequences.
+pub(crate) const RESTORING_SEQUENCES: &str = "
+    SELECT restored.sequence FROM evicted_partitions AS marker
+    CROSS JOIN captures AS restored
+    WHERE restored.agency_id = marker.agency
+      AND restored.scheduled_at >= marker.start_at AND restored.scheduled_at < marker.end_at
+      AND restored.sequence <= marker.last_sequence";
+
+// SQLite matches expression indexes syntactically. Keep the index and the
+// aggregate in sync, including the sentinel for a malformed receipt. Bad
+// receipts must fail health checks without preventing journal startup.
+const RECEIPT_BYTES: &str =
+    "CASE WHEN json_valid(value) THEN json_extract(value, '$.bytes') ELSE -1 END";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EvictedPartition {
@@ -206,6 +215,39 @@ fn initialize_schema(db: &mut Connection) -> Result<()> {
 }
 
 impl Journal {
+    /// Build optional covering indexes before starting the collector. These
+    /// are additive so read-only tools and older v1 journals still work.
+    pub fn prepare_health_indexes(&self) -> Result<()> {
+        self.db
+            .execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS captures_health ON captures(
+                scheduled_at, agency_id,
+                json_extract(record, '$.outcome'), json_extract(record, '$.error_category'),
+                json_extract(record, '$.started_at'), json_extract(record, '$.validation_status'),
+                json_extract(record, '$.entity_count'), json_extract(record, '$.payload_length')
+             );
+             CREATE INDEX IF NOT EXISTS uploaded_health ON state({RECEIPT_BYTES})
+                WHERE key LIKE 'uploaded:%';"
+            ))
+            .context("index capture and upload health fields")
+    }
+
+    pub fn uploaded_bytes(&self) -> Result<u64> {
+        let (total, minimum): (i64, Option<i64>) = self.db.query_row(
+            &format!(
+                "SELECT COALESCE(SUM({RECEIPT_BYTES}), 0), MIN({RECEIPT_BYTES})
+                      FROM state WHERE key LIKE 'uploaded:%'"
+            ),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        ensure!(
+            minimum.is_none_or(|bytes| bytes >= 0),
+            "invalid upload receipt"
+        );
+        Ok(u64::try_from(total)?)
+    }
+
     pub fn open(data_dir: &Path) -> Result<Self> {
         create_directory(data_dir)?;
         let spool = data_dir.join("payloads");
@@ -283,6 +325,9 @@ impl Journal {
 
     /// Persist an attempt's identity so a crash cannot erase the record of a possible request.
     pub(crate) fn reserve_attempt(&self, capture: &Capture) -> Result<()> {
+        // Queue behind partition eviction before SQLite's busy timer starts.
+        // The collector checks the slot deadline again after reservation.
+        let _lock = self.shared_cache_lock()?;
         let record = serde_json::to_string(capture)?;
         self.db
             .execute(
@@ -337,11 +382,7 @@ impl Journal {
         payload: Option<&[u8]>,
         state: Option<(&str, &str)>,
     ) -> Result<()> {
-        let _lock = capture
-            .payload_sha256
-            .as_ref()
-            .map(|_| self.shared_cache_lock())
-            .transpose()?;
+        let _lock = self.shared_cache_lock()?;
         match (&capture.payload_sha256, capture.payload_length, payload) {
             (Some(hash), Some(length), Some(payload)) => {
                 self.store_verified_payload(hash, length, payload)?;
@@ -415,6 +456,7 @@ impl Journal {
         captures: &[Capture],
         state: Option<(&str, &str)>,
     ) -> Result<()> {
+        let _lock = self.shared_cache_lock()?;
         let transaction = self.db.transaction()?;
         for capture in captures {
             ensure!(
@@ -917,12 +959,14 @@ impl Journal {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let hashes = {
+            // Read the small pin set once per locked batch, not once per hash.
+            // Missing snapshots must not turn NOT IN into a NULL result.
             let mut statement = transaction.prepare(
                 "SELECT queue.hash FROM payload_gc AS queue
-                 WHERE NOT EXISTS (
-                     SELECT 1 FROM state
+                 WHERE queue.hash NOT IN (
+                     SELECT json_extract(value, '$.snapshot.payload_sha256') FROM state
                      WHERE key GLOB 'collector.progress.*'
-                       AND json_extract(value, '$.snapshot.payload_sha256') = queue.hash
+                       AND json_extract(value, '$.snapshot.payload_sha256') IS NOT NULL
                  )
                  ORDER BY queue.rowid LIMIT ?1",
             )?;
@@ -988,7 +1032,8 @@ impl Journal {
         let transaction = self.db.unchecked_transaction()?;
         let total_captures: i64 = transaction.query_row(
             &format!(
-                "SELECT (SELECT COUNT(*) FROM captures AS c WHERE {LIVE_HEALTH_ROWS})
+                "SELECT (SELECT COUNT(*) FROM captures)
+                      - (SELECT COUNT(*) FROM ({RESTORING_SEQUENCES}))
                       + COALESCE((SELECT SUM(capture_count) FROM evicted_partitions), 0)"
             ),
             [],
@@ -1010,7 +1055,7 @@ impl Journal {
             let mut statement = transaction.prepare(&format!(
                 "SELECT {HEALTH_GROUPS}, {HEALTH_COUNTS} FROM captures AS c
                  WHERE scheduled_at >= ?1 AND (?2 IS NULL OR scheduled_at < ?2)
-                   AND {LIVE_HEALTH_ROWS}
+                   AND sequence NOT IN ({RESTORING_SEQUENCES})
                  UNION ALL
                  SELECT outcome, gap, attempts, starts, on_time, late, empty, payload_bytes
                  FROM evicted_health WHERE minute_at >= ?1 AND (?2 IS NULL OR minute_at < ?2)"
@@ -1224,6 +1269,28 @@ mod tests {
     }
 
     #[test]
+    fn health_indexes_cover_existing_and_replaced_receipts_without_hiding_corruption() -> Result<()>
+    {
+        let data = tempfile::tempdir()?;
+        let mut journal = Journal::open(data.path())?;
+        journal.set_state("unrelated", "not JSON")?;
+        let mut receipt = upload_receipt("raw/v1/file");
+        journal.commit_upload(&receipt, None)?;
+        assert_eq!(journal.uploaded_bytes()?, 20);
+        journal.prepare_health_indexes()?;
+        journal.prepare_health_indexes()?;
+        let reader = Journal::open_readonly(data.path())?;
+        assert_eq!(reader.uploaded_bytes()?, 20);
+        receipt.bytes = 30;
+        journal.commit_upload(&receipt, None)?;
+        journal.commit_upload(&upload_receipt("raw/v1/other"), None)?;
+        assert_eq!(reader.uploaded_bytes()?, 50);
+        journal.set_state("uploaded:raw/v1/file", "{")?;
+        assert!(reader.uploaded_bytes().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn upload_commit_rolls_back_both_receipt_and_watermark_on_write_failure() -> Result<()> {
         for rejected_key in ["uploaded:manifests/raw/v1/test", "raw_uploaded_sequence"] {
             let data = tempfile::tempdir()?;
@@ -1433,6 +1500,36 @@ mod tests {
         assert_eq!(recovered.completed_at, 2_000);
         assert_eq!(recovered.error_category.as_deref(), Some("interrupted"));
         assert_eq!(recovered.started_at, None);
+    }
+
+    #[test]
+    fn reservation_queues_behind_cache_cleanup_before_starting_sqlite_write() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let collector = Journal::open(data.path())?;
+        collector.db.busy_timeout(Duration::ZERO)?;
+        let mut worker = Journal::open(data.path())?;
+        let lock = worker.exclusive_cache_lock()?;
+        let write = worker
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (started, ready) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let reservation = thread::spawn(move || {
+            started.send(()).unwrap();
+            finished
+                .send(collector.reserve_attempt(&capture(1_000, None)))
+                .unwrap();
+        });
+        ready.recv()?;
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        write.commit()?;
+        drop(lock);
+        result.recv_timeout(Duration::from_secs(3))??;
+        reservation.join().expect("reservation thread panicked");
+        Ok(())
     }
 
     #[test]
@@ -1675,6 +1772,8 @@ mod tests {
             (body.len() + malformed.len()) as u64
         );
         let health = serde_json::to_value(health)?;
+        journal.prepare_health_indexes()?;
+        assert_eq!(serde_json::to_value(journal.capture_health(0)?)?, health);
         assert!(journal.evict_partition(&marker)?);
         assert_eq!(journal.collect_payload_garbage(10)?, 2);
         assert!(journal.captures_after(0, 10)?.is_empty());

@@ -1,0 +1,172 @@
+{
+  "baseline": "fed16938e298ec638861048ac41fcebbbec4c837",
+  "system": "Linux arm64 6.8.0-100-generic, Rust 1.99.0 Bookworm, release --locked, MALLOC_ARENA_MAX=2",
+  "fixture": {
+    "captures": 385920,
+    "eviction_markers": 594,
+    "upload_receipts": 600000,
+    "baseline_journal_bytes": 774479872,
+    "indexed_journal_bytes": 801157120
+  },
+  "status": {
+    "matched_pairs_per_condition": 5,
+    "order": "baseline then revised on odd pairs, reversed on even pairs",
+    "ignored_fields": [
+      "timestamp",
+      "disk_free_bytes",
+      "disk_used_fraction",
+      "oldest_unuploaded_age_seconds"
+    ],
+    "cold_before": {
+      "elapsed_s": [
+        4.0986,
+        3.6696,
+        3.8896,
+        3.5844,
+        4.16
+      ],
+      "cpu_s": [
+        3.1214,
+        3.1349,
+        3.2636,
+        3.1299,
+        3.263
+      ],
+      "rss_peak_mib": [
+        15.125,
+        15,
+        15,
+        15.125,
+        15
+      ],
+      "final_db_resident_bytes_per_pass": 579473408
+    },
+    "cold_after": {
+      "elapsed_s": [
+        0.4689,
+        0.2534,
+        0.4157,
+        0.2607,
+        0.3931
+      ],
+      "cpu_s": [
+        0.1889,
+        0.1857,
+        0.1819,
+        0.1877,
+        0.1774
+      ],
+      "rss_peak_mib": [
+        15.25,
+        15.375,
+        15.125,
+        15.25,
+        15.25
+      ],
+      "final_db_resident_bytes_per_pass": 25595904
+    },
+    "warm_before": {
+      "elapsed_s": [
+        2.9186,
+        3.2638,
+        3.0733,
+        2.7618,
+        2.8422
+      ],
+      "cpu_s": [
+        2.8489,
+        2.9264,
+        2.8268,
+        2.7606,
+        2.7881
+      ]
+    },
+    "warm_after": {
+      "elapsed_s": [
+        0.1609,
+        0.1541,
+        0.1559,
+        0.1469,
+        0.1595
+      ],
+      "cpu_s": [
+        0.1513,
+        0.1528,
+        0.1523,
+        0.1466,
+        0.1529
+      ]
+    }
+  },
+  "compatible_export": {
+    "valid_captures": 1024,
+    "unrecognized_bytes_per_capture": 65536,
+    "matched_files_per_pair": 6,
+    "shard_bytes": 67234645,
+    "initial_resident_bytes": 67239936,
+    "baseline_elapsed_s": [
+      0.987,
+      0.945,
+      0.996
+    ],
+    "revised_elapsed_s": [
+      1.119,
+      1.086,
+      0.968
+    ],
+    "baseline_final_resident_bytes": [
+      67239936,
+      67239936,
+      67239936
+    ],
+    "revised_final_resident_bytes": [
+      0,
+      0,
+      0
+    ]
+  },
+  "supervised_run": {
+    "sample": "memory.current in KiB every 200 ms, 95 samples over 19 seconds including the offline test driver, before SIGTERM",
+    "scenario": "cold DB with existing indexes for the revised build, 67 feeds with five-second failure/backoff slots and one 1024-capture local raw export, no remote access or nightly work",
+    "raw_pack_count": 3,
+    "concatenated_sorted_raw_pack_sha256": "0c048ab4ba0f7898733fcc011c0902fa272682504eee5f413b604368f03f7847",
+    "runs": [
+      {
+        "build": "after",
+        "initial_kib": 78704,
+        "mean_kib": 236898,
+        "peak_sample_kib": 250568,
+        "connect_failures": 201,
+        "backoff": 54,
+        "slots": 255
+      },
+      {
+        "build": "before",
+        "initial_kib": 81012,
+        "mean_kib": 556632,
+        "peak_sample_kib": 767052,
+        "connect_failures": 201,
+        "backoff": 54,
+        "slots": 255
+      },
+      {
+        "build": "before",
+        "initial_kib": 80836,
+        "mean_kib": 546735,
+        "peak_sample_kib": 753524,
+        "connect_failures": 201,
+        "backoff": 54,
+        "slots": 255
+      },
+      {
+        "build": "after",
+        "initial_kib": 80872,
+        "mean_kib": 239528,
+        "peak_sample_kib": 252576,
+        "connect_failures": 201,
+        "backoff": 61,
+        "slots": 262
+      }
+    ]
+  }
+}

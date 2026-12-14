@@ -392,6 +392,27 @@ pub fn read_manifest_metadata(path: &Path) -> Result<ArchiveManifest> {
     Ok(manifest)
 }
 
+impl ArchiveManifest {
+    /// Staging uses hard links. Removing the scratch tree leaves the same
+    /// pages cached on the outbox inode after a full replay scan.
+    pub(crate) fn release_replay_cache(&self, path: &Path) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let depth = Path::new(&manifest_path(self)).components().count();
+        let Some(root) = path.ancestors().nth(depth) else {
+            return;
+        };
+        for shard in &self.files {
+            if matches!(shard.table.as_str(), "captures" | "snapshot_bodies")
+                && let Ok(file) = File::open(root.join(&shard.path))
+            {
+                crate::release_file_cache(&file);
+            }
+        }
+    }
+}
+
 /// Visit captures in journal sequence order, with the exact body for valid observations.
 ///
 /// Only capture and snapshot-body shards are needed. Their hashes and schemas,

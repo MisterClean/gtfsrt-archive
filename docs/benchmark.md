@@ -295,3 +295,116 @@ The next production comparison should include average container RAM, the nightly
 peak, poll timeliness, upload backlog, and successful daily publication and
 restore. The process and file-cache measurements cover different resources and
 their percentage reductions cannot be added together.
+
+## December 13, 2026 production audit
+
+The [cost breakdown](costs.md#production-usage-december-713-2026) uses
+[Railway usage and RailQL measurements](evidence/2026-12-13-railway-usage.json).
+Production ran `fed1693` with 67 enabled feeds, 2 vCPUs, a 3 GB memory
+limit and an 80 GB volume. From December 11 through 13 UTC, the 864
+five-minute memory samples averaged 1.77 GB and the 95th percentile was
+2.25 GB. The billing counter averaged 1.74 GB over the same period. During
+08:00–10:00 UTC the samples averaged 2.41 GB, versus 1.71 GB at other times.
+One raw sample reached the 3 GB ceiling. Reducing the peak alone would
+leave most RAM costs in place.
+
+Each day had a successful remote restore audit, 22 local Parquet commits
+and 22 verified compatible publications. Local compaction took 295, 279 and
+231 seconds. No upload backlog warning appeared in the three days.
+On December 12 at 09:14 UTC and December 13 at 09:01 UTC a poll reservation
+failed with SQLite code 5. Each was followed by a volume remount and worker
+startup. These events coincided with cleanup, but the logs did not identify
+the lock holder. The last health samples of those days recorded 118 and 80
+offline gaps respectively, with no outstanding recovery ranges.
+
+### Changes under test
+
+- The five-minute health pass used to parse a day of JSON captures and
+  every upload receipt. Two optional SQLite expression indexes keep just
+  the required fields together. The first `run` builds them before polling
+  when there is disk headroom. Existing v1 journals remain readable. The
+  indexes add startup work, disk space and updates on writes.
+- Health and daily coverage count partially restored sequences from the
+  eviction markers. This avoids searching historical markers for every
+  observation. Later observations remain visible during restoration.
+- A hard-linked scratch copy shares Linux file pages with its source. After
+  compatible projection and after the final daily linkage pass, the worker
+  requests [release of clean replay pages](https://man7.org/linux/man-pages/man2/posix_fadvise.2.html).
+  Later scans can incur disk reads. The hint never operates on SQLite, its
+  WAL, or an unverified substitute for the source.
+- Poll reservations, gaps and payload-free commits now take the same shared
+  file lock as payload commits before contending for the SQLite writer.
+  Cache cleanup checks conditional pins once per batch. An exclusive cleanup
+  can still delay polls. The reservation deadline check remains in force.
+
+### Local Linux release comparison
+
+Both builds used the locked dependencies, the Dockerfile's Rust 1.99.0
+Bookworm image on arm64 Linux and `MALLOC_ARENA_MAX=2`. The baseline was
+`fed1693`. No agency payloads, production journal or B2 credentials were used.
+
+The synthetic v1 journal had 385,920 captures across two days, 594 historical
+eviction markers and 600,000 upload receipts. The receipt count is a workload
+assumption. The two additional indexes increased the 739 MiB database by
+25.4 MiB. Timings below exclude index creation. For each cold pair the test
+requested eviction of just the closed test database's clean pages and checked
+zero residency with `fincore` before launching `status`. Warm runs retained
+the preceding pass's pages. The order alternated between pairs.
+
+| Median over five pairs per condition | Baseline | Revised |
+| --- | ---: | ---: |
+| Cold journal pages resident after status | 552.63 MiB | 24.41 MiB |
+| Cold status CPU | 3.135 s | 0.186 s |
+| Cold status elapsed | 3.890 s | 0.393 s |
+| Warm status CPU | 2.827 s | 0.152 s |
+| Warm status elapsed | 2.919 s | 0.156 s |
+| Cold status peak process RSS | 15.00 MiB | 15.25 MiB |
+
+The paired JSON reports agreed apart from clock, backlog age and disk space
+fields excluded from comparison. The 95.6% reduction measures file pages
+resident after this operation. Other parts of the service also touch the
+database. The process itself used roughly the same memory.
+
+A separate three-pair `compatible-export` exercise warmed replay shards for
+1,024 valid observations with unique 64 KiB unknown protobuf fields. All six
+outbox files matched by SHA-256. Linux retained 67,239,936 bytes of replay
+pages after every baseline run and zero after each revised run. Median elapsed
+time increased from 0.987 to 1.086 seconds, including the second day's scan
+for spillover.
+
+### Supervised collector and worker
+
+Two matched pairs of 19-second `run` trials averaged **538.8 MiB before and
+232.6 MiB after**, a 56.8% reduction in Linux container memory. The reductions
+were 57.4% and 56.2% with the order reversed. The [local measurements](evidence/2026-12-13-linux-memory.json)
+include each run's starting memory, mean and highest sample.
+
+Each trial started with zero resident journal pages, an established journal
+and the appropriate indexes already built. The driver sampled cgroup v2
+`memory.current` every 200 ms, including its own memory. The worker exported
+1,024 valid synthetic observations and produced the same three raw packs by
+SHA-256 in each trial. It completed one health pass. The application refused
+loopback feed addresses, so all 67 test feeds exercised connection failure
+and backoff on five-second slots. Each trial recorded 201 failed attempts.
+Slot boundaries varied by a few backoff skips.
+
+These short trials isolate the cost of a health pass and raw export. They
+exclude successful network collection, production-sized spool metadata,
+B2 operations, the first index build and nightly compaction. A smaller
+container limit could also cause more disk reads or interruptions.
+
+### Production verification
+
+Keep one collector on the existing volume. Compare at least three complete
+UTC days with the same feeds, preferably a full week including weekdays
+and weekends. Compare equivalent payload volumes, peak samples and actual
+byte-seconds. Beating 50% against December 11–13 requires a mean below
+0.872 GB. Inspect the new `archive container memory` logs for anonymous
+memory, file pages and reclaimable kernel slab. These overlap the total.
+The audit had access to Railway metrics and logs, but no registered SSH
+key for a current Linux memory breakdown.
+
+Check scheduler delays, offline gaps, SQLite errors, worker restarts,
+upload age, daily reporting, all 22 agency publications and restore audits.
+Leave raw deletion disabled. Confirm any savings against the project usage
+report before changing replica limits.

@@ -608,12 +608,14 @@ itself stays private.
 | Collector, 68 loopback feeds, 62 seconds (Debian, glibc, `MALLOC_ARENA_MAX=2`) | 26.8 MiB mean RSS; 0 late starts |
 | Production, 68 feeds, 24 hours (December 1, 2026) | 195,847 scheduled attempts; 9.33 GB of decoded protobuf |
 | Production nightly compaction | 22 agency-days compacted to Parquet in 332 seconds |
+| Production, 67 feeds, December 11–13, 2026 UTC | 1.74 GB time-weighted RAM, 0.060 vCPU, 8.28 GB public egress over three days |
 
 Container memory graphs can look much larger than these numbers. They include
 the kernel's page cache for the SQLite journal and spool, which the kernel can
-reclaim. The worker advises Linux to drop cached pages after bulk reads of
-spool and upload files. [docs/benchmark.md](docs/benchmark.md) covers compression choices,
-measurements of every layout option, and the production memory investigation.
+reclaim. The worker advises Linux to release cached pages after bulk spool
+reads, uploads and replay processing. Health checks read indexed fields from
+the journal. See the [production audit and local comparisons](docs/benchmark.md#december-13-2026-production-audit)
+and the [Railway usage breakdown](docs/costs.md).
 
 ## Covered agencies
 

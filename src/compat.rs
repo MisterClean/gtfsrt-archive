@@ -236,6 +236,7 @@ fn export_with_reserve(
                 && visited.last_sequence == source.last_sequence,
             "compatibility input manifest changed during export"
         );
+        visited.release_replay_cache(input);
     }
 
     let mut files = Vec::new();
