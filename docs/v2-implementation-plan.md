@@ -1,6 +1,6 @@
 # Archive v2 implementation and migration plan
 
-**Status, 2026-12-14.** Step 1 passed locally against the private production archive. The read-only [verification command](runbooks.md#verify-a-full-day-from-b2-raw-packs) and shared replay encoder are implemented. The separate publisher, collector changes, new B2 keys and migration below remain proposals. Production still runs v1.
+**Status, 2026-12-14.** The [read-only verifier](runbooks.md#verify-a-full-day-from-b2-raw-packs) passed against the existing private v1 archive. The branch also implements an [opt-in bundle writer](runbooks.md#switch-the-raw-writer-to-cross-feed-bundles) and mixed-format replay. Bundle testing uses synthetic local fixtures. Production still runs v1. The initial installation remains on hold for uninterrupted sampling. The independent nightly publisher and smaller collector journal remain future work.
 
 [Rollout gates](#implementation-sequence-and-rollout-gates) · [Migration runbook](#migration-runbook) · [Rollback](#rollback-and-disaster-recovery) · [Verification](#verification-and-decision-criteria)
 
@@ -8,7 +8,7 @@
 
 Keep one always-on Railway collector with its existing persistent volume. Send self-contained compressed raw batches to private Backblaze B2. Run a separate, short-lived Railway service to produce nightly Parquet from B2. Keep the current public archive contract, Cloudflare gateway and R2 mirror. No intermediate Railway bucket is needed.
 
-**Move the reader first, the publisher second and the collector last.** V1 already uploads raw packs. Use those packs for the first two stages. Measure daytime RAM again after moving publication so we can tell how much the new collector actually saves. Keep the option to stay on the v1 writer if the extra complexity is hard to justify.
+**Build the reader first, then reduce raw object counts before moving nightly publication.** Keep the current SQLite journal as the capture path throughout the bundle rollout. Measure daytime RAM again after moving publication and before changing the journal.
 
 **Require zero lost or duplicated committed attempts across the migration.** Preserve the exact selected response bytes and every observation, including failures and gaps. Prove equality by identity and content. A matching row count alone cannot catch one lost attempt replaced by a duplicate.
 
@@ -44,6 +44,33 @@ Keep `schedule-publisher` out of the change. Confirm that exactly one process ow
 4. Start with the existing [GTFRAW01](../src/raw.rs) pack codec and small Zstandard blocks. Let compression handle repeats. Defer optional within-batch deduplication until measured benefits justify it. Only share byte-identical bodies after length, SHA-256 and byte comparison. Never suppress an observation or use a semantic GTFS delta as the sole copy.
 5. Freeze archive identity, destination, feed configuration history, schedule windows and format versions with each input. Store sanitized identities and configuration hashes. Exclude credentials and secret header values. Keep raw, quarantine and operational metadata private.
 
+## Implemented raw bundle format
+
+The maintenance worker snapshots the committed sequence every five minutes.
+Each page contains at most 1,024 attempts. Arrivals after the snapshot stay
+in the journal for the next pass. Extra publication work can trigger uploads
+without resetting the raw timer. A busy worker, restart or catch-up pass can
+change the observed interval and number of pages.
+
+The v2 writer orders body references by scheduled UTC date, validity and
+feed. For each feed it preserves the existing independent four-observation
+`GTFRAW01` frames, including exact protobuf bytes and repeated body references.
+It appends whole frames to one output buffer and splits before the next frame
+would exceed 8 MiB. One large frame can exceed the target. Each bundle covers
+one day and one validity class. Quarantine is always separate.
+
+The manifest includes all capture records and their ordered sequence numbers,
+even when every attempt lacks a body. Each artifact has a byte count and SHA-256.
+Its blocks identify the feed, original sequences, byte offset, length and frame
+SHA-256. The reader rejects gaps, overlaps, misaligned indexes, unexpected
+bodies, inconsistent lengths and digest mismatches. Daily storage accounting
+uses frame lengths so sharing an object never multiplies its cost across feeds.
+
+The durable switch is one-way for this release. The writer uses the existing
+upload receipts and maintenance lock. It does not introduce additional bucket
+credentials, change polling, remove SQLite rows early or move nightly work.
+The control log, checkpoint and publisher design below describes later stages.
+
 ## Durable write path
 
 ### Collector and SQLite
@@ -66,14 +93,14 @@ SQLite should grow with active feeds, unresolved work and a bounded reconciliati
 
 ### B2 commits and discovery
 
-Use the existing private destination. Proposed new keys are relative to its configured root. Include a unique archive epoch in new metadata. A new epoch links to its predecessor at an exact sequence and cannot reset numbering.
+Use the existing private destination. The raw v2 keys below are implemented. The control keys are proposed. Link any later archive epochs through control metadata at an exact sequence without resetting numbering or changing existing raw keys.
 
 | Proposed key or existing input | Contents and rule |
 | --- | --- |
 | `manifests/raw/v1/…` and its existing packs | Read in place. Preserve existing hashes, paths and original bytes. |
 | `control/v2/legacy/<range>-<sha>.json.zst` | Verified mapping from legacy manifest and attempt IDs to original sequences, plus source evidence where needed. |
-| `{raw,quarantine}/v2/<epoch>/<date>/<feed>/<sha>.pack` | Immutable packs grouped by scheduled UTC date, feed and validity. |
-| `manifests/raw/v2/<epoch>/<first>-<last>-<sha>.json.zst` | Ordered sequence and capture records, precise payload locators, lengths, digests, pack references and previous committed range digest. Include ranges with zero bodies. |
+| `{raw,quarantine}/v2/date=<date>/<first>-<part>-<sha>.gtfr.zst` | Immutable cross-feed bundles separated by scheduled UTC date and validity. |
+| `manifests/raw/v2/<first>-<last>-<sha>.json.zst` | Ordered sequences, capture records, bundle references, indexed frames and digests. Include pages with zero bodies. |
 | `control/v2/transitions/<epoch>-<sha>.json` | Predecessor, handoff sequence, checkpoint digest, last old and first new manifest digests and writer version. |
 | `control/v2/checkpoints/<epoch>/<sequence>-<sha>.json.zst` | Restart state at a verified boundary, including feed windows, retry state, recovery ranges, active validator body references, pending reservations as of the checkpoint and applied range digest. No credentials. |
 | `control/v2/days/<date>/<revision>-<sha>.json.zst` | Cumulative input index, predecessor digest, covered sequences, ordered attempt digest, roster and slot evidence, closure status and exact manifest references. |

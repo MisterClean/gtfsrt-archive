@@ -141,11 +141,11 @@ async fn rejects_corrupt_pack_or_published_shard() -> Result<()> {
 async fn replace_page(store: &InMemory, edit: impl FnOnce(&mut RawManifest)) -> Result<()> {
     let key = list(store, RAW_PREFIX).await?.remove(0);
     let path = ObjectPath::from(key);
-    let mut page = cache::decode_raw_manifest(&store.get(&path).await?.bytes().await?)?;
+    let mut page = raw::decode_manifest(store.get(&path).await?.bytes().await?.as_ref())?;
     edit(&mut page);
     let bytes = zstd::stream::encode_all(serde_json::to_vec(&page)?.as_slice(), 3)?;
     let replacement = ObjectPath::from(format!(
-        "{RAW_PREFIX}/{:020}-{:020}-{}.json.zst",
+        "{RAW_PREFIX}/v1/{:020}-{:020}-{}.json.zst",
         page.first_sequence,
         page.last_sequence,
         sha256(&bytes)
@@ -183,7 +183,10 @@ async fn rejects_missing_pack_and_unproven_ordinals() -> Result<()> {
     assert!(err.to_string().contains("missing bodies"), "{err:#}");
     replace_page(&store, |p| p.last_sequence += 1).await?;
     let err = verify_raw(&destination, &[date]).await.unwrap_err();
-    assert!(err.to_string().contains("ambiguous v1 sequence"), "{err:#}");
+    assert!(
+        err.to_string().contains("ambiguous raw sequence"),
+        "{err:#}"
+    );
     Ok(())
 }
 
@@ -192,6 +195,7 @@ async fn refuses_to_overlook_a_later_raw_page_for_a_closed_day() -> Result<()> {
     let (destination, store) = fixture().await?;
     let day = DateTime::UNIX_EPOCH.date_naive();
     let late = RawManifest {
+        sequences: vec![],
         schema_version: 1,
         first_sequence: 6,
         last_sequence: 6,
@@ -200,7 +204,7 @@ async fn refuses_to_overlook_a_later_raw_page_for_a_closed_day() -> Result<()> {
     };
     let bytes = zstd::stream::encode_all(serde_json::to_vec(&late)?.as_slice(), 3)?;
     let path = ObjectPath::from(format!(
-        "{RAW_PREFIX}/{:020}-{:020}-{}.json.zst",
+        "{RAW_PREFIX}/v1/{:020}-{:020}-{}.json.zst",
         6,
         6,
         sha256(&bytes)
@@ -306,5 +310,141 @@ async fn rejects_untrusted_report_or_manifest_content() -> Result<()> {
             .unwrap_err();
         assert!(err.to_string().contains(expected), "{err:#}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_cutover_preserves_every_attempt_and_rebuilds_identical_shards() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let (destination, store) = crate::storage::memory_destination();
+    let outbox = data.path().join("outbox");
+    let config = Config::from_toml(include_str!("../../../config/feeds.toml"))?;
+    let day = DateTime::UNIX_EPOCH.date_naive();
+    let mut collector = Journal::open(data.path())?;
+    let worker = Journal::open(data.path())?;
+    collector.commit(&capture("legacy", 1, Some(EMPTY)), Some(EMPTY))?;
+    raw::export_page(&worker, &outbox)?;
+    raw::request_bundles(data.path())?;
+    // A request during a v1 upload backlog must leave that writer active.
+    collector.commit(&capture("pre-drain", 2, None), None)?;
+    raw::export_page(&worker, &outbox)?;
+    assert_eq!(raw::bundle_boundary(&worker)?, None);
+    upload_outbox(data.path(), destination.clone()).await?;
+    assert_eq!(list(&store, "manifests/raw/v1").await?.len(), 2);
+
+    // A five-minute window at the current polling cadence. Bodies are all
+    // identical on purpose. 304s and matches across feeds must not erase slots.
+    for slot in 0..10 {
+        for feed in 0..67 {
+            let mut row = capture(&format!("{slot}-{feed}"), 30_000 * (slot + 1), Some(EMPTY));
+            row.feed_id = format!("feed-{feed:02}");
+            if slot > 0 {
+                row.outcome = "unchanged".into();
+                row.http_status = Some(304);
+            }
+            collector.commit(&row, None)?;
+        }
+    }
+    let through = worker.latest_sequence()?;
+    collector.commit(&capture("in-flight", DAY - 1, Some(INVALID)), Some(INVALID))?;
+    assert_eq!(raw::export_through(&worker, &outbox, through)?, 670);
+    assert_eq!(raw::bundle_boundary(&worker)?, Some(2));
+    assert_eq!(raw::export_through(&worker, &outbox, through)?, 0);
+    upload_outbox(data.path(), destination.clone()).await?;
+    assert_eq!(list(&store, "raw/v2").await?.len(), 1);
+    let key = list(&store, "manifests/raw/v2").await?.remove(0);
+    let manifest = raw::decode_manifest(read(&store, &key, MAX_MANIFEST_BYTES).await?.as_ref())?;
+    assert_eq!(manifest.files.len(), 1);
+    assert_eq!(manifest.files[0].blocks.len(), 201);
+    assert_eq!(manifest.sequences, (3..=672).collect::<Vec<_>>());
+
+    // A late response from the previous day arrives after UTC midnight.
+    collector.commit(&capture("midnight", DAY, Some(EMPTY)), None)?;
+    collector.commit(&capture("late", DAY - 2, Some(EMPTY)), None)?;
+    collector.commit(&capture("skipped", DAY - 3, None), None)?;
+    assert_eq!(raw::export_page(&worker, &outbox)?, 4);
+    for date in [day, day.succ_opt().unwrap()] {
+        archive::compact_test_day(&worker, &outbox, date)?;
+    }
+    upload_outbox(data.path(), destination.clone()).await?;
+    assert_eq!(list(&store, "raw/v2").await?.len(), 3);
+    assert_eq!(list(&store, "quarantine/v2").await?.len(), 1);
+    assert_eq!(
+        worker.get_state("raw_uploaded_sequence")?.as_deref(),
+        Some("676")
+    );
+    let audit = crate::storage::audit::audit_for_day(data.path(), &destination, day, |_| Ok(0))
+        .await?
+        .context("expected restore proof")?;
+    assert!(audit.raw_manifest_key.starts_with("manifests/raw/v2/"));
+    assert_eq!(audit.raw_samples.len(), 2);
+    for date in [day, day.succ_opt().unwrap()] {
+        reporting::write_daily_report(data.path(), &config, None, date)
+            .await?
+            .context("missing daily report")?;
+    }
+    upload_outbox(data.path(), destination.clone()).await?;
+    let report = list(&store, &format!("{DAILY_REPORT_PREFIX}date={day}"))
+        .await?
+        .remove(0);
+    let report: serde_json::Value =
+        serde_json::from_slice(&read(&store, &report, MAX_MANIFEST_BYTES).await?)?;
+    let footprint = &report["storage_by_capture_date"];
+    let per_feed = footprint["raw_pack_bytes_by_feed"]
+        .as_object()
+        .context("missing per-feed footprint")?;
+    assert_eq!(per_feed.len(), 68);
+    assert_eq!(
+        footprint["raw_pack_bytes"].as_u64(),
+        Some(per_feed.values().map(|n| n.as_u64().unwrap()).sum::<u64>())
+    );
+    drop((collector, worker, data));
+    let stats = verify_raw(&destination, &[day, day.succ_opt().unwrap()]).await?;
+    assert_eq!(stats[0].attempts, 675);
+    assert_eq!(stats[0].valid_bodies, 672);
+    assert_eq!(stats[0].quarantined_bodies, 1);
+    assert_eq!(stats[0].outcomes["skipped"], 2);
+    assert_eq!(stats[0].outcomes["unchanged"], 603);
+    assert_eq!(stats[1].attempts, 1);
+    assert_eq!(stats[1].first_sequence, 674);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_bundle_manifest_blocks_a_later_commit_until_repair() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let outbox = data.path().join("outbox");
+    let (destination, store) = crate::storage::memory_destination();
+    let mut journal = Journal::open(data.path())?;
+    raw::request_bundles(data.path())?;
+    for slot in 1..=2 {
+        journal.commit(
+            &capture(&slot.to_string(), slot * 30_000, Some(EMPTY)),
+            Some(EMPTY),
+        )?;
+        raw::export_page(&journal, &outbox)?;
+    }
+    let original = raw::list_files(&outbox.join("manifests/raw/v2"))?.remove(0);
+    let parked = data.path().join("parked");
+    fs::rename(&original, &parked)?;
+    let error = upload_outbox(data.path(), destination.clone())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("out of order"), "{error:#}");
+    assert_eq!(journal.get_state("raw_uploaded_sequence")?, None);
+    assert!(
+        store
+            .list(Some(&ObjectPath::from(RAW_PREFIX)))
+            .try_next()
+            .await?
+            .is_none()
+    );
+    fs::rename(&parked, &original)?;
+    assert_eq!(upload_outbox(data.path(), destination.clone()).await?, 2);
+    assert_eq!(
+        journal.get_state("raw_uploaded_sequence")?.as_deref(),
+        Some("2")
+    );
+    assert_eq!(upload_outbox(data.path(), destination).await?, 0);
     Ok(())
 }

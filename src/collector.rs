@@ -1514,6 +1514,70 @@ mod tests {
         .await
     }
 
+    #[tokio::test]
+    async fn live_http_request_survives_the_bundle_switch() -> Result<()> {
+        use crate::{raw, storage};
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let data = tempfile::tempdir()?;
+        let (endpoint, runtime) =
+            loopback_runtime(data.path(), listener.local_addr()?, Duration::from_secs(10))?;
+        let (destination, _) = storage::memory_destination();
+        let worker = Journal::open(data.path())?;
+        let outbox = data.path().join("outbox");
+        let key = format!("collector.progress.{}", endpoint.feed_id);
+        let mut progress = Progress::default();
+        for n in 1..=4 {
+            let host = Arc::clone(&endpoint.host).acquire_owned().await?;
+            let slot = now_ms();
+            let poll = poll_slot(
+                &endpoint,
+                &runtime,
+                &mut progress,
+                &key,
+                slot,
+                slot + MAX_START_DELAY_MS,
+                host,
+            );
+            let respond = async {
+                let (mut socket, _) = listener.accept().await?;
+                read_loopback_request(&mut socket).await?;
+                if n == 3 {
+                    // The third attempt is reserved and its HTTP request has
+                    // started. Switch the exporter before delivering its body.
+                    raw::request_bundles(data.path())?;
+                    assert_eq!(raw::export_page(&worker, &outbox)?, 1);
+                    assert_eq!(raw::bundle_boundary(&worker)?, Some(1));
+                }
+                socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n\x0a\x05\x0a\x032.0",
+                ).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::time::timeout(Duration::from_secs(12), async {
+                tokio::try_join!(poll, respond)
+            })
+            .await??;
+            assert_eq!(worker.latest_sequence()?, n);
+            if n == 1 || n == 4 {
+                raw::export_page(&worker, &outbox)?;
+                storage::upload_outbox(data.path(), Arc::clone(&destination)).await?;
+            }
+        }
+        let rows = worker.captures_after(0, 5)?;
+        assert_eq!(rows.len(), 4);
+        assert!(
+            rows.iter()
+                .all(|(_, row)| row.is_valid() && row.started_at.is_some())
+        );
+        assert_eq!(
+            worker.get_state("raw_uploaded_sequence")?.as_deref(),
+            Some("4")
+        );
+        assert_eq!(raw::list_files(&outbox.join("manifests/raw/v1"))?.len(), 1);
+        assert_eq!(raw::list_files(&outbox.join("manifests/raw/v2"))?.len(), 2);
+        Ok(())
+    }
+
     fn loopback_runtime(
         data: &Path,
         address: SocketAddr,

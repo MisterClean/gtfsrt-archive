@@ -788,7 +788,7 @@ async fn prune_raw_replicas(
 fn raw_receipts_after(data_dir: &Path, cursor: &str) -> Result<Vec<UploadReceipt>> {
     let db = open_readonly(data_dir)?;
     let mut statement = db.prepare(
-        "SELECT key,value FROM state WHERE key GLOB 'uploaded:manifests/raw/v1/*' AND key > ?1
+        "SELECT key,value FROM state WHERE key GLOB 'uploaded:manifests/raw/v[12]/*' AND key > ?1
          ORDER BY key LIMIT ?2",
     )?;
     let rows = statement.query_map(
@@ -809,49 +809,32 @@ fn raw_receipts_after(data_dir: &Path, cursor: &str) -> Result<Vec<UploadReceipt
 
 pub(super) fn read_raw_manifest(path: &Path, verified: &UploadReceipt) -> Result<RawManifest> {
     let compressed = read_local_manifest(path, verified)?;
-    decode_raw_manifest(&compressed)
+    let page = raw::decode_manifest(compressed.as_slice())?;
+    ensure!(
+        verified.key == page.key(&verified.sha256),
+        "raw receipt key disagrees with manifest"
+    );
+    Ok(page)
 }
 
-pub(super) fn decode_raw_manifest(compressed: &[u8]) -> Result<RawManifest> {
-    let mut decoder = zstd::stream::read::Decoder::new(compressed)?;
-    decoder.window_log_max(25)?;
-    let mut data = Vec::new();
-    decoder
-        .take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut data)?;
-    ensure!(
-        data.len() as u64 <= MAX_MANIFEST_BYTES,
-        "raw cache manifest exceeds size limit"
-    );
-    let manifest: RawManifest = serde_json::from_slice(&data)?;
-    let span = manifest
-        .last_sequence
-        .checked_sub(manifest.first_sequence)
-        .and_then(|n| n.checked_add(1));
-    ensure!(
-        manifest.schema_version == 1
-            && manifest.first_sequence > 0
-            && span.is_some_and(|span| span >= manifest.captures.len() as i64),
-        "invalid raw manifest capture coverage"
-    );
-    Ok(manifest)
-}
-
-pub(super) fn raw_pack_partition(path: &str) -> Result<(NaiveDate, &str, bool)> {
+pub(super) fn raw_pack_partition(path: &str) -> Result<(NaiveDate, Option<&str>, bool)> {
     let mut components = path.split('/');
     let valid = match components.next() {
         Some("raw") => true,
         Some("quarantine") => false,
         _ => anyhow::bail!("unexpected raw pack prefix"),
     };
-    ensure!(
-        components.next() == Some("v1"),
-        "unsupported raw pack version"
-    );
-    let feed = components
-        .next()
-        .and_then(|component| component.strip_prefix("feed="))
-        .context("raw pack feed is missing")?;
+    let feed = match components.next() {
+        Some("v1") => Some(
+            components
+                .next()
+                .and_then(|value| value.strip_prefix("feed="))
+                .filter(|feed| !feed.is_empty())
+                .context("raw pack feed is missing")?,
+        ),
+        Some("v2") => None,
+        _ => anyhow::bail!("unsupported raw pack version"),
+    };
     let date = components
         .next()
         .and_then(|component| component.strip_prefix("date="))
@@ -870,12 +853,12 @@ fn captures_covered(
     manifest: &RawManifest,
     markers: &[EvictedPartition],
     day: NaiveDate,
-    feed: &str,
+    feed: Option<&str>,
     valid: bool,
 ) -> Result<bool> {
     let mut found = false;
     for (index, capture) in manifest.captures.iter().enumerate() {
-        if capture.feed_id != feed
+        if feed.is_some_and(|id| capture.feed_id != id)
             || capture.is_valid() != valid
             || capture.payload_sha256.is_none()
         {
@@ -1089,6 +1072,15 @@ mod tests {
 
     #[tokio::test]
     async fn packed_sources_outlive_cache_and_require_verified_compatible_coverage() -> Result<()> {
+        check_pack_retention(false).await
+    }
+
+    #[tokio::test]
+    async fn bundle_requires_verified_compatible_coverage_and_restore_evidence() -> Result<()> {
+        check_pack_retention(true).await
+    }
+
+    async fn check_pack_retention(bundles: bool) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let data = dir.path();
         let outbox = data.join("outbox");
@@ -1099,6 +1091,9 @@ mod tests {
         });
         let mut journal = Journal::open(data)?;
         let day = DateTime::UNIX_EPOCH.date_naive();
+        if bundles {
+            raw::request_bundles(data)?;
+        }
         let day_after = |days| day.checked_add_days(Days::new(days)).unwrap();
         let cutoffs = |days| RetentionCutoffs::new(day_after(days), 1, 7);
         journal.commit(

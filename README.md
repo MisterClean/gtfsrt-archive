@@ -254,11 +254,14 @@ backoff (up to 60 seconds) while collection continues.
 
 ### Maintenance
 
-- **Every five minutes**, new captures are exported into raw packs, grouped by
-  feed and UTC day, with up to four bodies per Zstandard level-9 block. A
-  manifest lists every capture record, including failures and gaps. Then
-  everything in the outbox is uploaded (multipart above 8 MiB), read back, and
-  verified. The verification receipt is recorded in the journal.
+- **Every five minutes**, the worker freezes the latest committed sequence and
+  exports through it. A manifest lists every attempt, including failures and gaps.
+  The default v1 writer makes per-feed packs. The [opt-in v2 writer](docs/runbooks.md#switch-the-raw-writer-to-cross-feed-bundles)
+  combines feeds on the existing volume by scheduled UTC day and validity,
+  targeting 8 MiB per object. Both formats preserve up to four observations per
+  feed in each independent Zstandard level-9 block. The uploader reads back
+  and verifies every dependency before publishing the manifest and recording
+  its own verification receipt.
 - **At 2 a.m. America/Chicago** (3 a.m. on the spring-forward day), the
   previous UTC day becomes eligible for compaction:
   1. Each agency-day becomes *replay Parquet*: every capture plus the exact
@@ -331,6 +334,9 @@ extensions live in the replay and raw layers.
 raw/v1/feed=<feed>/date=<YYYY-MM-DD>/<sha256>.gtfr.zst             valid bodies
 quarantine/v1/feed=<feed>/date=<YYYY-MM-DD>/<sha256>.gtfr.zst      invalid bodies, kept separately
 manifests/raw/v1/<first-seq>-<last-seq>-<sha256>.json.zst          capture records for a sequence range
+raw/v2/date=<YYYY-MM-DD>/<first-seq>-<part>-<sha256>.gtfr.zst      valid cross-feed bundle
+quarantine/v2/date=<YYYY-MM-DD>/<first-seq>-<part>-<sha256>.gtfr.zst
+manifests/raw/v2/<first-seq>-<last-seq>-<sha256>.json.zst          attempts and frame index
 parquet/v1/<table>/agency=<id>/date=<YYYY-MM-DD>/<gen>-<part>.parquet
 manifests/parquet/v1/agency=<id>/date=<YYYY-MM-DD>/<gen>.json       replay generation commit
 compat/v1/<table>/date=<YYYY-MM-DD>/base64url=<feed-url>/data.parquet
@@ -505,6 +511,7 @@ Global flags: `--config`, `--data-dir`, `--profile`. Run `gtfsrt-archive <comman
 | `restore KEY SHA256 OUT` | Downloads one object and verifies it before writing |
 | `restore-audit` | Runs the daily sample audit now |
 | `validate MANIFEST` | Checks a restored generation's hashes, schemas, row counts and coverage |
+| [`request-raw-bundles`](docs/runbooks.md#switch-the-raw-writer-to-cross-feed-bundles) | Queues the one-way writer change on a running, upgraded collector. Review the deployment and recovery gates first. |
 | [`verify-raw --date D`](docs/runbooks.md#verify-a-full-day-from-b2-raw-packs) | Rebuilds a closed UTC day's replay Parquet from B2 raw packs in temporary storage and verifies the published shards. Repeat `--date` to share a manifest scan. |
 | `reconstruct MANIFEST ATTEMPT OUT` | Writes the exact bytes of one observation |
 | `retention` | Dry run that lists which objects would be eligible for deletion, page by page. It never deletes anything. |
@@ -677,7 +684,7 @@ VP = vehicle positions, TU = trip updates.
 - **Remote deletion is off** and stays off until the sign-off checklist in the
   [runbook](docs/runbooks.md#decide-when-to-expand-or-change-retention) is
   complete. Raw data is kept indefinitely until then.
-- **Versioned formats.** Object paths and schemas carry a version (`v1`), and
+- **Versioned formats.** Object paths and schemas carry a version, and
   each capture records the configuration version that produced it.
 - **Remaining work** is tracked in the [acceptance matrix](docs/acceptance.md).
   It includes the open rollout gates, weekly merging of small files, and

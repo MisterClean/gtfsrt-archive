@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -23,10 +23,9 @@ use object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
 
 pub const RESTORE_AUDIT_STATE: &str = "last_remote_restore_audit";
 
-const MAX_RAW_PACK_BYTES: u64 = 129 * 1024 * 1024;
 const MAX_PACKS_PER_AUDIT: usize = 12;
 const MAX_PARQUET_SAMPLE_BYTES: u64 = 512 * 1024 * 1024;
-const RAW_MANIFEST_RECEIPTS: &str = "uploaded:manifests/raw/v1/*";
+const RAW_MANIFEST_RECEIPTS: &str = "uploaded:manifests/raw/v[12]/*";
 const PARQUET_MANIFEST_RECEIPTS: &str = "uploaded:manifests/parquet/v1/*";
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -386,28 +385,16 @@ async fn restore_raw_samples<'work>(
     for manifest_receipt in &work.raw_receipts {
         let path = fetch_verified(store, work, manifest_receipt, MAX_MANIFEST_BYTES).await?;
         let manifest = tokio::task::spawn_blocking(move || -> Result<RawManifest> {
-            let mut decoder = zstd::stream::read::Decoder::new(File::open(&path)?)?;
-            decoder.window_log_max(25)?;
-            let mut decoded = Vec::new();
-            decoder
-                .take(MAX_MANIFEST_BYTES + 1)
-                .read_to_end(&mut decoded)?;
-            ensure!(
-                decoded.len() as u64 <= MAX_MANIFEST_BYTES,
-                "raw manifest exceeds size limit"
-            );
+            let manifest = raw::decode_manifest(File::open(&path)?)?;
             fs::remove_file(path)?;
-            Ok(serde_json::from_slice(&decoded)?)
+            Ok(manifest)
         })
         .await??;
         ensure!(
-            manifest.schema_version == 1
-                && manifest.first_sequence > 0
-                && manifest.last_sequence >= manifest.first_sequence
-                && !manifest.captures.is_empty(),
+            manifest.key(&manifest_receipt.sha256) == manifest_receipt.key,
             "invalid restored raw manifest"
         );
-        let mut targets = select_raw_targets(&manifest.captures)?;
+        let mut targets = select_raw_targets(&manifest)?;
         if !targets.iter().any(|target| target.capture.is_valid()) {
             continue;
         }
@@ -430,7 +417,7 @@ async fn restore_raw_samples<'work>(
             );
             let artifact_receipt =
                 dependency_receipt(work, &artifact.path, &artifact.sha256, artifact.bytes)?;
-            let path = fetch_verified(store, work, &artifact_receipt, MAX_RAW_PACK_BYTES).await?;
+            let path = fetch_verified(store, work, &artifact_receipt, raw::MAX_PACK_BYTES).await?;
             let results =
                 tokio::task::spawn_blocking(move || scan_pack(path, artifact_receipt, selected))
                     .await??;
@@ -453,22 +440,45 @@ async fn restore_raw_samples<'work>(
 struct RawTarget {
     capture: Capture,
     pack_prefix: String,
+    block: Option<raw::Block>,
 }
 
-fn select_raw_targets(captures: &[Capture]) -> Result<Vec<RawTarget>> {
+fn select_raw_targets(manifest: &RawManifest) -> Result<Vec<RawTarget>> {
+    let captures = &manifest.captures;
     let empty = captures
         .iter()
-        .find(|capture| capture.is_valid() && capture.entity_count == Some(0));
+        .enumerate()
+        .find(|(_, capture)| capture.is_valid() && capture.entity_count == Some(0));
     let nonempty = captures
         .iter()
-        .find(|capture| capture.is_valid() && capture.entity_count != Some(0));
+        .enumerate()
+        .find(|(_, capture)| capture.is_valid() && capture.entity_count != Some(0));
     let quarantine = captures
         .iter()
-        .find(|capture| !capture.is_valid() && capture.payload_sha256.is_some());
+        .enumerate()
+        .find(|(_, capture)| !capture.is_valid() && capture.payload_sha256.is_some());
     [empty, nonempty, quarantine]
         .into_iter()
         .flatten()
-        .map(|capture| {
+        .map(|(index, capture)| {
+            if manifest.schema_version == 2 {
+                let sequence = manifest.sequences[index];
+                let (path, block) = manifest
+                    .files
+                    .iter()
+                    .find_map(|file| {
+                        file.blocks
+                            .iter()
+                            .find(|block| block.sequences.contains(&sequence))
+                            .map(|block| (&file.path, block))
+                    })
+                    .context("restore target has no indexed frame")?;
+                return Ok(RawTarget {
+                    capture: capture.clone(),
+                    pack_prefix: path.clone(),
+                    block: Some(block.clone()),
+                });
+            }
             let prefix = if capture.is_valid() {
                 "raw"
             } else {
@@ -479,6 +489,7 @@ fn select_raw_targets(captures: &[Capture]) -> Result<Vec<RawTarget>> {
                 .date_naive();
             Ok(RawTarget {
                 capture: capture.clone(),
+                block: None,
                 pack_prefix: format!("{prefix}/v1/feed={}/date={date}/", capture.feed_id),
             })
         })
@@ -491,8 +502,39 @@ fn scan_pack(
     targets: Vec<RawTarget>,
 ) -> Result<Vec<RawRestoreSample>> {
     let mut results: Vec<RawRestoreSample> = Vec::new();
-    raw::visit_blocks(BufReader::new(File::open(&path)?), |hash, body| {
+    let mut file = File::open(&path)?;
+    if targets.iter().any(|t| t.block.is_some()) {
         for target in &targets {
+            let block = target
+                .block
+                .as_ref()
+                .context("restore requires indexed frames")?;
+            file.seek(SeekFrom::Start(block.offset))?;
+            let mut frame = vec![0; usize::try_from(block.bytes)?];
+            file.read_exact(&mut frame)?;
+            block.validate_frame(&frame)?;
+            scan_samples(
+                frame.as_slice(),
+                &receipt,
+                std::slice::from_ref(target),
+                &mut results,
+            )?;
+        }
+    } else {
+        scan_samples(BufReader::new(file), &receipt, &targets, &mut results)?;
+    }
+    fs::remove_file(path)?;
+    Ok(results)
+}
+
+fn scan_samples(
+    reader: impl Read,
+    receipt: &UploadReceipt,
+    targets: &[RawTarget],
+    results: &mut Vec<RawRestoreSample>,
+) -> Result<()> {
+    raw::visit_blocks(reader, |hash, body| {
+        for target in targets {
             let capture = &target.capture;
             if capture.payload_sha256.as_deref() != Some(hash)
                 || results
@@ -519,9 +561,7 @@ fn scan_pack(
             });
         }
         Ok(())
-    })?;
-    fs::remove_file(path)?;
-    Ok(results)
+    })
 }
 
 fn verify_feed(capture: &Capture, body: &[u8]) -> Result<(bool, Option<u64>)> {

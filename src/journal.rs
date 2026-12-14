@@ -683,6 +683,36 @@ impl Journal {
         write_state(&self.db, key, value)
     }
 
+    /// Verify every receipt up to the proposed handoff, without pausing polls
+    /// or reading old payload files. The maintenance lock excludes other exporters.
+    pub(crate) fn verify_legacy_chain(&self, through: i64) -> Result<()> {
+        let mut stmt = self.db.prepare(
+            "SELECT key,value FROM state WHERE key GLOB 'uploaded:manifests/raw/*' ORDER BY key",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut last = 0_i64;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let receipt: crate::storage::UploadReceipt =
+                serde_json::from_str(&row.get::<_, String>(1)?)?;
+            let range = crate::raw::ManifestRange::parse(receipt.key.clone())?;
+            ensure!(
+                key.strip_prefix("uploaded:") == Some(receipt.key.as_str())
+                    && range.version == 1
+                    && range.digest == receipt.sha256
+                    && receipt.bytes > 0
+                    && last.checked_add(1) == Some(range.first),
+                "unproven raw receipt chain after {last}"
+            );
+            last = range.last;
+        }
+        ensure!(
+            last == through,
+            "raw receipt chain ends at {last}, expected {through}"
+        );
+        Ok(())
+    }
+
     /// Commit read-back evidence and its raw coverage cursor together. The caller
     /// must verify the remote object and manifest dependencies before this transition.
     pub(crate) fn commit_upload(
@@ -698,6 +728,15 @@ impl Journal {
         if let Some(sequence) = raw_sequence {
             ensure!(sequence >= 0, "negative raw upload sequence");
             let previous = read_sequence(&transaction, "raw_uploaded_sequence")?;
+            if receipt.key.starts_with("manifests/raw/v2/") {
+                let range = crate::raw::ManifestRange::parse(receipt.key.clone())?;
+                ensure!(
+                    previous.checked_add(1) == Some(range.first)
+                        && range.last == sequence
+                        && range.digest == receipt.sha256,
+                    "raw bundle receipt out of order after {previous}"
+                );
+            }
             if sequence > previous {
                 write_state(&transaction, "raw_uploaded_sequence", &sequence.to_string())?;
             }

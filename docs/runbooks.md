@@ -109,6 +109,79 @@ A failed check leaves the previous valid schedule available. Inspect metadata
 coverage and resolve historical schedule candidates as described in
 [Static GTFS archives](static-gtfs.md).
 
+## Switch the raw writer to cross-feed bundles
+
+**Production gate is closed for the initial install.** The current service
+auto-deploys from `main` with a single collector on a persistent volume.
+[Railway documents brief downtime when redeploying with a volume](https://docs.railway.com/deployments/healthchecks).
+A successful health check cannot prove that each scheduled poll ran. Keep
+the branch unmerged while continuous sampling is required and the initial
+installation lacks a rehearsed continuity path. Never overlap collectors
+against one journal, hot-swap the running executable, or count a recovered
+gap record as a successful HTTP observation.
+
+### Rehearse without a live feed or bucket
+
+Run the following on the feature branch. The synthetic HTTP test uses
+localhost. The object store is in memory and temporary journals are isolated.
+
+```sh
+cargo test --locked live_http_request_survives_the_bundle_switch
+cargo test --locked live_cutover_preserves_every_attempt_and_rebuilds_identical_shards
+cargo test --locked bundle
+cargo test --locked frozen_pages
+```
+
+The HTTP fixture switches writers while a request is in flight. The replay
+fixture uploads v1, queues the request with a backlog, drains it, then writes
+a 67-feed window at ten slots per feed. With tiny test bodies it has 201
+indexed frames and one valid bundle. It crosses UTC midnight, discards the
+local source and verifies both replay days against the original Parquet.
+The result depends on payload sizes in production. A real page can require
+several objects.
+
+### Activate only on an already upgraded service
+
+1. Confirm the running collector **and** its supervised worker understand both
+   formats. Verify the private destination binding, a recent successful restore
+   audit, backed-up journal and volume, and a tested recovery build that can read
+   v2. Record the last scheduled time per feed, pending requests, attempt counts,
+   recovery ranges and raw upload watermark. Confirm the closed v1 day passes
+   [full replay verification](#verify-a-full-day-from-b2-raw-packs).
+2. From the existing service run the following only when approved for cutover.
+   The request writes a journal flag. It launches no worker or collector. Repeat
+   invocations keep the same request.
+
+   ```sh
+   gtfsrt-archive --data-dir /data status
+   gtfsrt-archive --data-dir /data request-raw-bundles
+   gtfsrt-archive --data-dir /data status
+   ```
+
+3. While `raw_bundles_requested` is true and `raw_bundles_after_sequence` is
+   null, the existing exporter finishes any frozen page and waits for verified
+   v1 uploads. It checks the local manifest receipt chain from sequence 1
+   through the export cursor. A missing or conflicting receipt keeps v1
+   active and logs an error. Investigate the evidence without editing cursors.
+4. On the next eligible page the worker saves the last v1 sequence **N**
+   before freezing v2. Zero is valid on a fresh journal. The first new page
+   begins at **N + 1**. Check that `raw_uploaded_sequence` crosses N after
+   read-back and the unuploaded age returns to normal. A boundary by itself
+   proves only the local format choice. No collector restart is required.
+5. Reconcile every scheduled feed slot around the change with actual request
+   starts, outcomes and attempt IDs. Check missing slots, duplicates, new
+   recovery ranges and interrupted requests independently. Verify the first
+   v2 restore sample and the next closed day spanning both versions. Hold
+   further migration if any slot or byte is unexplained.
+
+**Recovery is forward-only after the boundary.** Keep the compatible worker,
+journal, payloads, outbox and receipt history. Failed uploads retry immutable
+keys in sequence. A missing earlier page blocks later manifest publication.
+Restore evidence from the matching backup and retry the same frozen range.
+Do not clear the boundary, start the legacy binary, enable remote deletion or
+manually advance the watermark. Monitor free space during an outage. B2 can
+recover only verified data if the volume is destroyed before the next upload.
+
 ## Verify a full day from B2 raw packs
 
 Run the optimized binary on a separate machine with scratch space. Leave the
@@ -125,7 +198,7 @@ cargo run --release --locked -- verify-raw \
 
 Choose closed **scheduled UTC dates** with published daily reports and the
 `replay_only` layout. The report pins the source set with the greatest final
-sequence. The reader checks continuity of the entire v1 manifest key listing.
+sequence. The reader checks continuity of the combined v1 and v2 manifest key listing.
 It fetches and hashes the page containing the earliest published sequence
 and every subsequent page through the listing boundary, including later
 backfills. It downloads packs only for the selected dates. Combining dates
@@ -151,8 +224,9 @@ all requested dates pass. For each date, the verifier checks the following.
    manifest, exact record counts, unique attempt IDs within the day and each
    required body occurrence in its feed, date and validity group.
 2. Exact hashes and lengths for raw and quarantined bodies, including repeated
-   references to bytes stored once within a block. Quarantine bytes stay out of
-   the replay tables.
+   references to bytes stored once within a block. For v2 the reader also checks
+   each indexed frame, its feed and exact sequence membership. Quarantine
+   bytes stay out of the replay tables.
 3. One generation digest per agency, covering every sequence and serialized
    capture field. This verifies v1's inferred ordinals against the published
    source set. A second check compares the regenerated manifest, table rows,
@@ -160,8 +234,8 @@ all requested dates pass. For each date, the verifier checks the following.
    bytes fetched from B2.
 
 Any discrepancy or failed read exits nonzero. A generation change during a
-check requires another run. Keep the collector on v1 and investigate a mismatch
-before attempting any migration. A successful run establishes parity with that
+check requires another run. Hold further rollout on a mismatch and preserve both
+the local outbox and the remote objects. A successful run establishes parity with that
 published source set through the scanned raw history. The check does not
 inspect earlier pages for extra rows outside the published interval or
 detect polls missing from both archives. Use the daily report for schedule

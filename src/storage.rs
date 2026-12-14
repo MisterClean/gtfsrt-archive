@@ -54,6 +54,16 @@ pub struct UploadDestination {
     fingerprint: String,
 }
 
+#[cfg(test)]
+pub(crate) fn memory_destination() -> (Arc<UploadDestination>, object_store::memory::InMemory) {
+    let store = object_store::memory::InMemory::new();
+    let destination = Arc::new(UploadDestination {
+        store: Box::new(store.clone()),
+        fingerprint: sha256(b"bundle-fixture"),
+    });
+    (destination, store)
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UploadReceipt {
     pub key: String,
@@ -336,6 +346,36 @@ fn check_manifest_dependencies(
     bytes: &[u8],
     object_key: &str,
 ) -> Result<Option<i64>> {
+    if object_key.starts_with("manifests/raw/") {
+        let page = raw::decode_manifest(bytes)?;
+        ensure!(
+            checks_match(
+                journal,
+                page.files.iter().map(|file| (
+                    file.path.as_str(),
+                    file.bytes,
+                    file.sha256.as_str()
+                ))
+            )?,
+            "raw dependency not uploaded"
+        );
+        ensure!(
+            page.key(&sha256(bytes)) == object_key,
+            "invalid raw manifest identity"
+        );
+        if page.schema_version == 2 {
+            let previous = journal
+                .get_state("raw_uploaded_sequence")?
+                .map(|s| s.parse::<i64>())
+                .transpose()?
+                .unwrap_or(0);
+            ensure!(
+                previous.checked_add(1) == Some(page.first_sequence),
+                "raw bundle upload out of order after {previous}"
+            );
+        }
+        return Ok(Some(page.last_sequence));
+    }
     let value: serde_json::Value = if object_key.ends_with(".zst") {
         let mut decoded = Vec::new();
         zstd::stream::read::Decoder::new(bytes)?
@@ -388,11 +428,6 @@ fn check_manifest_dependencies(
                 );
             }
         }
-    }
-    if object_key.starts_with("manifests/raw/") {
-        return Ok(Some(
-            serde_json::from_value::<raw::RawManifest>(value)?.last_sequence,
-        ));
     }
     Ok(None)
 }

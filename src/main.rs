@@ -75,6 +75,8 @@ enum Commands {
     StaticReport {
         manifest: PathBuf,
     },
+    /// Queue a switch to v2 bundles after the existing worker verifies the v1 boundary.
+    RequestRawBundles,
     Export,
     Upload,
     Compact {
@@ -271,10 +273,15 @@ async fn dispatch(cli: Cli) -> Result<()> {
             fs::remove_dir_all(&scratch).context("remove static report input workspace")?;
             result?;
         }
+        Commands::RequestRawBundles => {
+            raw::request_bundles(&cli.data_dir)?;
+            println!("Raw bundle request recorded. Check status for the committed boundary.");
+        }
         Commands::Export => {
             let _lock = maintenance_lock(&cli.data_dir)?;
             let journal = Journal::open(&cli.data_dir)?;
-            while raw::export_page(&journal, &cli.data_dir.join("outbox"))? > 0 {}
+            let through = journal.latest_sequence()?;
+            while raw::export_through(&journal, &cli.data_dir.join("outbox"), through)? > 0 {}
         }
         Commands::Upload => {
             println!(
@@ -589,6 +596,9 @@ async fn worker(
     });
     let mut interval = tokio::time::interval(Duration::from_secs(300));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Background jobs can request immediate uploads without moving the next
+    // five-minute raw deadline or producing a second, almost-empty raw page.
+    let mut follow_up = false;
     let mut background = tokio::task::JoinSet::new();
     let mut journal_cache = journal_cache::JournalCache::default();
     let mut prefer_report = true;
@@ -599,13 +609,13 @@ async fn worker(
             result=&mut static_task=>{result??;bail!("static worker stopped unexpectedly");},
             _=history_staged.notified(), if publish_compatible_schedules=>{
                 schedule_refresh_due = Some(Instant::now());
-                interval.reset_immediately();
+                follow_up = true;
             }
             Some(result) = background.join_next(), if !background.is_empty() => {
                 match result? {
                     Ok(worked) => {
                         prefer_report = worked;
-                        if worked { interval.reset_immediately(); }
+                        if worked { follow_up = true; }
                     },
                     Err(error) => {
                         prefer_report = false;
@@ -613,10 +623,14 @@ async fn worker(
                     },
                 }
             }
-            _=interval.tick()=>{
-                let dir=data.clone();
-                let result=tokio::task::spawn_blocking(move||maintenance(&dir)).await?;
-                if let Err(error)=result{tracing::error!(error=%format!("{error:#}"),"maintenance failed; retaining all local data");}
+            _ = async { if !follow_up { interval.tick().await; } } => {
+                if !std::mem::take(&mut follow_up) {
+                    let dir = data.clone();
+                    let result = tokio::task::spawn_blocking(move || maintenance(&dir)).await?;
+                    if let Err(error) = result {
+                        tracing::error!(error=%format!("{error:#}"),"maintenance failed; retaining all local data");
+                    }
+                }
                 let compact_before = archive::schedule::compaction_date_cutoff(Utc::now())?;
                 if let Some(store) = &store {
                     match storage::upload_outbox(&data, Arc::clone(store)).await {
@@ -712,13 +726,14 @@ async fn refresh_worker_schedules(
 
 fn maintenance(data: &Path) -> Result<()> {
     let journal = Journal::open(data)?;
+    let through = journal.latest_sequence()?;
     // Bound each pass so a long outage cannot indefinitely starve upload work.
     for _ in 0..100 {
         if !maintenance_has_space(data)? {
             tracing::error!("disk pressure: new exports paused; existing outbox uploads continue");
             break;
         }
-        if raw::export_page(&journal, &data.join("outbox"))? == 0 {
+        if raw::export_through(&journal, &data.join("outbox"), through)? == 0 {
             break;
         }
     }
@@ -917,6 +932,9 @@ fn health(data: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::json!({
         "timestamp": now,
         "metrics_window_start_ms": since,
+        "raw_bundles_requested":raw::bundles_requested(&journal)?,
+        "raw_bundles_after_sequence":raw::bundle_boundary(&journal)?,
+        "raw_uploaded_sequence":uploaded_sequence,
         "captures": stats.total_captures,
         "last_scheduled_at": stats.last_scheduled_at,
         "outcomes_last_24h": stats.outcomes,

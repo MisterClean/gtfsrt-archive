@@ -1,4 +1,4 @@
-//! Read-only proof that raw v1 packs reproduce a published replay generation.
+//! Read-only proof that v1 packs and v2 bundles reproduce a published replay generation.
 //! Only raw data enters the scratch index. The daily report and published shards
 //! are independent comparison targets, never a source of missing rows or bodies.
 
@@ -17,12 +17,11 @@ use serde::{Deserialize, Serialize};
 use super::{DAILY_REPORT_PREFIX, MAX_MANIFEST_BYTES, UploadDestination, cache, remote_hash};
 use crate::archive::{self, ArchiveLayout, ArchiveManifest, CaptureSource, DiskReserve};
 use crate::model::{Capture, sha256};
-use crate::raw::{self, Artifact, RawManifest};
+use crate::raw::{self, Artifact, MAX_PACK_BYTES, ManifestRange, RawManifest};
 use crate::reporting::{ParquetSource, source_digest};
 
-const RAW_PREFIX: &str = "manifests/raw/v1";
+const RAW_PREFIX: &str = "manifests/raw";
 const PARALLEL_READS: usize = 4;
-const MAX_PACK_BYTES: u64 = 129 * 1024 * 1024;
 
 // Leave headroom for the live uploader. Share a clock across requests and
 // cool down the whole scan if the S3 client's own retries exhaust the quota.
@@ -165,54 +164,20 @@ async fn reference(store: &dyn ObjectStore, date: NaiveDate) -> Result<Report> {
     Ok(report)
 }
 
-#[derive(Clone)]
-struct Range {
-    key: String,
-    first: i64,
-    last: i64,
-    digest: String,
-}
-
-impl Range {
-    fn parse(key: String) -> Result<Self> {
-        let bad = || format!("invalid raw manifest key {key}");
-        let name = key
-            .strip_prefix("manifests/raw/v1/")
-            .and_then(|s| s.strip_suffix(".json.zst"))
-            .with_context(bad)?;
-        let mut parts = name.split('-');
-        let first = parts.next().with_context(bad)?.parse::<i64>()?;
-        let last = parts.next().with_context(bad)?.parse::<i64>()?;
-        let digest = parts.next().with_context(bad)?.to_owned();
-        ensure!(
-            first > 0
-                && last >= first
-                && digest.len() == 64
-                && digest.bytes().all(|b| b.is_ascii_hexdigit())
-                && key == format!("{RAW_PREFIX}/{first:020}-{last:020}-{digest}.json.zst"),
-            "{}",
-            bad()
-        );
-        Ok(Self {
-            key,
-            first,
-            last,
-            digest,
-        })
-    }
-
+impl ManifestRange {
     fn decode(&self, bytes: &[u8]) -> Result<RawManifest> {
         ensure!(
             sha256(bytes) == self.digest,
             "raw manifest checksum mismatch: {}",
             self.key
         );
-        let page = cache::decode_raw_manifest(bytes)?;
+        let page = raw::decode_manifest(bytes)?;
         ensure!(
-            page.first_sequence == self.first
+            page.schema_version == self.version
+                && page.first_sequence == self.first
                 && page.last_sequence == self.last
                 && self.last - self.first + 1 == i64::try_from(page.captures.len())?,
-            "ambiguous v1 sequence mapping: {}",
+            "ambiguous raw sequence mapping: {}",
             self.key
         );
         Ok(page)
@@ -234,12 +199,12 @@ async fn index_days(
     reserve: &DiskReserve,
     dates: &BTreeSet<NaiveDate>,
     first_attempt: i64,
-) -> Result<BTreeMap<NaiveDate, Vec<Range>>> {
+) -> Result<BTreeMap<NaiveDate, Vec<ManifestRange>>> {
     let keys = list(reader.store, RAW_PREFIX).await?;
     let mut previous = 0_i64;
     let mut ranges = Vec::with_capacity(keys.len());
     for key in keys {
-        let range = Range::parse(key)?;
+        let range = ManifestRange::parse(key)?;
         ensure!(
             previous.checked_add(1) == Some(range.first),
             "gap or overlap after sequence {previous} at {}",
@@ -403,7 +368,7 @@ fn stage_page(
             if *offset == 0 {
                 *start = group.len();
             }
-            *offset = (*offset + 1) % 4;
+            *offset = (*offset + 1) % raw::CAPTURES_PER_BLOCK;
             if let Some(previous) = group.range_mut(*start..).find(|r| r.hash == hash) {
                 ensure!(
                     previous.length == length,
@@ -442,38 +407,62 @@ fn check_pack(
         date == stats.date
             && bytes.len() as u64 == file.bytes
             && sha256(bytes) == file.sha256
-            && file.path.ends_with(&format!("/{}.gtfr.zst", file.sha256)),
+            && (feed.is_none() || file.path.ends_with(&format!("/{}.gtfr.zst", file.sha256))),
         "raw pack identity mismatch: {}",
         file.path
     );
-    let expected = groups
-        .get_mut(&(feed.to_owned(), valid))
-        .context("unexpected raw pack")?;
-    let before = expected.len();
-    let mut insert = db.prepare_cached("INSERT INTO bodies VALUES(?1,?2)")?;
-    raw::visit_blocks(bytes, |hash, body| {
-        let item = expected.pop_front().context("extra body in pack")?;
-        ensure!(
-            item.hash == hash && item.length == body.len() as u64,
-            "body hash or length mismatch for sequence {}",
-            item.sequences[0]
-        );
-        if valid {
-            let compressed = zstd::bulk::compress(body, 1)?;
-            if compressed.len() > 1024 * 1024 {
-                reserve.check(compressed.len() as u64)?;
+    let mut check_frame = |feed: &str, bytes: &[u8], sequences: Option<&[i64]>| -> Result<()> {
+        let expected = groups
+            .get_mut(&(feed.to_owned(), valid))
+            .context("unexpected raw pack")?;
+        let before = expected.len();
+        let mut found = Vec::new();
+        let mut insert = db.prepare_cached("INSERT INTO bodies VALUES(?1,?2)")?;
+        raw::visit_blocks(bytes, |hash, body| {
+            let item = expected.pop_front().context("extra body in pack")?;
+            ensure!(
+                item.hash == hash && item.length == body.len() as u64,
+                "body hash or length mismatch for sequence {}",
+                item.sequences[0]
+            );
+            found.extend_from_slice(&item.sequences);
+            if valid {
+                let compressed = zstd::bulk::compress(body, 1)?;
+                if compressed.len() > 1024 * 1024 {
+                    reserve.check(compressed.len() as u64)?;
+                }
+                for seq in item.sequences {
+                    insert.execute(params![seq, compressed])?;
+                    stats.valid_bodies += 1;
+                }
+            } else {
+                stats.quarantined_bodies += item.sequences.len() as u64;
             }
-            for seq in item.sequences {
-                insert.execute(params![seq, compressed])?;
-                stats.valid_bodies += 1;
-            }
-        } else {
-            stats.quarantined_bodies += item.sequences.len() as u64;
+            Ok(())
+        })
+        .with_context(|| format!("verify {}", file.path))?;
+        ensure!(expected.len() < before, "empty raw pack");
+
+        if let Some(sequences) = sequences {
+            found.sort_unstable();
+            ensure!(
+                found == sequences,
+                "bundle body occurrences differ from the index"
+            );
         }
         Ok(())
-    })
-    .with_context(|| format!("verify {}", file.path))?;
-    ensure!(expected.len() < before, "empty raw pack");
+    };
+    if let Some(feed) = feed {
+        check_frame(feed, bytes, None)?;
+    } else {
+        for block in &file.blocks {
+            check_frame(
+                &block.feed_id,
+                block.checked_frame(bytes)?,
+                Some(&block.sequences),
+            )?;
+        }
+    }
     stats.packs_checked += 1;
     Ok(())
 }
@@ -482,7 +471,7 @@ async fn stage(
     reader: &Reader<'_>,
     root: &Path,
     scratch: &mut Scratch,
-    ranges: &[Range],
+    ranges: &[ManifestRange],
     stats: &mut RawVerification,
     reserve: &DiskReserve,
 ) -> Result<()> {
