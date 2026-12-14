@@ -1,5 +1,39 @@
 # Cost model
 
+## Production usage, December 7–13, 2026
+
+The [Railway project usage snapshot](evidence/2026-12-13-railway-usage.json)
+showed **$12.11** accrued from December 1 at 06:17 UTC through the audit on
+December 13 Central time. The collector accounted for the entire amount.
+RAM cost $7.54 (62%), egress $2.58, volume $1.42, CPU $0.54 and backups $0.03.
+Billing may lag. This excludes other projects and B2.
+
+The following estimates use [container rates](https://docs.railway.com/pricing/plans)
+and [incremental backup pricing](https://docs.railway.com/volumes/backups)
+checked on December 13. Each column projects the observed activity over
+30 days before workspace credits, minimums and taxes. GB is decimal.
+
+| Resource | Seven full UTC days | 30 days at that rate | 30 days at Dec 11–13 rate |
+| --- | ---: | ---: | ---: |
+| RAM | 1.732 GB mean | $17.32 | $17.43 |
+| Public egress | 25.29 GB sent | $5.42 | $4.14 |
+| Persistent volume | 23.43 GB used on average | $3.52 | $3.49 |
+| CPU | 0.063 vCPU mean | $1.27 | $1.20 |
+| Backups | 0.399 GB mean | $0.06 | $0.06 |
+| **Total from unrounded inputs** | | **$27.58** | **$26.32** |
+
+For RAM, divide the sum of RailQL `railway.memory.byte_seconds` by elapsed
+seconds. CPU uses total CPU seconds divided by elapsed seconds. The shorter
+window covers three complete days of `fed1693` after the feed changes.
+Use it for comparisons with the same feed mix. Halving RAM would save about
+**$8.72 per 30 days** if other usage stayed constant. Reducing the 80 GB
+volume allocation alone would leave the used bytes unchanged.
+
+The [memory investigation](benchmark.md#december-13-2026-production-audit)
+describes the workload tests and how to check actual savings.
+
+## Original pilot pricing
+
 Rates checked 2026-11-14 against the providers' documentation:
 
 - [Railway container pricing](https://docs.railway.com/pricing/plans): $10 per
@@ -49,7 +83,7 @@ Parquet layout retains exact snapshot bodies as well as typed rows and entity
 fallback; its four-snapshot total is larger than raw blocks alone. Do not assume
 Parquet will reduce total stored bytes merely because it improves query access.
 
-The deployed cap is 1 vCPU and 1 GB RAM, with a 10,000 MB volume. A cap does not
+The pilot cap was 1 vCPU and 1 GB RAM, with a 10,000 MB volume. A cap does not
 prove the working-budget scenario. If CPU and RAM stayed at those ceilings for a
 whole month, they alone would cost about $30. Do not mistake a memory limit for
 measured memory usage. Volume requirements must be revisited before all-agency

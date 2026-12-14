@@ -13,7 +13,7 @@ use tokio::task::spawn_blocking;
 use crate::archive::schedule::parquet_deadline_ms;
 use crate::archive::{self, ArchiveManifest};
 use crate::config::{Config, FeedKind};
-use crate::journal::{CaptureHealth, Journal};
+use crate::journal::{CaptureHealth, Journal, RESTORING_SEQUENCES};
 use crate::model::{Capture, sha256};
 use crate::proto::gtfs_realtime::FeedMessage;
 use crate::raw::{self, RawManifest};
@@ -512,7 +512,7 @@ pub async fn write_daily_report(
         let worker_lock = lock.try_clone()?;
         let (scanned, static_report) = spawn_blocking(move || {
             let _lock = worker_lock;
-            archive::visit_parsed_snapshots(&prepared, |_, capture, feed| observations.record(capture, feed))?;
+            let visited = archive::visit_parsed_snapshots(&prepared, |_, capture, feed| observations.record(capture, feed))?;
             let static_report = match static_gtfs::report_static_linkage(&data, &prepared) {
                 Ok(report) => Some(report),
                 Err(error) => {
@@ -520,6 +520,8 @@ pub async fn write_daily_report(
                     None
                 }
             };
+            // Static linkage rereads the same shards immediately after observations.
+            visited.release_replay_cache(&prepared);
             drop(scratch);
             Ok::<_, anyhow::Error>((observations, static_report))
         }).await??;
@@ -632,22 +634,19 @@ fn closed_days(data: &Path) -> Result<BTreeMap<NaiveDate, ClosedDay>> {
     let db = readonly(data)?;
     let today = Utc::now().date_naive();
     let (cutoff, _) = bounds(today)?;
-    let mut statement = db.prepare(
+    let mut statement = db.prepare(&format!(
         "SELECT day, agency, SUM(attempts), MAX(last_sequence)
          FROM (
              SELECT date(c.scheduled_at / 1000.0, 'unixepoch') AS day,
                     c.agency_id AS agency, COUNT(*) AS attempts, MAX(c.sequence) AS last_sequence
-             FROM captures AS c WHERE c.scheduled_at < ?1 AND NOT EXISTS (
-                 SELECT 1 FROM evicted_partitions AS p
-                 WHERE p.agency = c.agency_id AND c.sequence <= p.last_sequence
-                   AND c.scheduled_at >= p.start_at AND c.scheduled_at < p.end_at
-             )
+             FROM captures AS c WHERE c.scheduled_at < ?1
+               AND c.sequence NOT IN ({RESTORING_SEQUENCES})
              GROUP BY day, agency
              UNION ALL
              SELECT date, agency, capture_count, last_sequence
              FROM evicted_partitions WHERE start_at < ?1
          ) GROUP BY day, agency ORDER BY day, agency",
-    )?;
+    ))?;
     let mut rows = statement.query([cutoff])?;
     let mut days = BTreeMap::new();
     while let Some(row) = rows.next()? {

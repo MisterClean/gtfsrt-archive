@@ -1,0 +1,145 @@
+{
+  "project": "gtfsrt-archive",
+  "environment": "production",
+  "service": "collector",
+  "baseline_commit": "fed16938e298ec638861048ac41fcebbbec4c837",
+  "deployment": "aaa2b736-5a34-4a30-ad8e-68160380931a",
+  "period_to_date_usd": {
+    "period_start": "2026-12-01T06:17:38Z",
+    "as_of_approx": "2026-12-14T03:28:00Z",
+    "source": "railway usage projects --project 6410b689-95bf-47b7-953c-0a3292ac1474 --period current --json",
+    "ram": 7.54065541888,
+    "cpu": 0.5436248879861112,
+    "egress": 2.5773635928000003,
+    "volume": 1.4236901422933332,
+    "backup": 0.025668916906666665,
+    "total": 12.111002958866111
+  },
+  "railql": {
+    "start": "2026-12-07T00:00:00Z",
+    "end_exclusive": "2026-12-14T00:00:00Z",
+    "step_seconds": 900,
+    "series": "metric railway.<measurement> | sum by service",
+    "counters_summed": [
+      "memory.byte_seconds",
+      "cpu.time",
+      "network.tx"
+    ],
+    "measurements_averaged": [
+      "volume.usage",
+      "volume.backup"
+    ],
+    "days": [
+      {
+        "day_utc": "2026-12-07",
+        "memory_byte_seconds": 142921068847104,
+        "cpu_seconds": 5376.3525,
+        "public_tx_bytes": 3463227581,
+        "avg_volume_bytes": 21470777264,
+        "avg_backup_bytes": 398376960
+      },
+      {
+        "day_utc": "2026-12-08",
+        "memory_byte_seconds": 147808920104960,
+        "cpu_seconds": 5800.3115,
+        "public_tx_bytes": 5010039801,
+        "avg_volume_bytes": 23191889149,
+        "avg_backup_bytes": 398401814
+      },
+      {
+        "day_utc": "2026-12-09",
+        "memory_byte_seconds": 151796939554816,
+        "cpu_seconds": 5766.5751,
+        "public_tx_bytes": 4496856263,
+        "avg_volume_bytes": 24558505919,
+        "avg_backup_bytes": 398436921
+      },
+      {
+        "day_utc": "2026-12-10",
+        "memory_byte_seconds": 153274280906752,
+        "cpu_seconds": 5753.2823,
+        "public_tx_bytes": 4034904190,
+        "avg_volume_bytes": 25009760359,
+        "avg_backup_bytes": 398648906
+      },
+      {
+        "day_utc": "2026-12-11",
+        "memory_byte_seconds": 162114428678144,
+        "cpu_seconds": 5491.2705,
+        "public_tx_bytes": 3280324035,
+        "avg_volume_bytes": 24145254757,
+        "avg_backup_bytes": 399404632
+      },
+      {
+        "day_utc": "2026-12-12",
+        "memory_byte_seconds": 146139442180096,
+        "cpu_seconds": 5324.6937,
+        "public_tx_bytes": 2877317613,
+        "avg_volume_bytes": 23388665795,
+        "avg_backup_bytes": 399978183
+      },
+      {
+        "day_utc": "2026-12-13",
+        "memory_byte_seconds": 143559834316800,
+        "cpu_seconds": 4742.3673,
+        "public_tx_bytes": 2125988015,
+        "avg_volume_bytes": 22276487845,
+        "avg_backup_bytes": 400352567
+      }
+    ]
+  },
+  "last_three_days": {
+    "start": "2026-12-11T00:00:00Z",
+    "end_exclusive": "2026-12-14T00:00:00Z",
+    "step_seconds": 300,
+    "memory_usage_bytes": {
+      "count": 864,
+      "mean": 1766023885,
+      "median": 1720770560,
+      "p95": 2247928832,
+      "max": 2999605248
+    },
+    "health_samples": [
+      {
+        "timestamp": "2026-12-11T23:56:07.478144045Z",
+        "attempts_last_24h": 192982,
+        "starts_over_5s_late_last_24h": 0,
+        "gap_categories_last_24h": {
+          "backoff": 2332,
+          "scheduler_delay": 250
+        },
+        "observed_payload_bytes_last_24h": 7506951109,
+        "spool_files": 341419,
+        "upload_backlog_warning": false
+      },
+      {
+        "timestamp": "2026-12-12T23:55:08.213291836Z",
+        "attempts_last_24h": 192983,
+        "starts_over_5s_late_last_24h": 0,
+        "gap_categories_last_24h": {
+          "backoff": 36,
+          "offline": 118,
+          "scheduler_delay": 156,
+          "shutdown": 16
+        },
+        "observed_payload_bytes_last_24h": 5852674948,
+        "spool_files": 338827,
+        "upload_backlog_warning": false
+      },
+      {
+        "timestamp": "2026-12-13T23:56:17.515620274Z",
+        "attempts_last_24h": 193005,
+        "starts_over_5s_late_last_24h": 0,
+        "gap_categories_last_24h": {
+          "backoff": 5444,
+          "offline": 80,
+          "scheduler_delay": 216,
+          "shutdown": 16
+        },
+        "observed_payload_bytes_last_24h": 4536530430,
+        "spool_files": 324988,
+        "upload_backlog_warning": false
+      }
+    ]
+  }
+}

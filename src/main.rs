@@ -499,6 +499,12 @@ fn shutdown_token() -> CancellationToken {
 async fn run(config: Config, cli: &Cli) -> Result<()> {
     fs::create_dir_all(&cli.data_dir)?;
     storage::enable_compatibility(&cli.data_dir, &config)?;
+    // Build these once, before the worker and live polls compete for writes.
+    if maintenance_has_space(&cli.data_dir)?
+        && let Err(error) = Journal::open(&cli.data_dir)?.prepare_health_indexes()
+    {
+        tracing::warn!(error=%format!("{error:#}"), "health indexes unavailable, continuing with scans");
+    }
     let shutdown = shutdown_token();
     let executable = std::env::current_exe()?;
     #[cfg(unix)]
@@ -714,6 +720,8 @@ fn maintenance(data: &Path) -> Result<()> {
     }
     let report = health(data)?;
     log_health_warnings(&report);
+    #[cfg(target_os = "linux")]
+    log_container_memory();
     let summary_path = data.join(format!(
         "outbox/validation/health/{}.json",
         now.format("%Y-%m-%dT%H-%M-%S%.3fZ")
@@ -721,6 +729,35 @@ fn maintenance(data: &Path) -> Result<()> {
     raw::durable_write(&summary_path, &serde_json::to_vec(&report)?)?;
     tracing::info!(summary=%report,"archive health");
     Ok(())
+}
+
+// Railway meters the container, including memory outside the two processes.
+// A missing cgroup v2 mount shouldn't fail maintenance or alter health reports.
+#[cfg(target_os = "linux")]
+fn log_container_memory() {
+    let Ok(stats) = fs::read_to_string("/sys/fs/cgroup/memory.stat") else {
+        return;
+    };
+    let bytes = |field: &str| {
+        stats.lines().find_map(|line| {
+            line.strip_prefix(field)?
+                .strip_prefix(' ')?
+                .parse::<u64>()
+                .ok()
+        })
+    };
+    let current = fs::read_to_string("/sys/fs/cgroup/memory.current")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    tracing::info!(
+        current_bytes = current,
+        anon_bytes = bytes("anon"),
+        file_bytes = bytes("file"),
+        inactive_file_bytes = bytes("inactive_file"),
+        kernel_bytes = bytes("kernel"),
+        reclaimable_slab_bytes = bytes("slab_reclaimable"),
+        "archive container memory"
+    );
 }
 
 /// Runs independently of the five-minute export/upload loop. Cache eviction and
@@ -826,7 +863,7 @@ fn health(data: &Path) -> Result<serde_json::Value> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let mut progress =
-        db.prepare("SELECT key,value FROM state WHERE key LIKE 'collector.progress.%'")?;
+        db.prepare("SELECT key,value FROM state WHERE key GLOB 'collector.progress.*'")?;
     let mut feeds = std::collections::BTreeMap::new();
     for row in progress.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (key, value) = row?;
@@ -850,7 +887,7 @@ fn health(data: &Path) -> Result<serde_json::Value> {
     )?;
     let backlog_age =
         oldest_pending.map(|timestamp| (now.timestamp_millis() - timestamp).max(0) / 1000);
-    let uploaded_bytes:i64=db.query_row("SELECT COALESCE(SUM(json_extract(value,'$.bytes')),0) FROM state WHERE key LIKE 'uploaded:%'",[],|r|r.get(0))?;
+    let uploaded_bytes = journal.uploaded_bytes()?;
     let recovery_ranges: i64 = db.query_row(
         "SELECT COUNT(*) FROM state, json_each(CASE WHEN state.key GLOB 'collector.recovery.*' THEN state.value ELSE '[]' END) WHERE state.key GLOB 'collector.recovery.*'",
         [], |row| row.get(0),
