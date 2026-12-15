@@ -1,8 +1,13 @@
 //! Single-writer S3-compatible upload with SHA-256 read-back verification.
 mod audit;
 mod verify_raw;
-pub use verify_raw::{RawVerification, verify_raw};
+pub use verify_raw::nightly::{
+    NightlyMode, collector_is_fenced, import_nightly, nightly, prepare_nightly_inputs,
+};
+pub use verify_raw::{RawVerification, verify_boundary, verify_raw};
 mod cache;
+mod checkpoint;
+pub use checkpoint::Checkpoint;
 mod gateway;
 #[cfg(test)]
 mod outage_test;
@@ -554,7 +559,14 @@ pub async fn upload_outbox(data_dir: &Path, destination: Arc<UploadDestination>)
         let data = data_dir.to_path_buf();
         let object_key = key.clone();
         let (path, raw_sequence) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let raw_sequence = if object_key.starts_with(DAILY_REPORT_PREFIX) {
+            let raw_sequence = if object_key.starts_with(checkpoint::PREFIX) {
+                checkpoint::verify(
+                    &Journal::open(&data)?,
+                    &object_key,
+                    &read_upload_metadata(&path)?,
+                )?;
+                None
+            } else if object_key.starts_with(DAILY_REPORT_PREFIX) {
                 check_daily_report_dependencies(
                     &Journal::open(&data)?,
                     &data.join("outbox"),
@@ -609,6 +621,11 @@ fn pending_uploads(data: &Path) -> Result<Vec<(String, std::path::PathBuf)>> {
     let outbox = data.join("outbox");
     let mut pending = Vec::new();
     collect_pending(&outbox, &outbox, &mut contains, &mut pending)?;
+    let fenced = crate::journal::read_state(&connection, verify_raw::nightly::FENCE)?.is_some();
+    let scratch = crate::journal::read_state(&connection, "nightly.scratch")?.is_some();
+    if fenced || scratch {
+        pending.retain(|(key, _)| verify_raw::nightly::control::derived(key) == scratch);
+    }
     Ok(pending)
 }
 
@@ -651,7 +668,9 @@ fn collect_pending(
 }
 
 fn upload_priority(key: &str) -> u8 {
-    if key.starts_with(DAILY_REPORT_PREFIX) {
+    if key.starts_with(checkpoint::PREFIX) {
+        5
+    } else if key.starts_with(DAILY_REPORT_PREFIX) {
         4
     } else if key.starts_with("manifests/") {
         3

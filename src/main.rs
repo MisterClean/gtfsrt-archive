@@ -54,6 +54,17 @@ enum Commands {
         #[arg(long, env = "ARCHIVE_PUBLISH_COMPATIBLE_SCHEDULES")]
         publish_compatible_schedules: bool,
     },
+    /// Process eligible archive revisions once on the independent /work volume.
+    Nightly {
+        #[arg(long, required = true)]
+        once: bool,
+        #[arg(long, required_unless_present = "publish", conflicts_with = "publish")]
+        shadow: bool,
+        #[arg(long)]
+        publish: bool,
+        #[arg(long, env = "ARCHIVE_NIGHTLY_FROM")]
+        from: NaiveDate,
+    },
     ValidateConfig,
     Static,
     /// Import an immutable historical GTFS ZIP into the static archive.
@@ -77,6 +88,8 @@ enum Commands {
     },
     /// Queue a switch to v2 bundles after the existing worker verifies the v1 boundary.
     RequestRawBundles,
+    /// Read back the v1/v2 boundary from B2 and verify every body and attempt.
+    VerifyBoundary,
     Export,
     Upload,
     Compact {
@@ -206,6 +219,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let results = storage::verify_raw(&store, date).await?;
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
+        Commands::Nightly { from, publish, .. } => {
+            let mode = if *publish {
+                storage::NightlyMode::Publish
+            } else {
+                storage::NightlyMode::Shadow
+            };
+            storage::nightly(&cli.data_dir, &load_config(&cli)?, mode, *from).await?;
+        }
         Commands::ValidateConfig => {
             let config = load_config(&cli)?;
             println!(
@@ -272,6 +293,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
             .await;
             fs::remove_dir_all(&scratch).context("remove static report input workspace")?;
             result?;
+        }
+        Commands::VerifyBoundary => {
+            let store = storage::require_store()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&storage::verify_boundary(&store).await?)?
+            );
         }
         Commands::RequestRawBundles => {
             raw::request_bundles(&cli.data_dir)?;
@@ -586,6 +614,30 @@ async fn worker(
             "B2 not configured; durable local collection and compaction continue; no remote backup yet"
         );
     }
+    let requested = std::env::var("ARCHIVE_NIGHTLY_HANDOFF")
+        .ok()
+        .map(|v| v.parse::<NaiveDate>())
+        .transpose()?;
+    let fenced = match storage::collector_is_fenced(&data, requested) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::error!(%error,"publication handoff deferred");
+            storage::collector_is_fenced(&data, None)?
+        }
+    };
+    let nightly_from = if fenced {
+        Some(
+            Journal::open_readonly(&data)?
+                .get_state("nightly.owner.v2")?
+                .context("missing publishing fence")?
+                .parse::<NaiveDate>()?,
+        )
+    } else {
+        std::env::var("ARCHIVE_NIGHTLY_FROM")
+            .ok()
+            .map(|s| s.parse::<NaiveDate>())
+            .transpose()?
+    };
     let static_config = config.clone();
     let static_data = data.clone();
     let static_token = shutdown.clone();
@@ -626,7 +678,8 @@ async fn worker(
             _ = async { if !follow_up { interval.tick().await; } } => {
                 if !std::mem::take(&mut follow_up) {
                     let dir = data.clone();
-                    let result = tokio::task::spawn_blocking(move || maintenance(&dir)).await?;
+                    let version = config.version.clone();
+                    let result = tokio::task::spawn_blocking(move || maintenance(&dir, &version)).await?;
                     if let Err(error) = result {
                         tracing::error!(error=%format!("{error:#}"),"maintenance failed; retaining all local data");
                     }
@@ -648,10 +701,16 @@ async fn worker(
                         tracing::warn!(%error, "raw bundle activation deferred, polling continues");
                     }
                     if background.is_empty() {
+                        if fenced {
+                            if let Err(error)=storage::import_nightly(&data,store).await {
+                                tracing::error!(%error,"nightly import failed, retaining local inputs");
+                            }
+                        } else {
                         match storage::publish_compatibility(&data, &config, Arc::clone(store)).await {
                             Ok(count) if count > 0 => tracing::info!(count, "compatible archive published and verified"),
                             Ok(_) => {},
                             Err(error) => tracing::error!(error=%format!("{error:#}"), "compatible publication failed; source cleanup remains gated"),
+                        }
                         }
                         if schedule_refresh_due.is_some_and(|due| Instant::now() >= due) {
                             if let Err(error) = refresh_worker_schedules(&data, store, &config).await {
@@ -684,6 +743,19 @@ async fn worker(
                     let report_config = config.clone();
                     let report_store = store.clone();
                     background.spawn(async move {
+                        if let Some(first) = nightly_from {
+                            let seal_dir=dir.clone();
+                            let seal_config=report_config.clone();
+                            match tokio::task::spawn_blocking(move || storage::prepare_nightly_inputs(&seal_dir,&seal_config,first,compact_before)).await? {
+                                Ok(true)=>return Ok(true),
+                                Ok(false)=>{},
+                                Err(error)=>tracing::error!(%error,"unable to certify nightly input"),
+                            }
+                        }
+                        if fenced {
+                            tokio::task::spawn_blocking(move || Journal::open(&dir)?.compact_verified_pages()).await??;
+                            return Ok(false);
+                        }
                         let compact_dir = dir.clone();
                         if tokio::task::spawn_blocking(move || compact_pending_days(&compact_dir, compact_before)).await?? {
                             // Publish the new Parquet before deriving reports from its coverage.
@@ -761,9 +833,9 @@ fn request_verified_switch(data: &Path) -> Result<()> {
     Ok(())
 }
 
-fn maintenance(data: &Path) -> Result<()> {
+fn maintenance(data: &Path, version: &str) -> Result<()> {
     let journal = Journal::open(data)?;
-    let through = journal.latest_sequence()?;
+    let (through, snapshot) = storage::Checkpoint::snapshot(&journal, version)?;
     // Bound each pass so a long outage cannot indefinitely starve upload work.
     for _ in 0..100 {
         if !maintenance_has_space(data)? {
@@ -773,6 +845,9 @@ fn maintenance(data: &Path) -> Result<()> {
         if raw::export_through(&journal, &data.join("outbox"), through)? == 0 {
             break;
         }
+    }
+    if let Some(snapshot) = snapshot {
+        snapshot.stage(&journal, &data.join("outbox"))?;
     }
     let now = Utc::now();
     match monitoring::sample_spool(data) {

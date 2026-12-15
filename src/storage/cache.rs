@@ -654,8 +654,46 @@ async fn finish_partition(
     Ok(())
 }
 
-fn local_validation_key(manifest: &str) -> String {
+pub(super) fn local_validation_key(manifest: &str) -> String {
     format!("local_cache_validated:{manifest}")
+}
+
+/// The independent publisher leaves no local replay shards. Read one agency
+/// back into private scratch before accepting its receipts for local eviction.
+pub(super) async fn validate_remote_partition(
+    data: &Path,
+    destination: &UploadDestination,
+    receipts: &[&UploadReceipt],
+) -> Result<()> {
+    let (manifest, shards) = receipts.split_first().context("missing replay manifest")?;
+    let root = tempfile::Builder::new()
+        .prefix(".replay-")
+        .tempdir_in(data)?;
+    let stage = Stage {
+        root: root.keep(),
+        reserve: if cfg!(test) {
+            0
+        } else {
+            hydration_reserve(data)?
+        },
+    };
+    let path = transfer(destination, manifest, Some(&stage), MAX_MANIFEST_BYTES)
+        .await?
+        .context("missing restored manifest")?;
+    let size = shards
+        .iter()
+        .try_fold(0_u64, |n, r| n.checked_add(r.bytes))
+        .context("replay size overflow")?;
+    ensure!(size <= MAX_RESTORE_BYTES, "replay exceeds staging limit");
+    stage.check_space(size)?;
+    for shard in shards {
+        transfer(destination, shard, Some(&stage), MAX_OBJECT_BYTES).await?;
+    }
+    tokio::task::spawn_blocking(move || {
+        let _guard = stage;
+        archive::validate(&path).map(|_| ())
+    })
+    .await?
 }
 
 fn replay_bytes(manifest: &ArchiveManifest) -> Result<u64> {

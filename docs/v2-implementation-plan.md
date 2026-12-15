@@ -1,6 +1,15 @@
 # Archive v2 implementation and migration plan
 
-**Status, 2026-12-14.** The [read-only verifier](runbooks.md#verify-a-full-day-from-b2-raw-packs) passed against the existing private v1 archive. The branch also implements an [opt-in bundle writer](runbooks.md#switch-the-raw-writer-to-cross-feed-bundles) and mixed-format replay. Bundle testing uses synthetic local fixtures. The initial deployment allows a brief interruption. Reconcile the affected slots separately from the format switch. The independent nightly publisher and smaller collector journal remain future work.
+**Status, 2026-12-14 Central.** The [read-only verifier](runbooks.md#verify-a-full-day-from-b2-raw-packs) passed against three closed v1 days. After a volume backup, the single production collector switched to cross-feed bundles at 20:31 Central. The [B2 read-back](evidence/2026-12-14-v2-boundary.json) covers sequence 5,894,799 through 5,896,205. V1 ends at 5,894,844. The following 1,361 v2 attempts occupy two payload bundles and two manifests. The deployment missed 21 polls and recorded each as offline. This proves the boundary only. The entire mixed UTC date still needs verification.
+
+The [nightly runbook](runbooks.md#run-the-independent-nightly-service) describes the implemented commands and gates. The original phase order below has changed. Bundling shipped first, while the collector still owns derived publication. Independent publication, journal compaction and volume downsizing have separate acceptance criteria. No raw deletion has been enabled.
+
+### Implementation choices
+
+- Preserve the existing atomic SQLite WAL and payload spool for unverified work. A second append log and a Railway bucket would add independent recovery paths. After handoff and a fresh v2 raw and Parquet restore audit, replace verified capture JSON in bounded transactions with health fields and a checked reference to its exact local compressed manifest. Keep the manifest and retain payload pins. SQLite still holds one compact row per retained capture. This does not shrink an allocated Railway volume.
+- Stage a scheduler checkpoint in `control/v2/checkpoints/<sequence>-<digest>.json.zst` for a completed maintenance snapshot. Upload only after verifying the referenced page and cursor. A checkpoint covers its exact SQLite snapshot. A recovery drill still needs to reconcile later attempts and restore conditional bodies before resuming.
+- The collector certifies `control/v2/days/date=<date>/<last>-<digest>.json.zst`. Nightly pins replay receipt timestamps in `control/v2/receipts/replay` and keys completion under `control/v2/complete` by both the day index and the previous replay report. Shadow can write only in its private scratch volume. A report-only run proves replay alone.
+- Treat the remaining design sections as targets. The production handoff requires consecutive shadow matches, a recovery rehearsal and scoped service credentials. Daytime memory reduction must be measured after the change. Keep the existing volume through the observation period.
 
 [Rollout gates](#implementation-sequence-and-rollout-gates) · [Migration runbook](#migration-runbook) · [Rollback](#rollback-and-disaster-recovery) · [Verification](#verification-and-decision-criteria)
 
@@ -121,7 +130,7 @@ Publish a verified control checkpoint for each sealed range and at every writer 
 
 ## Separate Railway nightly service
 
-Build the same pinned image with distinct proposed entry points. `run` in collector mode must continue all capture and upload responsibilities. `nightly --once` must refuse a collector data directory, never start the scheduler or health server and exit on completion. `nightly --shadow` can read production inputs and write only to an isolated private destination. Enforce the distinction with credentials as well as configuration.
+Use distinct entry points from the pinned build. `run` keeps the collector responsible for capture and raw upload. `nightly --once` refuses a collector data directory and exits without starting a scheduler or health server. `nightly --once --shadow` can read production inputs and write only to isolated scratch. Enforce the distinction with credentials as well as configuration.
 
 - Configure `archive-nightly` with one replica and a dedicated mount. Acquire an exclusive OS file lock on the required `/work` mount for the entire run, including all upload tasks. Refuse a missing/wrong mount. All manual runs use the same service and lock. The lock cannot coordinate separate volumes. Fence other publishers by disabling their jobs and removing their write access before handing over.
 - Proposed Railway schedule is `*/15 7-10 * * *` in UTC. This gives one nightly processing window with retries. Most invocations should exit quickly when receipts are current. Apply [the existing Central-time cutoff](../src/archive/schedule.rs) in code, including the spring-forward jump. Keep the 04:00 America/Chicago verified replay deadline. A late invocation must still process overdue work.

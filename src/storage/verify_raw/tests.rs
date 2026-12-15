@@ -7,11 +7,11 @@ use object_store::memory::InMemory;
 
 // Unknown field 100 encoded with a non-canonical varint, followed by an
 // empty feed. Re-encoding it would silently change the original wire bytes.
-const EMPTY: &[u8] = b"\xa0\x06\x87\x00\x0a\x05\x0a\x032.0";
+pub(super) const EMPTY: &[u8] = b"\xa0\x06\x87\x00\x0a\x05\x0a\x032.0";
 const INVALID: &[u8] = b"invalid";
 const DAY: i64 = 86_400_000;
 
-fn capture(id: &str, time: i64, body: Option<&[u8]>) -> Capture {
+pub(super) fn capture(id: &str, time: i64, body: Option<&[u8]>) -> Capture {
     let valid = body.is_some_and(|bytes| bytes != INVALID);
     Capture {
         attempt_id: id.into(),
@@ -399,6 +399,9 @@ async fn live_cutover_preserves_every_attempt_and_rebuilds_identical_shards() ->
         Some(per_feed.values().map(|n| n.as_u64().unwrap()).sum::<u64>())
     );
     drop((collector, worker, data));
+    let boundary = verify_boundary(&destination).await?;
+    assert_eq!(boundary["last_v1"], 2);
+    assert_eq!(boundary["verified_attempts"], 675);
     let stats = verify_raw(&destination, &[day, day.succ_opt().unwrap()]).await?;
     assert_eq!(stats[0].attempts, 675);
     assert_eq!(stats[0].valid_bodies, 672);

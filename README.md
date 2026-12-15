@@ -512,6 +512,8 @@ Global flags: `--config`, `--data-dir`, `--profile`. Run `gtfsrt-archive <comman
 | `restore-audit` | Runs the daily sample audit now |
 | `validate MANIFEST` | Checks a restored generation's hashes, schemas, row counts and coverage |
 | [`request-raw-bundles`](docs/runbooks.md#switch-the-raw-writer-to-cross-feed-bundles) | Queues the one-way writer change on a running, upgraded collector. Review the deployment and recovery gates first. |
+| [`verify-boundary`](docs/runbooks.md#switch-the-raw-writer-to-cross-feed-bundles) | Read back the last v1 page and up to two first v2 pages. Check sequence continuity, unique attempts, payloads and hashes. |
+| [`nightly --once --shadow --from YYYY-MM-DD`](docs/runbooks.md#run-the-independent-nightly-service) | On a separate Railway volume, rebuild eligible days using B2 read credentials. The publisher remains on the collector until the documented handoff. |
 | [`verify-raw --date D`](docs/runbooks.md#verify-a-full-day-from-b2-raw-packs) | Rebuilds a closed UTC day's replay Parquet from B2 raw packs in temporary storage and verifies the published shards. Repeat `--date` to share a manifest scan. |
 | `reconstruct MANIFEST ATTEMPT OUT` | Writes the exact bytes of one observation |
 | `retention` | Dry run that lists which objects would be eligible for deletion, page by page. It never deletes anything. |
@@ -694,7 +696,7 @@ VP = vehicle positions, TU = trip updates.
 
 | Document | Covers |
 | --- | --- |
-| [Archive v2 implementation plan](docs/v2-implementation-plan.md) | Proposed B2 source of truth, Railway nightly job, capture reconciliation, cutover and rollback |
+| [Archive v2 implementation plan](docs/v2-implementation-plan.md) | B2 raw bundles, independent Railway nightly processing, verified migration results and remaining gates |
 | [Runbooks](docs/runbooks.md) | Deploying, adding a publisher, diagnosing failures, restoring, and changing retention |
 | [Parquet schemas](docs/schemas.md) | Replay tables, manifests, generations, validation and reconstruction |
 | [Compatible archive](docs/compatibility.md) | The gtfsrt.io-compatible tables, bucket layout, publication and recovery |

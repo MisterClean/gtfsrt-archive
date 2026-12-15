@@ -1,0 +1,38 @@
+{
+  "contiguous_through": 5896205,
+  "last_v1": 5894844,
+  "outcomes_or_error": {
+    "offline": 21,
+    "success": 1386
+  },
+  "pages": [
+    {
+      "attempts": 46,
+      "compressed_bytes": 318090,
+      "first": 5894799,
+      "last": 5894844,
+      "objects": 46,
+      "sha256": "8438b4c296147732d85e46d143d27853e1c064d166982c1d28ee42ccbedd4eec",
+      "version": 1
+    },
+    {
+      "attempts": 691,
+      "compressed_bytes": 2251229,
+      "first": 5894845,
+      "last": 5895535,
+      "objects": 1,
+      "sha256": "a4a730aefe8379b2a37cc7a2de7de8775caa4ea0e1cf1635da3cb85520cba38c",
+      "version": 2
+    },
+    {
+      "attempts": 670,
+      "compressed_bytes": 2269341,
+      "first": 5895536,
+      "last": 5896205,
+      "objects": 1,
+      "sha256": "693906f32402f01bd90209ec226d68adf78596f7479e934cd82797e942a31cf5",
+      "version": 2
+    }
+  ],
+  "verified_attempts": 1407
+}

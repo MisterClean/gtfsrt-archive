@@ -185,6 +185,88 @@ Do not clear the boundary, start the legacy binary, enable remote deletion or
 manually advance the watermark. Monitor free space during an outage. B2 can
 recover only verified data if the volume is destroyed before the next upload.
 
+Run `gtfsrt-archive verify-boundary` with read access to the private archive.
+The command checks the sequence chain by key and reads the final v1 page and
+up to two first v2 pages, including their referenced bodies. Check the actual
+number of pages in the result. [The Dec 14 production check](evidence/2026-12-14-v2-boundary.json)
+covers 1,407 distinct attempts including 21 missed observations during the
+deployment. Reconcile the entire mixed UTC date separately after it closes.
+
+## Run the independent nightly service
+
+Deploy a pinned build as `archive-nightly` with the Docker start command
+overridden before connecting the repository. Allocate one replica, zero
+overlap, restart policy `NEVER`, 2 vCPU, 3 GB memory and an independent
+16 GB Railway volume at `/work`. Set `ARCHIVE_DATA_DIR=/work` and the same
+`ARCHIVE_PROFILE` and feed configuration as the collector. Never mount
+`/data` here. Every invocation checks the mount and takes the same file lock.
+The production cron expression is `*/15 7-10 * * *` in UTC. The job only
+processes closed UTC dates after the Central batch opens. The application
+limits processing to 90 minutes. Check the 04:00 Central deadline separately.
+
+Use the collector's bucket, region and endpoint. Add a bucket-scoped B2
+key with list and read permissions in `ARCHIVE_READ_KEY_ID` and
+`ARCHIVE_READ_SECRET` on this service only. Keep AWS write credentials off
+the shadow job. It needs no live agency credentials. Start with
+
+```sh
+gtfsrt-archive nightly --once --shadow --from 2026-12-15
+```
+
+An early invocation logs `no eligible nightly capture dates`. This verifies
+the mount and command only. The first mixed date becomes eligible on Dec 16
+at 02:00 Central. An invocation without a report waits for the next tick
+until the deadline. If the bridge has only a published daily report, the
+job can still verify replay by scanning v1 and v2. This fallback alone
+does not qualify the publisher for handoff.
+
+Set `ARCHIVE_NIGHTLY_FROM=2026-12-15` on a collector running the same build
+to seal day indexes while the collector still owns publication. Leave
+`ARCHIVE_NIGHTLY_HANDOFF` unset. The collector checks slots, pending requests,
+recovery, raw receipt continuity and the current per-agency generation.
+The independently rebuilt generation must match those plans. Shadow compares
+replay manifests, shards, the full daily report and compatible manifests,
+including the previous scheduled day's contributions. Review the structured
+`verified nightly generation` messages, runtimes, scratch peak, closure
+and restore evidence. A marker on `/work` skips successful revisions.
+An empty replacement volume redoes the work. Preserve any interrupted
+workspace for diagnosis and monitor free space before retry.
+
+### Transfer publishing ownership
+
+1. Require at least three consecutive full certified shadow dates including a
+   busy weekday, the mixed day, a retry from empty scratch and a successful
+   restore. Resolve all differences before switching. Keep one publisher.
+2. Let D be the first unprocessed UTC date. Verify D−1 replay, report,
+   compatible commits and downstream inventory. Drain derived uploads.
+   Back up the collector volume. Disable scheduled shadow execution during
+   the change and confirm no instance is running.
+3. Set `ARCHIVE_NIGHTLY_HANDOFF` on the collector to D in ISO format before
+   the next batch opens. Confirm the log `collector realtime publishing fenced`
+   and the persisted `nightly.owner.v2` value. A rejected request leaves the
+   collector publishing. **Never start the second publisher in that case.**
+   Removing the environment flag cannot undo a persisted handoff.
+4. Restrict the collector to its remaining responsibilities. On the isolated
+   job, keep the independent reader and add a separate scoped publisher
+   through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` bound to the same
+   destination. Test access on private fixtures. Keep raw deletion disabled.
+   Set the command to `gtfsrt-archive nightly --once --publish --from D`
+   with D replaced by the fenced date, then resume the cron schedule.
+5. Check `control/v2/complete`, `nightly completion imported`, the B2 daily
+   report, inventory and next downstream sync. A failed import holds local
+   evidence. The collector streams one agency at a time into scratch to
+   verify the replay files before recording cleanup eligibility. Compatible
+   coverage needs both dependent fetch days. A revision of D also invalidates
+   the dependent import for D+1.
+
+On failure keep raw collection running and retry the same pinned nightly
+command on the same locked service. Preserve the journal, checkpoints, raw
+manifests and payloads. Never roll back to a binary unaware of a recorded
+fence or compact rows. Checkpoints are private scheduler recovery evidence,
+and require reconciliation with later raw pages, outstanding reservations,
+validator bodies and the local tail before a replacement collector can start.
+There is no automatic failover or permission to delete raw data.
+
 ## Verify a full day from B2 raw packs
 
 Run the optimized binary on a separate machine with scratch space. Leave the

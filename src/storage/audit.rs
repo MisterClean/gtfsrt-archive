@@ -705,9 +705,9 @@ fn parquet_capture(data_dir: &Path, manifest: &ArchiveManifest) -> Result<Option
         .and_utc()
         .timestamp_millis();
     let db = open_readonly(data_dir)?;
-    let record: Option<String> = db
+    let record: Option<i64> = db
         .query_row(
-            "SELECT record FROM captures WHERE agency_id = ?1
+            "SELECT sequence FROM captures WHERE agency_id = ?1
          AND scheduled_at >= ?2 AND scheduled_at < ?3
          AND sequence >= ?4 AND sequence <= ?5
          AND json_extract(record, '$.validation_status') = 'valid'
@@ -723,7 +723,14 @@ fn parquet_capture(data_dir: &Path, manifest: &ArchiveManifest) -> Result<Option
         )
         .optional()?;
     record
-        .map(|record| serde_json::from_str(&record).context("read source archive capture"))
+        .map(|seq| {
+            let (actual, row) = Journal::open_readonly(data_dir)?
+                .captures_after(seq - 1, 1)?
+                .pop()
+                .context("missing audit capture")?;
+            ensure!(actual == seq, "wrong audit sequence");
+            Ok(row)
+        })
         .transpose()
 }
 

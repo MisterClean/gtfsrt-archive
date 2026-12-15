@@ -1,3 +1,5 @@
+mod compact;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -256,6 +258,7 @@ impl Journal {
         let mut db =
             Connection::open(data_dir.join("archive.sqlite")).context("open archive journal")?;
         enable_wal(&db, BUSY_TIMEOUT)?;
+        db.pragma_update(None, "cache_size", -1024)?;
         db.pragma_update(None, "synchronous", "FULL")
             .context("configure full durability for archive journal")?;
         initialize_schema(&mut db).context("prepare archive journal schema")?;
@@ -603,12 +606,17 @@ impl Journal {
     /// Captures scheduled in the half-open interval, ordered by time and journal sequence.
     pub fn captures(&self, start_ms: i64, end_ms: i64) -> Result<Vec<Capture>> {
         let mut statement = self.db.prepare(
-            "SELECT record FROM captures WHERE scheduled_at >= ?1 AND scheduled_at < ?2
+            "SELECT sequence, record FROM captures WHERE scheduled_at >= ?1 AND scheduled_at < ?2
              ORDER BY scheduled_at, sequence",
         )?;
-        let records =
-            statement.query_map(params![start_ms, end_ms], |row| row.get::<_, String>(0))?;
-        records.map(|record| decode_capture(&record?)).collect()
+        let mut reader = compact::PageReader::default();
+        let records = statement.query_map(params![start_ms, end_ms], read_sequenced_capture)?;
+        records
+            .map(|result| {
+                let (seq, record) = result?;
+                reader.decode(self, seq, &record)
+            })
+            .collect()
     }
 
     pub fn captures_after(&self, sequence: i64, limit: usize) -> Result<Vec<(i64, Capture)>> {
@@ -617,7 +625,13 @@ impl Journal {
             "SELECT sequence, record FROM captures WHERE sequence > ?1 ORDER BY sequence LIMIT ?2",
         )?;
         let records = statement.query_map(params![sequence, limit], read_sequenced_capture)?;
-        records.map(decode_sequenced_capture).collect()
+        let mut reader = compact::PageReader::default();
+        records
+            .map(|result| {
+                let (seq, record) = result?;
+                Ok((seq, reader.decode(self, seq, &record)?))
+            })
+            .collect()
     }
 
     pub fn captures_in_range_after(
@@ -646,8 +660,10 @@ impl Journal {
             statement.query(start_end_cursor_limit)?
         };
         let mut captures = Vec::new();
+        let mut reader = compact::PageReader::default();
         while let Some(row) = rows.next()? {
-            captures.push(decode_sequenced_capture(read_sequenced_capture(row))?);
+            let (seq, record) = read_sequenced_capture(row)?;
+            captures.push((seq, reader.decode(self, seq, &record)?));
         }
         Ok(captures)
     }
@@ -907,7 +923,11 @@ impl Journal {
         if let Some((stored_sequence, stored_record)) = existing.as_ref() {
             ensure!(
                 *stored_sequence == sequence
-                    && serde_json::to_string(&decode_capture(stored_record)?)? == record,
+                    && serde_json::to_string(&compact::PageReader::default().decode(
+                        self,
+                        sequence,
+                        stored_record
+                    )?)? == record,
                 "conflicting capture identity at sequence {sequence}"
             );
         }
@@ -1324,11 +1344,6 @@ fn decode_capture(record: &str) -> Result<Capture> {
 
 fn read_sequenced_capture(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, String)> {
     Ok((row.get(0)?, row.get(1)?))
-}
-
-fn decode_sequenced_capture(record: rusqlite::Result<(i64, String)>) -> Result<(i64, Capture)> {
-    let (sequence, record) = record?;
-    Ok((sequence, decode_capture(&record)?))
 }
 
 pub(crate) fn create_directory(path: &Path) -> Result<()> {

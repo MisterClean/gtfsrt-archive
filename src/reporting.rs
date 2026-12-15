@@ -68,7 +68,7 @@ pub(crate) struct ParquetSource {
     pub capture_count: u64,
     pub first_sequence: i64,
     pub last_sequence: i64,
-    verified_at: i64,
+    pub verified_at: i64,
     pub manifest_bytes: u64,
 }
 
@@ -323,8 +323,8 @@ struct StorageFootprint {
     valid_bytes_per_parquet_byte: Option<f64>,
 }
 
-#[derive(Default, Serialize)]
-struct UploadDay {
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct UploadDay {
     verified_object_bytes: u64,
     verified_object_count: u64,
     verified_bytes_without_known_put_time: u64,
@@ -622,7 +622,34 @@ enum PlannedDay {
     Held,
 }
 
-fn bounds(date: NaiveDate) -> Result<(i64, i64)> {
+/// Check each configured slot, even when duplicate attempts make the totals match.
+pub(crate) fn check_slots(journal: &Journal, config: &Config, date: NaiveDate) -> Result<()> {
+    let (start, end) = bounds(date)?;
+    let mut observations = Observations::new(config, start, end)?;
+    let mut after = 0;
+    loop {
+        let page = journal.captures_in_range_after(start, end, None, after, archive::PAGE_ROWS)?;
+        if page.is_empty() {
+            break;
+        }
+        for (seq, capture) in page {
+            observations.record(&capture, None)?;
+            after = seq;
+        }
+    }
+    ensure!(
+        !observations.schedules.is_empty()
+            && observations
+                .feeds
+                .values()
+                .all(|f| f.expected_slots == Some(f.accounted_slots)
+                    && f.outside_configured_schedule == 0),
+        "unaccounted feed slots on {date}"
+    );
+    Ok(())
+}
+
+pub(crate) fn bounds(date: NaiveDate) -> Result<(i64, i64)> {
     let midnight = |day: NaiveDate| {
         day.and_hms_opt(0, 0, 0)
             .context("invalid UTC day")
@@ -820,7 +847,10 @@ fn plan_day(data: &Path, date: NaiveDate) -> Result<Option<(File, PlannedDay)>> 
         journal.set_state(&report_state_key(date), &serde_json::to_string(&marker)?)?;
         return Ok(Some((lock, PlannedDay::Published(path))));
     }
-    let uploads = upload_day(data, start, end)?;
+    let uploads = match journal.get_state(&format!("nightly.upload_day.{date}"))? {
+        Some(totals) => serde_json::from_str(&totals)?,
+        None => upload_day(data, start, end)?,
+    };
     Ok(Some((
         lock,
         PlannedDay::Ready(Box::new(DayPlan {
@@ -1049,7 +1079,7 @@ fn archived_raw_footprint(
     Ok((day_count == coverage.attempts).then_some(footprint))
 }
 
-fn upload_day(data: &Path, start: i64, end: i64) -> Result<UploadDay> {
+pub(crate) fn upload_day(data: &Path, start: i64, end: i64) -> Result<UploadDay> {
     let db = readonly(data)?;
     let mut statement = db.prepare(
         "SELECT value FROM state WHERE key GLOB 'uploaded:*' AND (
