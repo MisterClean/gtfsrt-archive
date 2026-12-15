@@ -113,8 +113,19 @@ when more than one condition applies.
 The reporter reads one realtime snapshot at a time. A temporary SQLite index
 stores distinct references and selects only needed trip, calendar, and stop
 columns from each schedule ZIP. It scans each schedule table once per version.
-The index has a 384 MiB limit and each output file has a 128 MiB limit. If
-verification or indexing fails, the committed linkage manifest is withheld.
+The disk index is limited to 3 GiB per agency-day with a 16 MiB SQLite cache.
+Each compressed output is limited to 256 MiB. The volume retains its 15%
+reserve check. A failed verification or indexing pass withholds the manifest.
+
+The reporter groups identical trip modification entities by feed before
+expanding trips, dates and stops. It accounts for each occurrence and orders
+the first and last attempts by completion time, breaking ties by sequence.
+The per-snapshot limits are 200,000 ordinary references and 2 million
+trip modification references. Exceeding a limit fails the report without
+truncating it. Encoded entities and reference batches flush at estimated
+sizes of 8 MiB and 24 MiB respectively. The compact temporary key preserves
+field order and the published JSON still uses the original field names.
+
 Re-run against the same realtime and static inputs to reproduce the same
 generation. Additional static versions can produce a new result.
 

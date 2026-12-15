@@ -639,7 +639,7 @@ async fn finish_partition(
 
     journal.set_state(&local_validation_key(&verified.key), &verified.sha256)?;
     journal.set_state(PENDING_PARTITION, &serde_json::to_string(partition)?)?;
-    if !marked {
+    if !marked || journal.eviction_in_progress(partition)? {
         if !journal.evict_partition(partition)? {
             journal.set_state(PENDING_PARTITION, "")?;
             return Ok(());

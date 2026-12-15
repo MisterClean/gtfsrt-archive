@@ -33,8 +33,8 @@ pub use self::refs::Resolution;
 use super::FeedInfo;
 
 const REPORT_SCHEMA_VERSION: u32 = 1;
-const MAX_INDEX_BYTES: u64 = 384 * 1024 * 1024;
-const MAX_ARTIFACT_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_INDEX_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 const STATIC_METADATA_LIMIT: u64 = 20 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
@@ -281,20 +281,23 @@ fn report(data_dir: &Path, manifest_path: &Path, reserve: u64) -> Result<StaticL
     let connection = Connection::open(workspace.stage.join("linkage.sqlite"))?;
     let mut index = Index::new(connection, MAX_INDEX_BYTES)?;
     {
-        let take = index.references()?;
+        let mut take = index.references()?;
+        let mut groups = refs::Modifications::default();
         let mut scanned = 0_u64;
+        let mut insert = |reference, observation: &Observed| {
+            scanned += 1;
+            if scanned.is_multiple_of(8192) {
+                workspace.check_space(0)?;
+            }
+            take.insert(reference, observation)
+        };
         archive::visit_parsed_snapshots(manifest_path, |sequence, capture, feed| {
             if let Some(feed) = feed {
-                refs::visit(capture, sequence, feed, |reference, observation| {
-                    take.insert(reference, observation)
-                })?;
-            }
-            scanned += 1;
-            if scanned.is_multiple_of(128) {
-                workspace.check_space(0)?;
+                groups.visit(capture, sequence, feed, &mut insert)?;
             }
             Ok(())
         })?;
+        groups.flush(insert)?;
         take.commit()?;
     }
 
@@ -621,8 +624,9 @@ mod tests {
     use crate::journal::Journal;
     use crate::model::Capture;
     use crate::proto::gtfs_realtime::{
-        FeedEntity, FeedHeader, FeedMessage, TripDescriptor, TripUpdate,
-        trip_descriptor::ScheduleRelationship, trip_update::StopTimeUpdate,
+        FeedEntity, FeedHeader, FeedMessage, TripDescriptor, TripModifications, TripUpdate,
+        trip_descriptor::ScheduleRelationship, trip_modifications::SelectedTrips,
+        trip_update::StopTimeUpdate,
     };
 
     use super::*;
@@ -738,6 +742,97 @@ mod tests {
             },
             Some(&body),
         )
+    }
+
+    fn modified_feed(trips: usize, dates: usize) -> FeedMessage {
+        FeedMessage {
+            header: MessageField::some(FeedHeader {
+                gtfs_realtime_version: Some("2.0".to_owned()),
+                ..FeedHeader::default()
+            }),
+            entity: vec![FeedEntity {
+                id: Some("detour".into()),
+                trip_modifications: MessageField::some(TripModifications {
+                    selected_trips: vec![SelectedTrips {
+                        trip_ids: (0..trips).map(|i| i.to_string()).collect(),
+                        ..Default::default()
+                    }],
+                    service_dates: (0..dates).map(|i| (20261101 + i).to_string()).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn repeated_modifications_keep_counts_and_attempt_order_across_flushes() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut journal = Journal::open(data.path())?;
+        let feed = modified_feed(2, 1);
+        save_capture(&mut journal, 2000, "later", &feed)?;
+        save_capture(&mut journal, 1000, "first", &feed)?;
+        save_capture(&mut journal, 2000, "last", &feed)?;
+        let rows = journal.captures_after(0, 3)?;
+        let mut index = Index::new(Connection::open_in_memory()?, MAX_INDEX_BYTES)?;
+        for batch in rows.chunks(2) {
+            let mut take = index.references()?;
+            let mut groups = refs::Modifications::default();
+            for (sequence, capture) in batch {
+                groups.visit(capture, *sequence, &feed, |_, _| unreachable!())?;
+            }
+            let mut expanded = 0;
+            groups.flush(|reference, observed| {
+                expanded += 1;
+                assert_eq!(observed.occurrences, batch.len() as u64);
+                take.insert(reference, observed)
+            })?;
+            assert_eq!(expanded, 2);
+            take.commit()?;
+        }
+        let mut unique = 0;
+        index.report(|reference, observed| {
+            unique += 1;
+            assert_eq!(reference.modification_id.as_deref(), Some("detour"));
+            assert_eq!(observed.occurrences, 3);
+            assert_eq!(observed.first_sequence, 2);
+            assert_eq!(observed.first_attempt_id, "first");
+            assert_eq!(observed.last_sequence, 3);
+            assert_eq!(observed.last_attempt_id, "last");
+            Ok(())
+        })?;
+        assert_eq!(unique, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn large_modifications_are_counted_without_truncation_and_excess_work_is_rejected() -> Result<()>
+    {
+        let data = tempfile::tempdir()?;
+        let mut journal = Journal::open(data.path())?;
+        let feed = modified_feed(10_001, 20);
+        save_capture(&mut journal, 1000, "large", &feed)?;
+        let capture = &journal.captures_after(0, 1)?[0].1;
+        let mut groups = refs::Modifications::default();
+        groups.visit(capture, 1, &feed, |_, _| unreachable!())?;
+        let mut count = 0;
+        groups.flush(|_, _| {
+            count += 1;
+            Ok(())
+        })?;
+        assert_eq!(count, 200_020);
+        assert!(
+            groups
+                .visit(
+                    capture,
+                    2,
+                    &modified_feed(10_001, 200),
+                    |_, _| unreachable!()
+                )
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]
