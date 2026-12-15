@@ -16,7 +16,7 @@ use crate::config::{Config, FeedKind};
 use crate::journal::{CaptureHealth, Journal, RESTORING_SEQUENCES};
 use crate::model::{Capture, sha256};
 use crate::proto::gtfs_realtime::FeedMessage;
-use crate::raw::{self, RawManifest};
+use crate::raw;
 use crate::static_gtfs::{self, StaticLinkageReport};
 use crate::storage::{self, UploadDestination, UploadReceipt};
 
@@ -59,17 +59,30 @@ impl ClosedDay {
     }
 }
 
-#[derive(Serialize)]
-struct ParquetSource {
-    agency: String,
-    generation: String,
-    manifest_key: String,
-    manifest_sha256: String,
-    capture_count: u64,
-    first_sequence: i64,
-    last_sequence: i64,
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ParquetSource {
+    pub agency: String,
+    pub generation: String,
+    pub manifest_key: String,
+    pub manifest_sha256: String,
+    pub capture_count: u64,
+    pub first_sequence: i64,
+    pub last_sequence: i64,
     verified_at: i64,
-    manifest_bytes: u64,
+    pub manifest_bytes: u64,
+}
+
+pub(crate) fn source_digest(
+    date: NaiveDate,
+    attempts: u64,
+    last_sequence: i64,
+    sources: &[&ParquetSource],
+) -> Result<String> {
+    let coverage = Coverage {
+        attempts,
+        last_sequence,
+    };
+    Ok(sha256(&serde_json::to_vec(&(date, coverage, sources))?))
 }
 
 struct Partition {
@@ -789,7 +802,8 @@ fn plan_day(data: &Path, date: NaiveDate) -> Result<Option<(File, PlannedDay)>> 
         .iter()
         .map(|partition| &partition.source)
         .collect();
-    let source_set_sha256 = sha256(&serde_json::to_vec(&(date, coverage, sources))?);
+    let source_set_sha256 =
+        source_digest(date, coverage.attempts, coverage.last_sequence, &sources)?;
     let key = format!("{REPORT_PREFIX}/date={date}/{source_set_sha256}.json");
     let marker = ReportMarker {
         coverage,
@@ -964,54 +978,29 @@ fn archived_raw_footprint(
     let mut previous_last = 0;
     let mut day_count = 0;
     let mut known_packs = BTreeSet::new();
-    for path in raw::list_files(&outbox.join("manifests/raw/v1"))? {
-        let filename = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .context("raw manifest has no filename")?;
-        let mut parts = filename.splitn(3, '-');
-        let begin = parts
-            .next()
-            .context("raw manifest first sequence missing")?
-            .parse::<i64>()?;
-        let last = parts
-            .next()
-            .context("raw manifest last sequence missing")?
-            .parse::<i64>()?;
-        if last < first || begin > coverage.last_sequence {
+    for path in raw::list_files(&outbox.join("manifests/raw"))? {
+        let key = path
+            .strip_prefix(outbox)?
+            .to_str()
+            .context("invalid raw manifest path")?;
+        let range = raw::ManifestRange::parse(key.to_owned())?;
+        if range.last < first || range.first > coverage.last_sequence {
             continue;
         }
-        let key = format!("manifests/raw/v1/{filename}");
         let compressed = bounded_file(&path)?;
-        let Some(receipt) = read_receipt(journal, &key)? else {
+        let Some(receipt) = read_receipt(journal, key)? else {
             return Ok(None);
         };
         ensure!(
             receipt.bytes == compressed.len() as u64 && receipt.sha256 == sha256(&compressed),
             "raw manifest differs from upload receipt"
         );
-        let mut decoder = zstd::stream::read::Decoder::new(compressed.as_slice())?;
-        decoder.window_log_max(25)?;
-        let mut plain = Vec::new();
-        decoder
-            .take(MAX_MANIFEST_BYTES + 1)
-            .read_to_end(&mut plain)?;
+        let manifest = raw::decode_manifest(compressed.as_slice())?;
         ensure!(
-            plain.len() as u64 <= MAX_MANIFEST_BYTES,
-            "raw manifest exceeds size limit"
-        );
-        let manifest: RawManifest = serde_json::from_slice(&plain)?;
-        ensure!(
-            manifest.schema_version == 1
-                && manifest.first_sequence == begin
-                && manifest.last_sequence == last
-                && begin > previous_last
-                && begin
-                    .checked_add(i64::try_from(manifest.captures.len())? - 1)
-                    .is_some_and(|minimum| minimum <= last),
+            manifest.key(&receipt.sha256) == key && range.first > previous_last,
             "raw manifest capture range conflicts with daily coverage"
         );
-        previous_last = last;
+        previous_last = range.last;
         let in_day = manifest
             .captures
             .iter()
@@ -1032,27 +1021,28 @@ fn archived_raw_footprint(
                 receipt.bytes == file.bytes && receipt.sha256 == file.sha256,
                 "raw pack differs from upload receipt"
             );
-            let (prefix, pack) = file
-                .path
-                .split_once("/v1/feed=")
-                .context("invalid daily raw pack path")?;
-            let (feed, _) = pack
-                .split_once(&path_segment)
-                .context("raw pack does not name its feed/date")?;
-            if prefix == "raw" {
+            let per_feed = if file.path.starts_with("raw/") {
                 footprint.raw_pack_bytes += file.bytes;
-                *footprint
-                    .raw_pack_bytes_by_feed
-                    .entry(feed.to_owned())
-                    .or_default() += file.bytes;
-            } else if prefix == "quarantine" {
+                &mut footprint.raw_pack_bytes_by_feed
+            } else if file.path.starts_with("quarantine/") {
                 footprint.quarantine_pack_bytes += file.bytes;
-                *footprint
-                    .quarantine_pack_bytes_by_feed
-                    .entry(feed.to_owned())
-                    .or_default() += file.bytes;
+                &mut footprint.quarantine_pack_bytes_by_feed
             } else {
                 anyhow::bail!("invalid daily raw pack path");
+            };
+            if manifest.schema_version == 1 {
+                let (_, pack) = file
+                    .path
+                    .split_once("/v1/feed=")
+                    .context("invalid daily raw pack path")?;
+                let (feed, _) = pack
+                    .split_once(&path_segment)
+                    .context("raw pack does not name its feed/date")?;
+                *per_feed.entry(feed.to_owned()).or_default() += file.bytes;
+            } else {
+                for block in &file.blocks {
+                    *per_feed.entry(block.feed_id.clone()).or_default() += block.bytes;
+                }
             }
         }
     }

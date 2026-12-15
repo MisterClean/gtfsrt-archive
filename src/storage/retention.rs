@@ -415,9 +415,9 @@ fn collect_raw_evidence(
     outbox: &Path,
     input: &mut BTreeMap<String, PlanInput>,
 ) -> Result<()> {
-    let dirs = raw::list_files(&outbox.join("manifests/raw/v1"))?;
+    let dirs = raw::list_files(&outbox.join("manifests/raw"))?;
     let verified_count: i64 = db.0.query_row(
-        "SELECT COUNT(*) FROM state WHERE key GLOB 'uploaded:manifests/raw/v1/*'",
+        "SELECT COUNT(*) FROM state WHERE key GLOB 'uploaded:manifests/raw/v[12]/*'",
         [],
         |row| row.get(0),
     )?;
@@ -510,13 +510,13 @@ fn accumulate_captures(
     pack: &mut PackEvidence,
     manifest: &raw::RawManifest,
     day: NaiveDate,
-    feed: &str,
+    feed: Option<&str>,
     valid: bool,
 ) -> Result<()> {
     let mut found = false;
     let width = i64::try_from(manifest.captures.len())?;
     for (index, capture) in manifest.captures.iter().enumerate() {
-        if capture.feed_id != feed
+        if feed.is_some_and(|id| capture.feed_id != id)
             || capture.is_valid() != valid
             || capture.payload_sha256.is_none()
         {

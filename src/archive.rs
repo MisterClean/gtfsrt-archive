@@ -20,7 +20,10 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{journal::Journal, model::SCHEMA_VERSION};
+use crate::{
+    journal::Journal,
+    model::{Capture, SCHEMA_VERSION},
+};
 
 use encode::{INPUT_BATCH_BYTES, INPUT_BATCH_ROWS, Input, Layout};
 use schema::{ColumnEncoding, Shard, Table, Tables};
@@ -36,7 +39,7 @@ pub use verify::{
 pub(crate) use verify::{sample_capture, visit_parsed_snapshots};
 
 const COMPRESSION_LEVEL: i32 = 3;
-const PAGE_ROWS: usize = 512;
+pub(crate) const PAGE_ROWS: usize = 512;
 const LEGACY_FORMAT_ID: &[u8] = b"gtfsrt-archive/parquet/v1/sorted-distinct-stops-zstd3-plain";
 const REPLAY_FORMAT_ID: &[u8] = b"gtfsrt-archive/parquet/v1/replay-only-zstd3-plain";
 
@@ -47,6 +50,16 @@ pub(crate) struct DiskReserve {
 }
 
 impl DiskReserve {
+    /// A disposable verifier may use at most 15% of the space free when it started.
+    /// The live collector's volume policy remains independent of this scratch budget.
+    pub(crate) fn for_verification(path: &Path) -> Result<Self> {
+        let mut reserve = Self::for_path(path)?;
+        let free = (reserve.available)()?;
+        reserve.minimum = (free - free / 100 * 15).max(1024 * 1024 * 1024);
+        reserve.check(0)?;
+        Ok(reserve)
+    }
+
     pub(crate) fn for_path(path: &Path) -> Result<Self> {
         let stats = fs2::statvfs(path).context("read compaction volume capacity")?;
         let path = path.to_owned();
@@ -57,7 +70,7 @@ impl DiskReserve {
         })
     }
 
-    fn check(&self, pending_bytes: u64) -> io::Result<()> {
+    pub(crate) fn check(&self, pending_bytes: u64) -> io::Result<()> {
         let free = (self.available)()?;
         // Account for a partly used filesystem block and file metadata.
         let needed = self
@@ -108,7 +121,7 @@ impl Write for StageFile {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveFile {
     pub table: String,
     pub path: String,
@@ -117,7 +130,7 @@ pub struct ArchiveFile {
     pub rows: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveManifest {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "ArchiveLayout::is_legacy_full")]
@@ -260,12 +273,81 @@ fn compact_partitions(
     reserve: &Arc<DiskReserve>,
     layout: ArchiveLayout,
 ) -> Result<Vec<PathBuf>> {
+    let mut manifests = Vec::new();
+    for mut manifest in plan_partitions(journal, date, layout)? {
+        let manifest_path = outbox.join(manifest_path(&manifest));
+        if manifest_path.exists() {
+            verify::validate_local_or_uploaded(journal, &manifest_path, &manifest)?;
+        } else {
+            write_generation(journal, &mut manifest, stage, reserve)?;
+            let staged_manifest = stage.join("manifest.json");
+            let mut bytes = serde_json::to_vec_pretty(&manifest)?;
+            bytes.push(b'\n');
+            let mut file = StageFile::create(&staged_manifest, Some(reserve))?;
+            file.write_all(&bytes)?;
+            file.file.sync_all()?;
+            let hash = crate::model::sha256(&bytes);
+            // Hard links reuse the data blocks. Budget a block for each potential
+            // directory level and link before exposing any of this generation.
+            let publication_blocks = (manifest.files.len() as u64 + 1).saturating_mul(8);
+            reserve.check(publication_blocks.saturating_mul(reserve.allocation_block))?;
+            for file in &manifest.files {
+                install_immutable(
+                    &stage.join(&file.path),
+                    &outbox.join(&file.path),
+                    &file.sha256,
+                )?;
+            }
+            install_immutable(&staged_manifest, &manifest_path, &hash)?;
+            fs::remove_file(staged_manifest)?;
+        }
+        manifests.push(manifest_path);
+    }
+    Ok(manifests)
+}
+
+/// Ordered input shared by live compaction and the isolated raw verifier.
+pub(crate) trait CaptureSource {
+    fn high_water(&self) -> Result<i64>;
+    fn page(
+        &self,
+        start: i64,
+        end: i64,
+        agency: Option<&str>,
+        after: i64,
+    ) -> Result<Vec<(i64, Capture)>>;
+    fn body(&self, sequence: i64, hash: &str) -> Result<Vec<u8>>;
+}
+
+impl CaptureSource for Journal {
+    fn high_water(&self) -> Result<i64> {
+        self.latest_sequence()
+    }
+    fn page(
+        &self,
+        start: i64,
+        end: i64,
+        agency: Option<&str>,
+        after: i64,
+    ) -> Result<Vec<(i64, Capture)>> {
+        self.captures_in_range_after(start, end, agency, after, PAGE_ROWS)
+    }
+    fn body(&self, _sequence: i64, hash: &str) -> Result<Vec<u8>> {
+        self.read_payload_for_export(hash)
+    }
+}
+
+pub(crate) fn plan_partitions(
+    source: &impl CaptureSource,
+    date: NaiveDate,
+    layout: ArchiveLayout,
+) -> Result<Vec<ArchiveManifest>> {
     let (start, end) = day_bounds(date)?;
-    let high_water = journal.latest_sequence()?;
+    let high_water = source.high_water()?;
     let mut after = 0;
     let mut partitions = BTreeMap::new();
     loop {
-        let page = journal.captures_in_range_after(start, end, None, after, PAGE_ROWS)?;
+        let page = source.page(start, end, None, after)?;
         if page.is_empty() {
             break;
         }
@@ -296,7 +378,7 @@ fn compact_partitions(
 
     let mut manifests = Vec::new();
     for (agency, partition) in partitions {
-        let mut manifest = ArchiveManifest {
+        let manifest = ArchiveManifest {
             schema_version: SCHEMA_VERSION,
             layout,
             agency,
@@ -308,48 +390,32 @@ fn compact_partitions(
             valid_capture_count: partition.valid_captures,
             files: Vec::new(),
         };
-        let manifest_path = outbox.join(manifest_path(&manifest));
-        if manifest_path.exists() {
-            verify::validate_local_or_uploaded(journal, &manifest_path, &manifest)?;
-        } else {
-            let paths = table_paths(stage, &manifest);
-            let mut tables = Tables::open(
-                &paths,
-                COMPRESSION_LEVEL,
-                ColumnEncoding::Plain,
-                Some(reserve),
-            )?;
-            write_partition(journal, &manifest, start, end, &mut tables)?;
-            manifest.files = collect_files(stage, tables.finish()?)?;
-            verify::validate_files(stage, &manifest)?;
-            let staged_manifest = stage.join("manifest.json");
-            let mut bytes = serde_json::to_vec_pretty(&manifest)?;
-            bytes.push(b'\n');
-            let mut file = StageFile::create(&staged_manifest, Some(reserve))?;
-            file.write_all(&bytes)?;
-            file.file.sync_all()?;
-            let hash = crate::model::sha256(&bytes);
-            // Hard links reuse the data blocks. Budget a block for each potential
-            // directory level and link before exposing any of this generation.
-            let publication_blocks = (manifest.files.len() as u64 + 1).saturating_mul(8);
-            reserve.check(publication_blocks.saturating_mul(reserve.allocation_block))?;
-            for file in &manifest.files {
-                install_immutable(
-                    &stage.join(&file.path),
-                    &outbox.join(&file.path),
-                    &file.sha256,
-                )?;
-            }
-            install_immutable(&staged_manifest, &manifest_path, &hash)?;
-            fs::remove_file(staged_manifest)?;
-        }
-        manifests.push(manifest_path);
+        manifests.push(manifest);
     }
     Ok(manifests)
 }
 
+pub(crate) fn write_generation(
+    source: &impl CaptureSource,
+    manifest: &mut ArchiveManifest,
+    stage: &Path,
+    reserve: &Arc<DiskReserve>,
+) -> Result<()> {
+    let (start, end) = day_bounds(manifest.date)?;
+    let paths = table_paths(stage, manifest);
+    let mut tables = Tables::open(
+        &paths,
+        COMPRESSION_LEVEL,
+        ColumnEncoding::Plain,
+        Some(reserve),
+    )?;
+    write_partition(source, manifest, start, end, &mut tables)?;
+    manifest.files = collect_files(stage, tables.finish()?)?;
+    verify::validate_files(stage, manifest)
+}
+
 fn write_partition(
-    journal: &Journal,
+    source: &impl CaptureSource,
     manifest: &ArchiveManifest,
     start: i64,
     end: i64,
@@ -366,13 +432,7 @@ fn write_partition(
         }
     };
     while after < manifest.last_sequence {
-        let page = journal.captures_in_range_after(
-            start,
-            end,
-            Some(&manifest.agency),
-            after,
-            PAGE_ROWS,
-        )?;
+        let page = source.page(start, end, Some(&manifest.agency), after)?;
         ensure!(
             !page.is_empty(),
             "journal partition changed during compaction"
@@ -388,8 +448,8 @@ fn write_partition(
                     .as_deref()
                     .context("valid capture has no hash")?;
                 Some(
-                    journal
-                        .read_payload_for_export(hash)
+                    source
+                        .body(sequence, hash)
                         .with_context(|| format!("read valid capture {}", capture.attempt_id))?,
                 )
             } else {
@@ -422,7 +482,7 @@ fn valid_agency(agency: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn manifest_path(manifest: &ArchiveManifest) -> String {
+pub(crate) fn manifest_path(manifest: &ArchiveManifest) -> String {
     format!(
         "manifests/parquet/v{}/agency={}/date={}/{}.json",
         manifest.schema_version, manifest.agency, manifest.date, manifest.generation
