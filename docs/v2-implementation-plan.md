@@ -1,6 +1,6 @@
 # Archive v2 implementation and migration plan
 
-**Status, 2026-12-14.** The [read-only verifier](runbooks.md#verify-a-full-day-from-b2-raw-packs) passed against the existing private v1 archive. The branch also implements an [opt-in bundle writer](runbooks.md#switch-the-raw-writer-to-cross-feed-bundles) and mixed-format replay. Bundle testing uses synthetic local fixtures. Production still runs v1. The initial installation remains on hold for uninterrupted sampling. The independent nightly publisher and smaller collector journal remain future work.
+**Status, 2026-12-14.** The [read-only verifier](runbooks.md#verify-a-full-day-from-b2-raw-packs) passed against the existing private v1 archive. The branch also implements an [opt-in bundle writer](runbooks.md#switch-the-raw-writer-to-cross-feed-bundles) and mixed-format replay. Bundle testing uses synthetic local fixtures. The initial deployment allows a brief interruption. Reconcile the affected slots separately from the format switch. The independent nightly publisher and smaller collector journal remain future work.
 
 [Rollout gates](#implementation-sequence-and-rollout-gates) · [Migration runbook](#migration-runbook) · [Rollback](#rollback-and-disaster-recovery) · [Verification](#verification-and-decision-criteria)
 

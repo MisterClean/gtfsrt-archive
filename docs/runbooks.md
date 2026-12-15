@@ -111,7 +111,7 @@ coverage and resolve historical schedule candidates as described in
 
 ## Switch the raw writer to cross-feed bundles
 
-**Production gate is closed for the initial install.** The current service
+**Allow for a brief interruption during the initial installation.** The current service
 auto-deploys from `main` with a single collector on a persistent volume.
 [Railway documents brief downtime when redeploying with a volume](https://docs.railway.com/deployments/healthchecks).
 A successful health check cannot prove that each scheduled poll ran. Keep
@@ -148,7 +148,10 @@ several objects.
    v2. Record the last scheduled time per feed, pending requests, attempt counts,
    recovery ranges and raw upload watermark. Confirm the closed v1 day passes
    [full replay verification](#verify-a-full-day-from-b2-raw-packs).
-2. From the existing service run the following only when approved for cutover.
+2. For a supervised deployment, set `ARCHIVE_RAW_BUNDLES=1` to request the
+   switch after a recent verified raw and replay restore audit, a disk reserve
+   check and offline recovery. Removing the setting cannot reverse a committed
+   switch. For manual activation, run the following on the existing service.
    The request writes a journal flag. It launches no worker or collector. Repeat
    invocations keep the same request.
 

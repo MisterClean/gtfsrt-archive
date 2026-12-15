@@ -642,6 +642,11 @@ async fn worker(
                         Ok(None) => {},
                         Err(error) => tracing::error!(error=%format!("{error:#}"), "remote restore audit failed; retention remains disabled"),
                     }
+                    if std::env::var("ARCHIVE_RAW_BUNDLES").as_deref() == Ok("1")
+                        && let Err(error) = request_verified_switch(&data)
+                    {
+                        tracing::warn!(%error, "raw bundle activation deferred, polling continues");
+                    }
                     if background.is_empty() {
                         match storage::publish_compatibility(&data, &config, Arc::clone(store)).await {
                             Ok(count) if count > 0 => tracing::info!(count, "compatible archive published and verified"),
@@ -721,6 +726,38 @@ async fn refresh_worker_schedules(
         failed_versions = summary.failed_versions,
         "compatible schedule refresh finished"
     );
+    Ok(())
+}
+
+// A deployment can queue the same request as the operator command. Only
+// the maintenance writer changes the format, on its next eligible page.
+fn request_verified_switch(data: &Path) -> Result<()> {
+    let journal = Journal::open_readonly(data)?;
+    if raw::bundles_requested(&journal)? || raw::bundle_boundary(&journal)?.is_some() {
+        return Ok(());
+    }
+    let audit: storage::RestoreAudit = serde_json::from_str(
+        &journal
+            .get_state(storage::RESTORE_AUDIT_STATE)?
+            .context("missing restore audit")?,
+    )?;
+    let age = Utc::now().signed_duration_since(audit.completed_at);
+    anyhow::ensure!(
+        age >= chrono::Duration::zero()
+            && age <= chrono::Duration::hours(36)
+            && matches!(audit.parquet, storage::ParquetRestore::Verified { .. })
+            && audit
+                .raw_samples
+                .iter()
+                .any(|s| s.valid_capture && s.protobuf_valid),
+        "waiting for recent verified raw and replay restore samples"
+    );
+    anyhow::ensure!(
+        maintenance_has_space(data)? && !journal.offline_recovery_pending(0, i64::MAX)?,
+        "disk reserve or offline recovery prevents activation"
+    );
+    raw::request_bundles(data)?;
+    tracing::info!(audit_date=%audit.date, "verified raw bundle request recorded");
     Ok(())
 }
 
