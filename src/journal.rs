@@ -23,7 +23,10 @@ mod crash_tests;
 const JOURNAL_SCHEMA_VERSION: i64 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 const WAL_LOCK_POLL: Duration = Duration::from_millis(50);
-const MAX_GC_BATCH: usize = 128;
+const MAX_GC_BATCH: usize = 16;
+const EVICTION_BATCH: i64 = 64;
+const CLEANUP_PAUSE: Duration = Duration::from_millis(5);
+const ACTIVE_EVICTION: &str = "cache.active_eviction";
 const MAX_GC_QUEUE: i64 = 100_000;
 const MINUTE_MS: i64 = 60_000;
 const HEALTH_GROUPS: &str = "
@@ -38,7 +41,7 @@ const HEALTH_COUNTS: &str = "
     CASE WHEN json_extract(record, '$.validation_status') = 'valid'
           AND json_extract(record, '$.entity_count') = 0 THEN 1 ELSE 0 END AS empty,
     COALESCE(json_extract(record, '$.payload_length'), 0) AS payload_bytes";
-// During a partial restore, the rollup still owns the original sequences.
+// During a partial eviction or restore, the rollup owns the original sequences.
 // Drive this lookup from the small marker table. Normally every probe of
 // captures_agency_scheduled is empty. Late arrivals have higher sequences.
 pub(crate) const RESTORING_SEQUENCES: &str = "
@@ -331,7 +334,9 @@ impl Journal {
     pub(crate) fn reserve_attempt(&self, capture: &Capture) -> Result<()> {
         // Queue behind partition eviction before SQLite's busy timer starts.
         // The collector checks the slot deadline again after reservation.
-        let _lock = self.shared_cache_lock()?;
+        let started = Instant::now();
+        let lock = self.shared_cache_lock()?;
+        let waited = started.elapsed();
         let record = serde_json::to_string(capture)?;
         self.db
             .execute(
@@ -339,6 +344,15 @@ impl Journal {
                 params![capture.feed_id, capture.attempt_id, record],
             )
             .context("reserve capture attempt")?;
+        drop(lock);
+        if started.elapsed() >= Duration::from_millis(250) {
+            tracing::warn!(
+                feed = %capture.feed_id,
+                lock_wait_ms = waited.as_millis() as u64,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "slow capture reservation"
+            );
+        }
         Ok(())
     }
 
@@ -800,6 +814,9 @@ impl Journal {
                      SELECT 1 FROM captures AS c
                      WHERE c.agency_id = marker.agency
                        AND c.scheduled_at >= marker.start_at AND c.scheduled_at < marker.end_at
+                       AND (c.sequence > marker.last_sequence OR NOT EXISTS (
+                           SELECT 1 FROM state WHERE key = ?1 AND value = marker.record
+                       ))
                  ) OR EXISTS (
                      SELECT 1 FROM captures AS c
                      WHERE c.scheduled_at >= marker.start_at AND c.scheduled_at < marker.end_at
@@ -814,7 +831,7 @@ impl Journal {
              SELECT record FROM evicted_partitions
              WHERE date IN (SELECT date FROM dirty_dates) ORDER BY date, agency",
         )?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let rows = statement.query_map([ACTIVE_EVICTION], |row| row.get::<_, String>(0))?;
         rows.map(|row| decode_partition(&row?)).collect()
     }
 
@@ -835,17 +852,56 @@ impl Journal {
             "invalid eviction generation"
         );
         let date = partition.date.to_string();
+        if let Some(existing) = partition_marker(&self.db, &date, &partition.agency)? {
+            if existing != *partition {
+                return Ok(false);
+            }
+            if !self.eviction_in_progress(partition)? {
+                // Original sequences without a deletion checkpoint belong to a restore.
+                let (originals, _) = partition_coverage(
+                    &self.db,
+                    &partition.agency,
+                    start,
+                    end,
+                    partition.last_sequence,
+                )?;
+                return Ok(originals == 0);
+            }
+        } else if !self.begin_eviction(partition)? {
+            return Ok(false);
+        }
+
+        // Give pending reservations and payload publications a turn between writes.
+        loop {
+            std::thread::sleep(CLEANUP_PAUSE);
+            if self.delete_eviction_batch(partition)? {
+                return Ok(true);
+            }
+        }
+    }
+
+    pub(crate) fn eviction_in_progress(&self, partition: &EvictedPartition) -> Result<bool> {
+        Ok(self.get_state(ACTIVE_EVICTION)?.as_deref() == Some(&serde_json::to_string(partition)?))
+    }
+
+    fn begin_eviction(&mut self, partition: &EvictedPartition) -> Result<bool> {
+        let (start, end) = partition_bounds(partition.date)?;
+        let date = partition.date.to_string();
         let count =
             i64::try_from(partition.capture_count).context("invalid eviction capture count")?;
+        // Captures are append-only under the maintenance lock. Stage the expensive
+        // JSON scans in TEMP, then reject any late arrivals under the writer lock.
+        stage_eviction(&self.db, &partition.agency, start, end)?;
         let _lock = self.exclusive_cache_lock()?;
         let transaction = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (actual_count, actual_last) =
             partition_coverage(&transaction, &partition.agency, start, end, i64::MAX)?;
-        if let Some(existing) = partition_marker(&transaction, &date, &partition.agency)? {
-            return Ok(existing == *partition && actual_count == 0);
-        }
+        ensure!(
+            read_state(&transaction, ACTIVE_EVICTION)?.is_none(),
+            "unfinished local partition eviction"
+        );
         if actual_count != count || actual_last != Some(partition.last_sequence) {
             return Ok(false);
         }
@@ -856,11 +912,8 @@ impl Journal {
         }
 
         transaction.execute(
-            "INSERT OR IGNORE INTO payload_gc(hash)
-             SELECT DISTINCT json_extract(record, '$.payload_sha256') FROM captures
-             WHERE agency_id = ?1 AND scheduled_at >= ?2 AND scheduled_at < ?3
-               AND json_extract(record, '$.payload_sha256') IS NOT NULL",
-            params![partition.agency, start, end],
+            "INSERT OR IGNORE INTO payload_gc(hash) SELECT hash FROM temp.eviction_hashes",
+            [],
         )?;
         // Roll back the queued hashes and defer eviction if GC still has work.
         let queued: i64 =
@@ -868,24 +921,62 @@ impl Journal {
         if queued > MAX_GC_QUEUE {
             return Ok(false);
         }
+        let record = serde_json::to_string(partition)?;
         transaction.execute(
             "INSERT INTO evicted_partitions(date, agency, start_at, end_at, last_sequence, capture_count, record)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![date, partition.agency, start, end, partition.last_sequence, count, serde_json::to_string(partition)?],
+            params![date, partition.agency, start, end, partition.last_sequence, count, record],
         )?;
-        write_health_rollups(&transaction, &date, &partition.agency, start, end)?;
-        let deleted = transaction.execute(
-            "DELETE FROM captures WHERE agency_id = ?1 AND scheduled_at >= ?2 AND scheduled_at < ?3",
-            params![partition.agency, start, end],
+        transaction.execute(
+            "INSERT INTO evicted_health (date, agency, minute_at, outcome, gap, attempts, starts,
+                                         on_time, late, empty, payload_bytes)
+             SELECT ?1, ?2, minute_at, outcome, gap, attempts, starts, on_time, late, empty, payload_bytes
+             FROM temp.eviction_health",
+            params![date, partition.agency],
         )?;
-        ensure!(
-            deleted as u64 == partition.capture_count,
-            "eviction coverage changed"
-        );
+        write_state(&transaction, ACTIVE_EVICTION, &record)?;
         transaction
             .commit()
-            .context("commit local partition eviction")?;
+            .context("commit local eviction coverage")?;
         Ok(true)
+    }
+
+    fn delete_eviction_batch(&mut self, partition: &EvictedPartition) -> Result<bool> {
+        let (start, end) = partition_bounds(partition.date)?;
+        let _lock = self.exclusive_cache_lock()?;
+        let transaction = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            read_state(&transaction, ACTIVE_EVICTION)?.as_deref()
+                == Some(&serde_json::to_string(partition)?)
+                && partition_marker(&transaction, &partition.date.to_string(), &partition.agency)?
+                    .as_ref()
+                    == Some(partition),
+            "eviction checkpoint changed"
+        );
+        let deleted = transaction.execute(
+            "DELETE FROM captures WHERE sequence IN (
+                SELECT sequence FROM captures
+                WHERE agency_id = ?1 AND scheduled_at >= ?2 AND scheduled_at < ?3
+                  AND sequence <= ?4 ORDER BY scheduled_at, sequence LIMIT ?5
+             )",
+            params![
+                partition.agency,
+                start,
+                end,
+                partition.last_sequence,
+                EVICTION_BATCH
+            ],
+        )?;
+        let done = deleted < EVICTION_BATCH as usize;
+        if done {
+            transaction.execute("DELETE FROM state WHERE key = ?1", [ACTIVE_EVICTION])?;
+        }
+        transaction
+            .commit()
+            .context("commit local eviction batch")?;
+        Ok(done)
     }
 
     /// Rehydrate an original sequence while retaining the eviction marker. Failed
@@ -952,6 +1043,12 @@ impl Journal {
             None
         };
         let transaction = self.db.transaction()?;
+        // A restore supersedes an interrupted deletion, even if this sequence
+        // was still present. Subsequent retries must retain restored rows.
+        transaction.execute(
+            "DELETE FROM state WHERE key = ?1 AND value = ?2",
+            params![ACTIVE_EVICTION, serde_json::to_string(partition)?],
+        )?;
         if existing.is_none() {
             transaction.execute(
                 "INSERT INTO captures(sequence, attempt_id, agency_id, feed_id, scheduled_at, record)
@@ -1032,6 +1129,9 @@ impl Journal {
                 break;
             }
             remaining -= examined;
+            if remaining > 0 {
+                std::thread::sleep(CLEANUP_PAUSE);
+            }
         }
         Ok(removed)
     }
@@ -1042,6 +1142,10 @@ impl Journal {
         let transaction = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Still-present rows would cause GC to discard their queued hashes.
+        if read_state(&transaction, ACTIVE_EVICTION)?.is_some() {
+            return Ok((0, 0));
+        }
         let hashes = {
             // Read the small pin set once per locked batch, not once per hash.
             // Missing snapshots must not turn NOT IN into a NULL result.
@@ -1233,31 +1337,32 @@ fn read_sequence(db: &Connection, key: &str) -> Result<i64> {
     Ok(sequence)
 }
 
-fn write_health_rollups(
-    db: &Connection,
-    date: &str,
-    agency: &str,
-    start: i64,
-    end: i64,
-) -> Result<()> {
+fn stage_eviction(db: &Connection, agency: &str, start: i64, end: i64) -> Result<()> {
+    db.execute_batch(
+        "DROP TABLE IF EXISTS temp.eviction_hashes;
+         DROP TABLE IF EXISTS temp.eviction_health;",
+    )?;
     db.execute(
-        "DELETE FROM evicted_health WHERE date = ?1 AND agency = ?2",
-        params![date, agency],
+        "CREATE TEMP TABLE eviction_hashes AS
+         SELECT DISTINCT json_extract(record, '$.payload_sha256') AS hash FROM captures
+         WHERE agency_id = ?1 AND scheduled_at >= ?2 AND scheduled_at < ?3
+           AND json_extract(record, '$.payload_sha256') IS NOT NULL LIMIT ?4",
+        params![agency, start, end, MAX_GC_QUEUE + 1],
     )?;
     db.execute(
         &format!(
-            "INSERT INTO evicted_health (date, agency, minute_at, outcome, gap, attempts, starts,
-                                         on_time, late, empty, payload_bytes)
-             SELECT ?1, ?2, minute_at, outcome, gap, SUM(attempts), SUM(starts),
-                    SUM(on_time), SUM(late), SUM(empty), SUM(payload_bytes)
+            "CREATE TEMP TABLE eviction_health AS
+             SELECT minute_at, outcome, gap, SUM(attempts) AS attempts, SUM(starts) AS starts,
+                    SUM(on_time) AS on_time, SUM(late) AS late, SUM(empty) AS empty,
+                    SUM(payload_bytes) AS payload_bytes
              FROM (
                  SELECT scheduled_at - ((scheduled_at % {MINUTE_MS} + {MINUTE_MS}) % {MINUTE_MS}) AS minute_at,
                         {HEALTH_GROUPS}, {HEALTH_COUNTS}
-                 FROM captures WHERE agency_id = ?2 AND scheduled_at >= ?3 AND scheduled_at < ?4
+                 FROM captures WHERE agency_id = ?1 AND scheduled_at >= ?2 AND scheduled_at < ?3
              )
              GROUP BY minute_at, outcome, gap"
         ),
-        params![date, agency, start, end],
+        params![agency, start, end],
     )?;
     Ok(())
 }
@@ -1804,6 +1909,76 @@ mod tests {
         journal.commit(&capture(1_000, None), None)?;
         assert_eq!(journal.latest_sequence()?, 8);
         assert_eq!(journal.last_scheduled(&first.feed_id)?, Some(31_000));
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_eviction_yields_to_polling_and_preserves_late_rows() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut cleaner = Journal::open(data.path())?;
+        let mut collector = Journal::open(data.path())?;
+        let count = EVICTION_BATCH + 1;
+        let marker = test_partition(count, count as u64);
+        for i in 1..count {
+            collector.commit(&capture(i * 1_000, None), None)?;
+        }
+        let body = b"retained until deletion completes";
+        collector.commit(&capture(count * 1_000, Some(body)), Some(body))?;
+        set_raw_cursors(&collector, count)?;
+        let health = serde_json::to_value(collector.capture_health(0)?)?;
+        assert!(cleaner.begin_eviction(&marker)?);
+        assert!(!cleaner.delete_eviction_batch(&marker)?);
+        assert_eq!(cleaner.collect_payload_garbage(10)?, 0);
+        assert_eq!(collector.read_payload(&sha256(body))?, body);
+        assert_eq!(collector.captures_after(0, 100)?.len(), 1);
+        assert_eq!(serde_json::to_value(collector.capture_health(0)?)?, health);
+        assert!(
+            collector
+                .evicted_partitions_needing_restore(None)?
+                .is_empty()
+        );
+
+        let late = capture(500, None);
+        collector.reserve_attempt(&late)?;
+        collector.commit(&late, None)?;
+        drop(cleaner);
+        let mut reopened = Journal::open(data.path())?;
+        assert!(reopened.eviction_in_progress(&marker)?);
+        assert_eq!(
+            reopened
+                .evicted_partitions_needing_restore(None)?
+                .as_slice(),
+            std::slice::from_ref(&marker)
+        );
+        assert!(reopened.evict_partition(&marker)?);
+        assert!(!reopened.eviction_in_progress(&marker)?);
+        assert_eq!(reopened.collect_payload_garbage(10)?, 1);
+        let rows = reopened.captures_after(0, 100)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.attempt_id, late.attempt_id);
+        assert_eq!(
+            collector.capture_health(0)?.attempts,
+            marker.capture_count + 1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_cancels_interrupted_deletion() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut journal = Journal::open(data.path())?;
+        let body = b"original payload";
+        let row = capture(1_000, Some(body));
+        journal.commit(&row, Some(body))?;
+        set_raw_cursors(&journal, 1)?;
+        let marker = test_partition(1, 1);
+        assert!(journal.begin_eviction(&marker)?);
+        journal.rehydrate_capture(&marker, 1, &row, Some(body))?;
+        assert!(!journal.eviction_in_progress(&marker)?);
+        assert!(journal.delete_eviction_batch(&marker).is_err());
+        assert!(!journal.evict_partition(&marker)?);
+        journal.finish_rehydrating(&marker)?;
+        assert_eq!(journal.captures_after(0, 1)?.len(), 1);
         Ok(())
     }
 

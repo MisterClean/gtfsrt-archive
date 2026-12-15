@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -8,7 +9,7 @@ use serde::Deserialize;
 
 use crate::static_gtfs::{lookup::table, open_gtfs_zip, parse_date};
 
-use super::refs::{Observation, Observed, Reference, StopLookup};
+use super::refs::{Observed, Reference, StopLookup};
 
 pub(super) struct IndexedVersion {
     pub id: i64,
@@ -29,7 +30,13 @@ pub(super) struct Index {
     db: Connection,
 }
 
+// Combine repeated observations from adjacent snapshots before the disk merge.
+// Sorted flushes also keep writes local when the index outgrows SQLite's cache.
+const MAX_BATCH_BYTES: usize = 24 * 1024 * 1024;
+
 pub(super) struct References<'a> {
+    pending: BTreeMap<String, Observed>,
+    bytes: usize,
     tx: Transaction<'a>,
 }
 
@@ -82,6 +89,8 @@ impl Index {
 
     pub fn references(&mut self) -> Result<References<'_>> {
         Ok(References {
+            pending: BTreeMap::new(),
+            bytes: 0,
             tx: self.db.transaction()?,
         })
     }
@@ -189,7 +198,7 @@ impl Index {
         )?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
-            let reference = serde_json::from_str::<Reference>(&row.get::<_, String>(0)?)?;
+            let reference = Reference::from_key(row.get_ref(0)?.as_str()?)?;
             let observed = Observed {
                 occurrences: u64::try_from(row.get::<_, i64>(1)?)?,
                 first_at: row.get(2)?,
@@ -303,10 +312,33 @@ impl Index {
 }
 
 impl References<'_> {
-    pub fn insert(&self, reference: Reference, observed: &Observation<'_>) -> Result<()> {
+    pub fn insert(&mut self, reference: Reference, observed: &Observed) -> Result<()> {
+        let key = reference.key()?;
+        if let Some(previous) = self.pending.get_mut(&key) {
+            previous.merge(observed);
+            return Ok(());
+        }
+        self.bytes +=
+            key.len() + observed.first_attempt_id.len() + observed.last_attempt_id.len() + 256;
+        self.pending.insert(key, observed.clone());
+        if self.bytes >= MAX_BATCH_BYTES {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        for (key, observed) in std::mem::take(&mut self.pending) {
+            self.merge(&key, &observed)?;
+        }
+        self.bytes = 0;
+        Ok(())
+    }
+
+    fn merge(&self, key: &str, observed: &Observed) -> Result<()> {
         let mut insert = self.tx.prepare_cached(
-            "INSERT INTO refs VALUES(?1, 1, ?2, ?2, ?3, ?3, ?4, ?4)
-             ON CONFLICT(reference) DO UPDATE SET occurrences = occurrences + 1,
+            "INSERT INTO refs VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(reference) DO UPDATE SET occurrences = occurrences + excluded.occurrences,
                 first_attempt = CASE WHEN (excluded.first_at, excluded.first_sequence) < (first_at, first_sequence) THEN excluded.first_attempt ELSE first_attempt END,
                 last_attempt = CASE WHEN (excluded.last_at, excluded.last_sequence) >= (last_at, last_sequence) THEN excluded.last_attempt ELSE last_attempt END,
                 first_sequence = CASE WHEN (excluded.first_at, excluded.first_sequence) < (first_at, first_sequence) THEN excluded.first_sequence ELSE first_sequence END,
@@ -315,14 +347,24 @@ impl References<'_> {
                 last_at = MAX(last_at, excluded.last_at)
              RETURNING occurrences",
         )?;
-        let key = serde_json::to_string(&reference)?;
+        let added = i64::try_from(observed.occurrences)?;
         let occurrences: i64 = insert.query_row(
-            params![key, observed.at, observed.sequence, observed.attempt_id],
+            params![
+                key,
+                added,
+                observed.first_at,
+                observed.last_at,
+                observed.first_sequence,
+                observed.last_sequence,
+                observed.first_attempt_id,
+                observed.last_attempt_id
+            ],
             |row| row.get(0),
         )?;
-        if occurrences > 1 {
+        if occurrences > added {
             return Ok(());
         }
+        let reference = Reference::from_key(key)?;
         let Some((trip, date)) = reference
             .trip_id
             .as_deref()
@@ -373,7 +415,8 @@ impl References<'_> {
         Ok(())
     }
 
-    pub fn commit(self) -> Result<()> {
+    pub fn commit(mut self) -> Result<()> {
+        self.flush()?;
         self.tx
             .commit()
             .context("finish indexing realtime references")

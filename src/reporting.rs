@@ -529,7 +529,7 @@ pub async fn write_daily_report(
             let static_report = match static_gtfs::report_static_linkage(&data, &prepared) {
                 Ok(report) => Some(report),
                 Err(error) => {
-                    tracing::warn!(%error, %agency, %date, "static linkage unavailable for daily report");
+                    tracing::warn!(error = %format!("{error:#}"), %agency, %date, "static linkage unavailable for daily report");
                     None
                 }
             };
