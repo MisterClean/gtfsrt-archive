@@ -246,7 +246,7 @@ fn latest_sources(data: &Path) -> Result<BTreeMap<(String, NaiveDate), Source>> 
     Ok(result)
 }
 
-fn config_signature(config: &Config, agency_id: Option<&str>) -> Result<String> {
+pub(super) fn config_signature(config: &Config, agency_id: Option<&str>) -> Result<String> {
     let feeds: Vec<_> = config
         .agencies
         .iter()
@@ -308,6 +308,16 @@ pub async fn prepare_compatibility_before(
     destination: Option<&UploadDestination>,
     compact_before: NaiveDate,
 ) -> Result<bool> {
+    prepare_between(data, config, destination, NaiveDate::MIN, compact_before).await
+}
+
+pub(super) async fn prepare_between(
+    data: &Path,
+    config: &Config,
+    destination: Option<&UploadDestination>,
+    from: NaiveDate,
+    compact_before: NaiveDate,
+) -> Result<bool> {
     enable_compatibility(data, config)?;
     let sources = latest_sources(data)?;
     let mut targets = BTreeSet::new();
@@ -328,6 +338,9 @@ pub async fn prepare_compatibility_before(
     }
     let mut last_error = None;
     for (agency, date) in targets {
+        if date < from {
+            continue;
+        }
         let result: Result<bool> = async {
         let journal = Journal::open(data)?;
         let configuration = config_signature(config, Some(&agency))?;
@@ -543,6 +556,12 @@ pub async fn publish_compatibility(
     enable_compatibility(data, config)?;
     bind_destination(data, &destination.fingerprint)?;
     let journal = Journal::open(data)?;
+    ensure!(
+        journal
+            .get_state(super::verify_raw::nightly::FENCE)?
+            .is_none(),
+        "collector is fenced from publication"
+    );
     let catalog_signature = config_signature(config, None)?;
     if journal.get_state("compat_catalog_signature")?.as_deref() != Some(catalog_signature.as_str())
     {

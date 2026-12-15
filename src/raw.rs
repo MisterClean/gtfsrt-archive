@@ -187,8 +187,11 @@ pub fn export_through(journal: &Journal, outbox: &Path, through: i64) -> Result<
     let bytes = serde_json::to_vec(&manifest)?;
     let compressed = zstd::stream::encode_all(bytes.as_slice(), 3)?;
     let key = manifest.key(&sha256(&compressed));
-    durable_write(&outbox.join(key), &compressed)?;
+    durable_write(&outbox.join(&key), &compressed)?;
+    let tx = journal.connection().unchecked_transaction()?;
+    journal.set_state("raw_export_manifest", &key)?;
     journal.set_state(EXPORT_CURSOR, &last.to_string())?;
+    tx.commit()?;
     Ok(manifest.captures.len())
 }
 

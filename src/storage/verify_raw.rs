@@ -20,6 +20,8 @@ use crate::model::{Capture, sha256};
 use crate::raw::{self, Artifact, MAX_PACK_BYTES, ManifestRange, RawManifest};
 use crate::reporting::{ParquetSource, source_digest};
 
+pub(crate) mod nightly;
+
 const RAW_PREFIX: &str = "manifests/raw";
 const PARALLEL_READS: usize = 4;
 
@@ -95,13 +97,18 @@ struct Report {
 }
 
 async fn list(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<String>> {
+    let keys = list_optional(store, prefix).await?;
+    ensure!(!keys.is_empty(), "no objects under {prefix}");
+    Ok(keys)
+}
+
+async fn list_optional(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<String>> {
     let mut keys: Vec<_> = store
         .list(Some(&ObjectPath::from(prefix)))
         .map_ok(|meta| meta.location.to_string())
         .try_collect()
         .await?;
     keys.sort_unstable();
-    ensure!(!keys.is_empty(), "no objects under {prefix}");
     Ok(keys)
 }
 
@@ -151,8 +158,14 @@ impl Report {
 }
 
 async fn reference(store: &dyn ObjectStore, date: NaiveDate) -> Result<Report> {
+    optional_reference(store, date)
+        .await?
+        .context("no daily report")
+}
+
+async fn optional_reference(store: &dyn ObjectStore, date: NaiveDate) -> Result<Option<Report>> {
     let mut revisions = BTreeMap::new();
-    for key in list(store, &format!("{DAILY_REPORT_PREFIX}date={date}")).await? {
+    for key in list_optional(store, &format!("{DAILY_REPORT_PREFIX}date={date}")).await? {
         let report: Report = serde_json::from_slice(&read(store, &key, MAX_MANIFEST_BYTES).await?)?;
         let last = report.check(date, &key)?;
         ensure!(
@@ -160,8 +173,7 @@ async fn reference(store: &dyn ObjectStore, date: NaiveDate) -> Result<Report> {
             "ambiguous reports through {last} on {date}"
         );
     }
-    let (_, report) = revisions.pop_last().context("no daily report")?;
-    Ok(report)
+    Ok(revisions.pop_last().map(|(_, report)| report))
 }
 
 impl ManifestRange {
@@ -643,6 +655,79 @@ pub async fn verify_raw(
     }
     temp.close()?;
     Ok(results)
+}
+
+/// Independently restore the last v1 page and the first verified v2 pages.
+/// This proves the format boundary without triggering a historical replay.
+pub async fn verify_boundary(input: &UploadDestination) -> Result<serde_json::Value> {
+    let root = tempfile::tempdir()?;
+    let store = input.store.as_ref();
+    let reader = Reader::new(store);
+    let reserve = DiskReserve::for_verification(root.path())?;
+    let mut last = 0_i64;
+    let mut before = None;
+    let mut pages = Vec::new();
+    for key in list(store, RAW_PREFIX).await? {
+        let range = ManifestRange::parse(key)?;
+        ensure!(
+            last.checked_add(1) == Some(range.first),
+            "noncontiguous manifest chain after {last}"
+        );
+        last = range.last;
+        if range.version == 1 {
+            before = Some(range);
+        } else if pages.len() < 2 {
+            pages.push(range);
+        }
+    }
+    ensure!(!pages.is_empty(), "no committed v2 pages yet");
+    let before = before.context("missing predecessor")?;
+    let boundary = before.last;
+    pages.insert(0, before);
+    let mut dates = BTreeSet::new();
+    let mut summary = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut outcomes = BTreeMap::new();
+    for range in &pages {
+        let bytes = reader.read(&range.key, MAX_MANIFEST_BYTES).await?;
+        let page = range.decode(&bytes)?;
+        fs::write(root.path().join(&range.digest), &bytes)?;
+        for row in &page.captures {
+            ensure!(
+                ids.insert(row.attempt_id.clone()),
+                "duplicate boundary attempt"
+            );
+            dates.insert(scheduled_day(row)?);
+            let label = row.error_category.as_ref().unwrap_or(&row.outcome);
+            *outcomes.entry(label.clone()).or_insert(0_u64) += 1;
+        }
+        summary.push(
+            serde_json::json!({"version":range.version,"first":range.first,"last":range.last,
+            "attempts":page.captures.len(),"objects":page.files.len(),"sha256":range.digest,
+            "compressed_bytes":page.files.iter().map(|f|f.bytes).sum::<u64>()}),
+        );
+    }
+    let mut verified = 0;
+    for date in dates {
+        let work = tempfile::tempdir_in(root.path())?;
+        let mut scratch = Scratch::create(work.path())?;
+        let mut stats = nightly::metrics(date, pages.len());
+        stage(
+            &reader,
+            root.path(),
+            &mut scratch,
+            &pages,
+            &mut stats,
+            &reserve,
+        )
+        .await?;
+        verified += stats.attempts;
+    }
+    ensure!(verified == ids.len() as u64, "boundary count differs");
+    Ok(
+        serde_json::json!({"last_v1":boundary,"contiguous_through":last,
+        "verified_attempts":verified,"outcomes_or_error":outcomes,"pages":summary}),
+    )
 }
 
 #[cfg(test)]
