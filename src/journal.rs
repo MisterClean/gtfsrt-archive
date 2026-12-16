@@ -837,6 +837,8 @@ impl Journal {
 
     /// The caller must verify the named generation and its dependencies remotely.
     /// Refuse stale proof rather than removing a late or unexported observation.
+    /// A false result with an active eviction means polling interrupted cleanup.
+    /// Keep the checkpoint and resume that partition before starting another one.
     pub fn evict_partition(&mut self, partition: &EvictedPartition) -> Result<bool> {
         let (start, end) = partition_bounds(partition.date)?;
         ensure!(
@@ -874,6 +876,9 @@ impl Journal {
         // Give pending reservations and payload publications a turn between writes.
         loop {
             std::thread::sleep(CLEANUP_PAUSE);
+            if self.polls_delayed() {
+                return Ok(false);
+            }
             if self.delete_eviction_batch(partition)? {
                 return Ok(true);
             }
@@ -1122,6 +1127,9 @@ impl Journal {
         let mut remaining = limit;
         let mut removed = 0;
         while remaining > 0 {
+            if self.polls_delayed() {
+                break;
+            }
             let batch = remaining.min(MAX_GC_BATCH);
             let (examined, deleted) = self.collect_payload_batch(batch)?;
             removed += deleted;
@@ -1134,6 +1142,12 @@ impl Journal {
             }
         }
         Ok(removed)
+    }
+
+    fn polls_delayed(&self) -> bool {
+        self.spool
+            .parent()
+            .is_some_and(crate::poll_pressure::active)
     }
 
     fn collect_payload_batch(&mut self, limit: usize) -> Result<(usize, usize)> {
@@ -1928,6 +1942,10 @@ mod tests {
         let health = serde_json::to_value(collector.capture_health(0)?)?;
         assert!(cleaner.begin_eviction(&marker)?);
         assert!(!cleaner.delete_eviction_batch(&marker)?);
+        let pressure = std::fs::File::create(data.path().join(".poll-pressure"))?;
+        assert!(!cleaner.evict_partition(&marker)?);
+        assert!(cleaner.eviction_in_progress(&marker)?);
+        pressure.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
         assert_eq!(cleaner.collect_payload_garbage(10)?, 0);
         assert_eq!(collector.read_payload(&sha256(body))?, body);
         assert_eq!(collector.captures_after(0, 100)?.len(), 1);

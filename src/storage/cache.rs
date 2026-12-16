@@ -384,9 +384,14 @@ async fn prune(
             &mut report,
         )
         .await?;
+        if report.remaining_work {
+            return Ok(report);
+        }
     }
     for candidate in closed_candidates(data_dir, &journal, cutoffs.cache_before)? {
-        if report.evicted_partitions >= PRUNE_PARTITION_LIMIT {
+        if report.evicted_partitions >= PRUNE_PARTITION_LIMIT
+            || crate::poll_pressure::active(data_dir)
+        {
             report.remaining_work = true;
             break;
         }
@@ -405,8 +410,15 @@ async fn prune(
             &mut report,
         )
         .await?;
+        if report.remaining_work {
+            return Ok(report);
+        }
     }
 
+    if crate::poll_pressure::active(data_dir) {
+        report.remaining_work = true;
+        return Ok(report);
+    }
     prune_raw_replicas(
         data_dir,
         destination,
@@ -641,7 +653,11 @@ async fn finish_partition(
     journal.set_state(PENDING_PARTITION, &serde_json::to_string(partition)?)?;
     if !marked || journal.eviction_in_progress(partition)? {
         if !journal.evict_partition(partition)? {
-            journal.set_state(PENDING_PARTITION, "")?;
+            if journal.eviction_in_progress(partition)? {
+                report.remaining_work = true;
+            } else {
+                journal.set_state(PENDING_PARTITION, "")?;
+            }
             return Ok(());
         }
         report.evicted_partitions += 1;

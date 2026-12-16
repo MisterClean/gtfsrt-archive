@@ -121,6 +121,9 @@ impl Journal {
         }
         let mut updated = 0;
         for _ in 0..4 {
+            if self.polls_delayed() {
+                break;
+            }
             let after = self.get_state(CURSOR)?.unwrap_or_default();
             let key: Option<String> = self
                 .db

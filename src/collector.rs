@@ -1,3 +1,5 @@
+mod priority;
+
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -23,8 +25,11 @@ use uuid::Uuid;
 use crate::config::{CollectorConfig, Config, publisher_client, redirect_policy};
 use crate::journal::{Journal, create_directory};
 use crate::model::{Capture, SCHEMA_VERSION, inspect_feed, sha256};
+use crate::poll_pressure::Signal;
+use priority::{Queue, Work};
 
 const MAX_START_DELAY_MS: i64 = 5_000;
+const PRESSURE_AFTER_MS: i64 = 750;
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
 const RATE_LIMIT_BACKOFF_MS: i64 = 60_000;
 const GAP_BATCH_SIZE: usize = 512;
@@ -36,6 +41,8 @@ type SharedJournal = Arc<CollectorJournal>;
 
 struct CollectorJournal {
     journal: Mutex<Journal>,
+    queue: Queue,
+    pressure: Signal,
     _lock: File,
 }
 
@@ -64,6 +71,8 @@ pub async fn collect(
             .context("recover collector pending attempts")?;
         Ok(Arc::new(CollectorJournal {
             journal: Mutex::new(journal),
+            queue: Queue::default(),
+            pressure: Signal::new(&data_dir),
             _lock: lock,
         }))
     })
@@ -445,6 +454,12 @@ async fn run_endpoint(endpoint: &Endpoint, runtime: &Runtime) -> Result<()> {
         let now = now_ms();
         let (gap_batch, next) = due_gaps(endpoint, &progress, slot, now);
         if !gap_batch.is_empty() {
+            if gap_batch
+                .iter()
+                .any(|gap| gap.error_category.as_deref() == Some("scheduler_delay"))
+            {
+                runtime.journal.pressure.notify();
+            }
             with_journal(&runtime.journal, move |journal| {
                 journal.commit_gaps(&gap_batch, None)
             })
@@ -461,7 +476,10 @@ async fn run_endpoint(endpoint: &Endpoint, runtime: &Runtime) -> Result<()> {
         }
 
         let deadline_ms = slot.saturating_add(endpoint.max_delay_ms());
-        if let Some((host, _global)) = acquire_permits(endpoint, runtime, deadline_ms).await? {
+        let permits = acquire_permits(endpoint, runtime, deadline_ms);
+        if let Some((host, _global)) =
+            watch_poll_start(&runtime.journal.pressure, slot, permits).await?
+        {
             // Keep a global permit through validation and commit to bound resident payload bytes.
             poll_slot(
                 endpoint,
@@ -476,6 +494,7 @@ async fn run_endpoint(endpoint: &Endpoint, runtime: &Runtime) -> Result<()> {
         } else if runtime.cancellation.is_cancelled() {
             return Ok(());
         } else {
+            runtime.journal.pressure.notify();
             let capture = endpoint.gap(slot, "scheduler_delay");
             with_journal(&runtime.journal, move |journal| {
                 journal.commit(&capture, None)
@@ -483,6 +502,24 @@ async fn run_endpoint(endpoint: &Endpoint, runtime: &Runtime) -> Result<()> {
             .await?;
         }
         slot = next_slot(endpoint, slot)?;
+    }
+}
+
+// Keep the same position in the permit and journal queues. Cancelling or
+// retrying a blocking SQLite insert could leave an unaccounted reservation.
+async fn watch_poll_start<T>(signal: &Signal, slot: i64, operation: impl Future<Output = T>) -> T {
+    tokio::pin!(operation);
+    let threshold = slot.saturating_add(PRESSURE_AFTER_MS);
+    let mut wait = Duration::from_millis(threshold.saturating_sub(now_ms()).max(0) as u64);
+    loop {
+        if let Ok(result) = tokio::time::timeout(wait, &mut operation).await {
+            if now_ms() >= threshold {
+                signal.notify();
+            }
+            return result;
+        }
+        signal.notify();
+        wait = Duration::from_secs(1);
     }
 }
 
@@ -498,10 +535,10 @@ async fn poll_slot(
     let mut capture = endpoint.pending_capture(slot);
     let reservation = capture.clone();
     let minimum_free_bytes = runtime.minimum_free_bytes;
-    let reserved = with_journal(&runtime.journal, move |journal| {
+    let reserve = journal_operation(&runtime.journal, Work::Reserve, move |journal| {
         reserve_slot(journal, reservation, minimum_free_bytes)
-    })
-    .await?;
+    });
+    let reserved = watch_poll_start(&runtime.journal.pressure, slot, reserve).await?;
     if !reserved {
         return Ok(());
     }
@@ -1098,13 +1135,36 @@ async fn with_journal<T: Send + 'static>(
     journal: &SharedJournal,
     operation: impl FnOnce(&mut Journal) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    journal_operation(journal, Work::Regular, operation).await
+}
+
+async fn journal_operation<T: Send + 'static>(
+    journal: &SharedJournal,
+    work: Work,
+    operation: impl FnOnce(&mut Journal) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let journal = Arc::clone(journal);
+    let queued = Instant::now();
     spawn_blocking(move || {
-        let mut journal = journal
-            .journal
-            .lock()
-            .map_err(|_| anyhow!("archive journal lock poisoned"))?;
-        operation(&mut journal)
+        let started;
+        let result = {
+            let _turn = journal.queue.enter(work);
+            let mut journal = journal
+                .journal
+                .lock()
+                .map_err(|_| anyhow!("archive journal lock poisoned"))?;
+            started = Instant::now();
+            operation(&mut journal)
+        };
+        if queued.elapsed() >= Duration::from_millis(PRESSURE_AFTER_MS as u64) {
+            tracing::warn!(
+                ?work,
+                queue_ms = (started - queued).as_millis() as u64,
+                operation_ms = started.elapsed().as_millis() as u64,
+                "slow collector journal operation"
+            );
+        }
+        result
     })
     .await?
 }
@@ -1515,6 +1575,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_reservation_signals_the_worker_without_restarting_the_poll() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let data = tempfile::tempdir()?;
+        let (endpoint, runtime) =
+            loopback_runtime(data.path(), listener.local_addr()?, Duration::from_secs(5))?;
+        let busy = runtime.journal.queue.enter(Work::Regular);
+        let respond = async {
+            while !crate::poll_pressure::active(data.path()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(busy);
+            let (mut socket, _) = listener.accept().await?;
+            read_loopback_request(&mut socket).await?;
+            socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n\x0a\x05\x0a\x032.0",
+            ).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let ((capture, _), ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::try_join!(poll_loopback_slot(&endpoint, &runtime), respond)
+        })
+        .await??;
+        assert!(capture.is_valid());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn live_http_request_survives_the_bundle_switch() -> Result<()> {
         use crate::{raw, storage};
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1600,6 +1687,8 @@ mod tests {
             global: Arc::new(Semaphore::new(1)),
             journal: Arc::new(CollectorJournal {
                 journal: Mutex::new(Journal::open(data)?),
+                queue: Queue::default(),
+                pressure: Signal::new(data),
                 _lock: lock,
             }),
             cancellation: CancellationToken::new(),

@@ -275,6 +275,9 @@ fn compact_partitions(
 ) -> Result<Vec<PathBuf>> {
     let mut manifests = Vec::new();
     for mut manifest in plan_partitions(journal, date, layout)? {
+        if let Some(data) = outbox.parent() {
+            crate::poll_pressure::yield_to_polls(data);
+        }
         let manifest_path = outbox.join(manifest_path(&manifest));
         if manifest_path.exists() {
             verify::validate_local_or_uploaded(journal, &manifest_path, &manifest)?;

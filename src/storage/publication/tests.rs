@@ -233,6 +233,33 @@ interval_seconds = 30
 }
 
 #[tokio::test]
+async fn canonical_manifest_can_be_checked_while_the_raw_uploader_is_busy() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.capture("position", 1_000, 1_001)?;
+    fixture.compact()?;
+    let (job, _) = fixture.prepare(fixture.day).await?;
+    let path = fixture.data().join("outbox").join(&job.manifest_key);
+    let original = fs::read(&path)?;
+    let upload = lock_uploader(fixture.data())?;
+    assert!(!normalize_unuploaded_manifest(
+        fixture.data(),
+        &job.manifest_key
+    )?);
+    let mut noncanonical = original.clone();
+    noncanonical.push(b'\n');
+    fs::write(&path, &noncanonical)?;
+    assert!(normalize_unuploaded_manifest(fixture.data(), &job.manifest_key).is_err());
+    assert_eq!(fs::read(&path)?, noncanonical);
+    drop(upload);
+    assert!(normalize_unuploaded_manifest(
+        fixture.data(),
+        &job.manifest_key
+    )?);
+    assert_eq!(fs::read(path)?, original);
+    Ok(())
+}
+
+#[tokio::test]
 async fn requires_verified_immutable_receipts_then_publishes_query_files_idempotently() -> Result<()>
 {
     let mut fixture = Fixture::new()?;

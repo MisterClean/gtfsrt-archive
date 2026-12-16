@@ -287,6 +287,7 @@ fn report(data_dir: &Path, manifest_path: &Path, reserve: u64) -> Result<StaticL
         let mut insert = |reference, observation: &Observed| {
             scanned += 1;
             if scanned.is_multiple_of(8192) {
+                crate::poll_pressure::yield_to_polls(data_dir);
                 workspace.check_space(0)?;
             }
             take.insert(reference, observation)
@@ -320,6 +321,9 @@ fn report(data_dir: &Path, manifest_path: &Path, reserve: u64) -> Result<StaticL
     let mut observations = 0_u64;
     let mut resolution_counts = BTreeMap::new();
     index.report(|reference, observed| {
+        if unique_references.is_multiple_of(8192) {
+            crate::poll_pressure::yield_to_polls(data_dir);
+        }
         let evaluation = evaluate(&index, &versions, reference, observed)?;
         *resolution_counts.entry(evaluation.resolution).or_default() += 1;
         unique_references += 1;
@@ -453,6 +457,7 @@ fn index_archives(
             .any(|issue| issue == "invalid_calendar_dates");
         index
             .load_version(id, &zip, skip_calendar, skip_exceptions, || {
+                crate::poll_pressure::yield_to_polls(outbox.parent().unwrap_or(outbox));
                 workspace.check_space(0)
             })
             .with_context(|| format!("index static schedule {hash}"))?;

@@ -66,7 +66,6 @@ impl From<CompatManifest> for PublishedDay {
 /// JSON. Only an uncommitted local metadata replica may be normalized. Remote
 /// objects and existing checksum receipts are never rewritten by this repair.
 fn normalize_unuploaded_manifest(data: &Path, key: &str) -> Result<bool> {
-    let _lock = lock_uploader(data)?;
     let path = data.join("outbox").join(key);
     ensure!(
         fs::metadata(&path)?.len() <= super::MAX_MANIFEST_BYTES,
@@ -78,6 +77,13 @@ fn normalize_unuploaded_manifest(data: &Path, key: &str) -> Result<bool> {
     if bytes == canonical {
         return Ok(false);
     }
+    // A scan of canonical, immutable manifests must not contend with raw
+    // uploads. Serialize actual repairs and recheck the file under the lock.
+    let _lock = lock_uploader(data)?;
+    ensure!(
+        fs::read(&path)? == bytes,
+        "compatible manifest changed before repair"
+    );
     if let Some(verified) = receipt(&Journal::open(data)?, key)? {
         ensure!(
             verified.sha256 == sha256(&bytes) && verified.bytes == bytes.len() as u64,
@@ -338,6 +344,9 @@ pub(super) async fn prepare_between(
     }
     let mut last_error = None;
     for (agency, date) in targets {
+        if crate::poll_pressure::active(data) {
+            return Ok(false);
+        }
         if date < from {
             continue;
         }

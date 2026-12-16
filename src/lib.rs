@@ -5,6 +5,7 @@ pub mod config;
 pub mod journal;
 pub mod model;
 pub mod monitoring;
+pub mod poll_pressure;
 pub mod raw;
 pub mod reporting;
 pub mod static_gtfs;

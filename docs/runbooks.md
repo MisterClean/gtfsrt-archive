@@ -30,6 +30,15 @@ lock prevents simultaneous writers on the same mounted journal. Rolling a
 volume-attached service can leave a brief collection gap. The SQLite journal
 records missed scheduled slots on recovery. [Railway healthchecks and volumes](https://docs.railway.com/deployments/healthchecks)
 
+Live reservations get priority over queued journal work. After eight
+reservations a waiting write gets a turn. When a poll waits 750 ms for
+a permit or reservation, the collector updates `/data/.poll-pressure`. Watch
+`slow collector journal operation` for queue time and write time. Reports
+pause between batches and cleanup can resume from its last checkpoint.
+The signal expires after five quiet seconds. Raw exports and uploads
+remain scheduled every five minutes. The five-second poll deadline still
+applies, so check actual gap categories and feed freshness after a run.
+
 Create a private Backblaze B2 bucket and keep age-based lifecycle expiration
 disabled for archive objects. Use a key scoped to this bucket with
 `listBuckets`, `listFiles`, `readFiles`, and `writeFiles`. Withhold
@@ -231,6 +240,20 @@ including the previous scheduled day's contributions. Review the structured
 and restore evidence. A marker on `/work` skips successful revisions.
 An empty replacement volume redoes the work. Preserve any interrupted
 workspace for diagnosis and monitor free space before retry.
+
+After a certified shadow run, repeat the first date from empty scratch
+on that same isolated service with its read-only key.
+
+```sh
+gtfsrt-archive nightly --once --shadow --from 2026-12-15 --rehearse
+```
+
+Normal shadow dates run first. The retry uses a new temporary workspace,
+rechecks B2, compares the full proof and records a separate
+`rehearsed-<date>-<revision>.json` on success. Look for
+`empty scratch shadow retry passed`. Repeat invocations reuse that matching
+proof. Count distinct certified UTC dates only. Remove `--rehearse` before
+switching to publication.
 
 ### Transfer publishing ownership
 

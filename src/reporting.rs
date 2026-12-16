@@ -525,7 +525,14 @@ pub async fn write_daily_report(
         let worker_lock = lock.try_clone()?;
         let (scanned, static_report) = spawn_blocking(move || {
             let _lock = worker_lock;
-            let visited = archive::visit_parsed_snapshots(&prepared, |_, capture, feed| observations.record(capture, feed))?;
+            let mut scanned = 0_u64;
+            let visited = archive::visit_parsed_snapshots(&prepared, |_, capture, feed| {
+                if scanned.is_multiple_of(64) {
+                    crate::poll_pressure::yield_to_polls(&data);
+                }
+                scanned += 1;
+                observations.record(capture, feed)
+            })?;
             let static_report = match static_gtfs::report_static_linkage(&data, &prepared) {
                 Ok(report) => Some(report),
                 Err(error) => {

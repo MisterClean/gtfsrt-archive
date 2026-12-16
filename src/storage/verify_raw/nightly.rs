@@ -23,6 +23,7 @@ pub(crate) const FENCE: &str = "nightly.owner.v2";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NightlyMode {
     Shadow,
+    Rehearse,
     Publish,
 }
 
@@ -121,7 +122,7 @@ pub async fn nightly(
     let input = storage::destination_from_env("ARCHIVE_READ_KEY_ID", "ARCHIVE_READ_SECRET")?
         .context("missing private archive reader")?;
     let writer = match mode {
-        NightlyMode::Shadow => {
+        NightlyMode::Shadow | NightlyMode::Rehearse => {
             ensure!(
                 std::env::var_os("AWS_SECRET_ACCESS_KEY").is_none(),
                 "remove write credentials from shadow"
@@ -137,12 +138,60 @@ pub async fn nightly(
             Some(dest)
         }
     };
-    tokio::time::timeout(
-        Duration::from_secs(90 * 60),
-        process(work, config, &input, writer.as_ref(), from, cutoff),
-    )
+    tokio::time::timeout(Duration::from_secs(90 * 60), async {
+        process(work, config, &input, writer.as_ref(), from, cutoff).await?;
+        if mode == NightlyMode::Rehearse {
+            rehearse(work, config, &input, from).await?;
+        }
+        Ok(())
+    })
     .await
     .context("nightly processing exceeded 90 minutes")?
+}
+
+fn revision_id(key: &str, prior_source: &str) -> Result<String> {
+    Ok(sha256(&serde_json::to_vec(&(key, prior_source))?))
+}
+
+// Use the same read-only checks and an independent success marker. A retry
+// can neither replace the original proof nor count as a second shadow date.
+async fn rehearse(
+    work: &Path,
+    config: &Config,
+    input: &UploadDestination,
+    date: NaiveDate,
+) -> Result<()> {
+    let (key, day) = control::latest(input, date)
+        .await?
+        .context("retry requires certified input")?;
+    ensure!(
+        day.config == signature(config)?,
+        "configuration changed for {date}"
+    );
+    let prior = reference(
+        input.store.as_ref(),
+        date.pred_opt().context("no previous UTC date")?,
+    )
+    .await?;
+    let revision = revision_id(&key, &prior.source_set_sha256)?;
+    let name = format!("verified-{date}-{revision}.json");
+    let original =
+        fs::read(work.join(&name)).context("retry requires an existing certified shadow proof")?;
+    let marker = work.join(format!("rehearsed-{date}-{revision}.json"));
+    if marker.try_exists()? {
+        ensure!(fs::read(marker)? == original, "saved retry proof differs");
+        return Ok(());
+    }
+    let retry = workspace(work)?;
+    tracing::info!(%date, %revision, "starting empty scratch shadow retry");
+    run_day(retry.path(), config, input, None, &key, &day).await?;
+    ensure!(
+        fs::read(retry.path().join(name))? == original,
+        "empty scratch shadow proof differs"
+    );
+    raw::durable_write(&marker, &original)?;
+    tracing::info!(%date, %revision, "empty scratch shadow retry passed");
+    Ok(())
 }
 
 async fn process(
@@ -374,7 +423,7 @@ async fn run_day(
     let date = day.date;
     let previous = date.pred_opt().context("no previous UTC date")?;
     let prior = reference(input.store.as_ref(), previous).await?;
-    let revision = sha256(&serde_json::to_vec(&(key, &prior.source_set_sha256))?);
+    let revision = revision_id(key, &prior.source_set_sha256)?;
     let marker = work.join(format!("verified-{date}-{revision}.json"));
     let done = format!("{COMPLETE}/date={date}/{revision}.json");
     if writer.is_some() {
