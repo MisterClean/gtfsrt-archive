@@ -8,7 +8,7 @@ use gtfsrt_archive::{
     archive, collector,
     config::{Config, Profile},
     journal::Journal,
-    monitoring, raw, reporting, static_gtfs, storage, supervisor, worker_benchmark,
+    monitoring, poll_pressure, raw, reporting, static_gtfs, storage, supervisor, worker_benchmark,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -60,6 +60,9 @@ enum Commands {
         once: bool,
         #[arg(long, required_unless_present = "publish", conflicts_with = "publish")]
         shadow: bool,
+        /// Once per certified revision, repeat the first shadow date from empty scratch.
+        #[arg(long, requires = "shadow", conflicts_with = "publish")]
+        rehearse: bool,
         #[arg(long)]
         publish: bool,
         #[arg(long, env = "ARCHIVE_NIGHTLY_FROM")]
@@ -219,9 +222,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let results = storage::verify_raw(&store, date).await?;
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
-        Commands::Nightly { from, publish, .. } => {
+        Commands::Nightly {
+            from,
+            publish,
+            rehearse,
+            ..
+        } => {
             let mode = if *publish {
                 storage::NightlyMode::Publish
+            } else if *rehearse {
+                storage::NightlyMode::Rehearse
             } else {
                 storage::NightlyMode::Shadow
             };
@@ -690,6 +700,12 @@ async fn worker(
                         Ok(count) => tracing::info!(count, "upload verification complete"),
                         Err(error) => tracing::error!(error=%format!("{error:#}"), "upload failed; local copies retained"),
                     }
+                    // Raw exports and uploads keep their five-minute cadence.
+                    // Defer optional work to the next pass when polls are late.
+                    if poll_pressure::active(&data) {
+                        tracing::info!("deferring maintenance for delayed polls");
+                        continue;
+                    }
                     match storage::audit_remote_restore(&data, store.as_ref()).await {
                         Ok(Some(report)) => tracing::info!(report=%serde_json::to_string(&report)?, "remote restore audit passed"),
                         Ok(None) => {},
@@ -712,11 +728,17 @@ async fn worker(
                             Err(error) => tracing::error!(error=%format!("{error:#}"), "compatible publication failed; source cleanup remains gated"),
                         }
                         }
+                        if poll_pressure::active(&data) {
+                            continue;
+                        }
                         if schedule_refresh_due.is_some_and(|due| Instant::now() >= due) {
                             if let Err(error) = refresh_worker_schedules(&data, store, &config).await {
                                 tracing::error!(error=%format!("{error:#}"), "compatible schedule refresh failed");
                             }
                             schedule_refresh_due = Some(Instant::now() + SCHEDULE_REFRESH_INTERVAL);
+                        }
+                        if poll_pressure::active(&data) {
+                            continue;
                         }
                         let defer_cleanup = if prefer_report {
                             reporting::needs_daily_reports(&data)
@@ -731,13 +753,16 @@ async fn worker(
                             Ok(true) => {},
                             Err(error) => tracing::error!(error=%format!("{error:#}"), "daily coverage check failed; local cache retained"),
                         }
+                        if poll_pressure::active(&data) {
+                            continue;
+                        }
                         if let Err(error) = storage::hydrate_pending_compactions(&data, store.as_ref(), compact_before).await {
                             tracing::error!(error=%format!("{error:#}"), "compaction recovery failed; continuing raw collection and uploads");
                             continue;
                         }
                     }
                 }
-                if background.is_empty() {
+                if background.is_empty() && !poll_pressure::active(&data) {
                     journal_cache.maintain(&data).await;
                     let dir = data.clone();
                     let report_config = config.clone();
@@ -761,10 +786,16 @@ async fn worker(
                             // Publish the new Parquet before deriving reports from its coverage.
                             return Ok(true);
                         }
+                        if poll_pressure::active(&dir) {
+                            return Ok(false);
+                        }
                         match storage::prepare_compatibility_before(&dir, &report_config, report_store.as_deref(), compact_before).await {
                             Ok(true) => return Ok(true),
                             Ok(false) => {},
                             Err(error) => tracing::error!(error=%format!("{error:#}"), "compatible export has blocked partitions; continuing daily reporting"),
+                        }
+                        if poll_pressure::active(&dir) {
+                            return Ok(false);
                         }
                         if reporting::write_daily_reports(&dir, &report_config, report_store.as_deref()).await? {
                             return Ok(true);
@@ -834,20 +865,26 @@ fn request_verified_switch(data: &Path) -> Result<()> {
 }
 
 fn maintenance(data: &Path, version: &str) -> Result<()> {
-    let journal = Journal::open(data)?;
-    let (through, snapshot) = storage::Checkpoint::snapshot(&journal, version)?;
+    let journal = Journal::open(data).context("open worker journal")?;
+    let (through, snapshot) =
+        storage::Checkpoint::snapshot(&journal, version).context("snapshot scheduler state")?;
     // Bound each pass so a long outage cannot indefinitely starve upload work.
     for _ in 0..100 {
         if !maintenance_has_space(data)? {
             tracing::error!("disk pressure: new exports paused; existing outbox uploads continue");
             break;
         }
-        if raw::export_through(&journal, &data.join("outbox"), through)? == 0 {
+        if raw::export_through(&journal, &data.join("outbox"), through)
+            .context("stage raw export")?
+            == 0
+        {
             break;
         }
     }
     if let Some(snapshot) = snapshot {
-        snapshot.stage(&journal, &data.join("outbox"))?;
+        snapshot
+            .stage(&journal, &data.join("outbox"))
+            .context("stage scheduler checkpoint")?;
     }
     let now = Utc::now();
     match monitoring::sample_spool(data) {
@@ -860,7 +897,7 @@ fn maintenance(data: &Path, version: &str) -> Result<()> {
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "spool growth measurement unavailable"),
     }
-    let report = health(data)?;
+    let report = health(data).context("collect archive health")?;
     log_health_warnings(&report);
     #[cfg(target_os = "linux")]
     log_container_memory();
@@ -1097,6 +1134,21 @@ async fn serve_health(data: PathBuf, shutdown: CancellationToken) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rehearsal_only_runs_as_a_read_only_shadow() {
+        let args = [
+            "gtfsrt-archive",
+            "nightly",
+            "--once",
+            "--from",
+            "2026-12-15",
+            "--rehearse",
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--publish"])).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--shadow"])).is_ok());
+    }
 
     #[test]
     fn health_exposes_request_states_without_exposing_conditional_snapshots() -> Result<()> {

@@ -220,7 +220,21 @@ async fn independent_nightly_rebuild_publish_retry_shadow_and_import() -> Result
     drop(workspace);
     let clean = tempfile::tempdir()?;
     run_day(clean.path(), &config, &dest, Some(&dest), &key, &day).await?;
+    assert!(rehearse(clean.path(), &config, &dest, date).await.is_err());
     run_day(clean.path(), &config, &dest, None, &key, &day).await?;
+    rehearse(clean.path(), &config, &dest, date).await?;
+    rehearse(clean.path(), &config, &dest, date).await?;
+    let retry = fs::read_dir(clean.path())?
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("rehearsed-")
+        })
+        .context("missing independent proof")?;
+    fs::write(retry.path(), b"bad proof")?;
+    assert!(rehearse(clean.path(), &config, &dest, date).await.is_err());
     let after = store
         .list(None)
         .map_ok(|m| (m.location, m.e_tag))
