@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use chrono::{NaiveDate, Utc};
+use chrono::NaiveDate;
 use futures_util::StreamExt;
 use object_store::{ObjectStoreExt, path::Path as ObjectPath};
 use serde::{Deserialize, Serialize};
@@ -294,27 +294,6 @@ pub fn enable_compatibility(data: &Path, config: &Config) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Prepare at most one agency/fetch-day per pass, without blocking live collection.
-/// The caller must serialize this with compaction and local cache eviction.
-pub async fn prepare_compatibility(
-    data: &Path,
-    config: &Config,
-    destination: Option<&UploadDestination>,
-) -> Result<bool> {
-    prepare_compatibility_before(data, config, destination, Utc::now().date_naive()).await
-}
-
-/// Prepare one eligible UTC fetch day. A day becomes eligible together with
-/// its scheduled-day source so the previous day's spillover cannot publish alone.
-pub async fn prepare_compatibility_before(
-    data: &Path,
-    config: &Config,
-    destination: Option<&UploadDestination>,
-    compact_before: NaiveDate,
-) -> Result<bool> {
-    prepare_between(data, config, destination, NaiveDate::MIN, compact_before).await
 }
 
 pub(super) async fn prepare_between(

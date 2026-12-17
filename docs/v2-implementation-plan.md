@@ -2,13 +2,17 @@
 
 **Status, 2026-12-14 Central.** The [read-only verifier](runbooks.md#verify-a-full-day-from-b2-raw-packs) passed against three closed v1 days. After a volume backup, the single production collector switched to cross-feed bundles at 20:31 Central. The [B2 read-back](evidence/2026-12-14-v2-boundary.json) covers sequence 5,894,799 through 5,896,205. V1 ends at 5,894,844. The following 1,361 v2 attempts occupy two payload bundles and two manifests. The deployment missed 21 polls and recorded each as offline. This proves the boundary only. The entire mixed UTC date still needs verification.
 
-The [nightly runbook](runbooks.md#run-the-independent-nightly-service) describes the implemented commands and gates. The original phase order below has changed. Bundling shipped first, while the collector still owns derived publication. Independent publication, journal compaction and volume downsizing have separate acceptance criteria. No raw deletion has been enabled.
+**Current implementation.** The [nightly runbook](runbooks.md#run-the-independent-nightly-service)
+supersedes the migration steps below. The collector writes v2 bundles only.
+The independent job owns realtime publication from 2026-12-16. Historical
+raw formats remain readable. The earlier rollout options and acceptance
+criteria below are retained as design history. Remote raw deletion stays off.
 
 ### Implementation choices
 
 - Preserve the existing atomic SQLite WAL and payload spool for unverified work. A second append log and a Railway bucket would add independent recovery paths. After handoff and a fresh v2 raw and Parquet restore audit, replace verified capture JSON in bounded transactions with health fields and a checked reference to its exact local compressed manifest. Keep the manifest and retain payload pins. SQLite still holds one compact row per retained capture. This does not shrink an allocated Railway volume.
 - Stage a scheduler checkpoint in `control/v2/checkpoints/<sequence>-<digest>.json.zst` for a completed maintenance snapshot. Upload only after verifying the referenced page and cursor. A checkpoint covers its exact SQLite snapshot. A recovery drill still needs to reconcile later attempts and restore conditional bodies before resuming.
-- The collector certifies `control/v2/days/date=<date>/<last>-<digest>.json.zst`. Nightly pins replay receipt timestamps in `control/v2/receipts/replay` and keys completion under `control/v2/complete` by both the day index and the previous replay report. Shadow can write only in its private scratch volume. A report-only run proves replay alone.
+- The collector certifies `control/v2/days/date=<date>/<last>-<digest>.json.zst`. Nightly pins replay receipt timestamps in `control/v2/receipts/replay` and keys completion under `control/v2/complete` by both the day index and the previous replay report. Shadow can write only in its private scratch volume. Both shadow and publisher require a certified day index.
 - Treat the remaining design sections as targets. The production handoff requires consecutive shadow matches, a recovery rehearsal and scoped service credentials. Daytime memory reduction must be measured after the change. Keep the existing volume through the observation period.
 
 [Rollout gates](#implementation-sequence-and-rollout-gates) · [Migration runbook](#migration-runbook) · [Rollback](#rollback-and-disaster-recovery) · [Verification](#verification-and-decision-criteria)

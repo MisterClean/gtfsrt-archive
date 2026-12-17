@@ -2,7 +2,7 @@
 mod audit;
 mod verify_raw;
 pub use verify_raw::nightly::{
-    NightlyMode, collector_is_fenced, import_nightly, nightly, prepare_nightly_inputs,
+    NightlyMode, import_nightly, nightly, nightly_start, prepare_nightly_inputs,
 };
 pub use verify_raw::{RawVerification, verify_boundary, verify_raw};
 mod cache;
@@ -20,10 +20,8 @@ pub use schedule_publication::{
     SchedulePublication, publish_compatible_schedules, publish_configured_schedules,
 };
 
-pub use publication::{
-    enable_compatibility, prepare_compatibility, prepare_compatibility_before,
-    publish_compatibility,
-};
+pub use publication::enable_compatibility;
+use publication::publish_compatibility;
 
 pub use audit::{
     ParquetRestore, RESTORE_AUDIT_STATE, RawRestoreSample, RestoreAudit, audit_remote_restore,
@@ -542,13 +540,71 @@ fn manifest_key<'value>(value: &'value serde_json::Value, prefix: &str) -> Resul
     Ok(key)
 }
 
+#[derive(Clone, Copy)]
+enum UploadScope {
+    Collector,
+    Nightly,
+    #[cfg(test)]
+    Fixture,
+}
+
+impl UploadScope {
+    fn includes(self, key: &str, directory: bool) -> bool {
+        use verify_raw::nightly::control::{DERIVED, derived};
+        match self {
+            Self::Collector => !derived(key),
+            Self::Nightly => {
+                derived(key) || (directory && DERIVED.iter().any(|prefix| prefix.starts_with(key)))
+            }
+            #[cfg(test)]
+            Self::Fixture => true,
+        }
+    }
+}
+
 pub async fn upload_outbox(data_dir: &Path, destination: Arc<UploadDestination>) -> Result<usize> {
+    upload_scoped(data_dir, destination, UploadScope::Collector).await
+}
+
+async fn upload_nightly_outbox(
+    data_dir: &Path,
+    destination: Arc<UploadDestination>,
+) -> Result<usize> {
+    upload_scoped(data_dir, destination, UploadScope::Nightly).await
+}
+
+#[cfg(test)]
+pub(crate) async fn upload_fixture(
+    data_dir: &Path,
+    destination: Arc<UploadDestination>,
+) -> Result<usize> {
+    upload_scoped(data_dir, destination, UploadScope::Fixture).await
+}
+
+async fn upload_scoped(
+    data_dir: &Path,
+    destination: Arc<UploadDestination>,
+    scope: UploadScope,
+) -> Result<usize> {
     let data = data_dir.to_path_buf();
     let fingerprint = destination.fingerprint.clone();
     let (lock, mut files) = tokio::task::spawn_blocking(move || -> Result<_> {
         let lock = lock_uploader(&data)?;
         bind_destination(&data, &fingerprint)?;
-        Ok((lock, pending_uploads(&data)?))
+        let journal = Journal::open_readonly(&data)?;
+        let scratch = journal.get_state("nightly.scratch")?.is_some();
+        let fenced = journal.get_state(verify_raw::nightly::FENCE)?.is_some();
+        match scope {
+            UploadScope::Collector => ensure!(!scratch, "collector cannot upload scratch data"),
+            UploadScope::Nightly => {
+                ensure!(scratch && !fenced, "nightly requires a scratch journal")
+            }
+            #[cfg(test)]
+            UploadScope::Fixture => {
+                ensure!(!scratch && !fenced, "fixture requires an unowned journal")
+            }
+        }
+        Ok((lock, pending_uploads(&data, &journal, scope)?))
     })
     .await??;
     // Capture the directory listing once: manifests discovered after this scan
@@ -611,27 +667,47 @@ fn read_upload_metadata(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn pending_uploads(data: &Path) -> Result<Vec<(String, std::path::PathBuf)>> {
-    let connection = rusqlite::Connection::open_with_flags(
-        data.join("archive.sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+fn historical_prefix_uploaded(journal: &Journal) -> Result<bool> {
+    let Some(boundary) = raw::bundle_boundary(journal)?.filter(|&n| n > 0) else {
+        return Ok(false);
+    };
+    let uploaded = journal
+        .get_state("raw_uploaded_sequence")?
+        .map(|value| value.parse::<i64>())
+        .transpose()?;
+    Ok(uploaded.is_some_and(|last| last >= boundary))
+}
+
+fn pending_uploads(
+    data: &Path,
+    journal: &Journal,
+    scope: UploadScope,
+) -> Result<Vec<(String, std::path::PathBuf)>> {
+    let connection = journal.connection();
+    // Old per-feed packs and manifests are immutable. Only bypass their
+    // directories once the verified upload cursor covers the whole prefix.
+    let history_verified =
+        matches!(scope, UploadScope::Collector) && historical_prefix_uploaded(journal)?;
+    let include = |key: &str, directory: bool| {
+        if history_verified
+            && directory
+            && matches!(key, "raw/v1/" | "quarantine/v1/" | "manifests/raw/v1/")
+        {
+            return false;
+        }
+        scope.includes(key, directory)
+    };
     let mut contains = connection.prepare("SELECT EXISTS(SELECT 1 FROM state WHERE key = ?1)")?;
     let outbox = data.join("outbox");
     let mut pending = Vec::new();
-    collect_pending(&outbox, &outbox, &mut contains, &mut pending)?;
-    let fenced = crate::journal::read_state(&connection, verify_raw::nightly::FENCE)?.is_some();
-    let scratch = crate::journal::read_state(&connection, "nightly.scratch")?.is_some();
-    if fenced || scratch {
-        pending.retain(|(key, _)| verify_raw::nightly::control::derived(key) == scratch);
-    }
+    collect_pending(&outbox, &outbox, &include, &mut contains, &mut pending)?;
     Ok(pending)
 }
 
 fn collect_pending(
     outbox: &Path,
     directory: &Path,
+    include: &impl Fn(&str, bool) -> bool,
     contains: &mut rusqlite::Statement<'_>,
     pending: &mut Vec<(String, std::path::PathBuf)>,
 ) -> Result<()> {
@@ -651,13 +727,16 @@ fn collect_pending(
         }
         let path = entry.path();
         let object = entry.file_type()?;
+        let key = path
+            .strip_prefix(outbox)?
+            .to_str()
+            .context("invalid outbox object path")?;
+        // Skip the other service's subtrees before any file-level receipt queries.
         if object.is_dir() {
-            collect_pending(outbox, &path, contains, pending)?;
-        } else if object.is_file() {
-            let key = path
-                .strip_prefix(outbox)?
-                .to_str()
-                .context("invalid outbox object path")?;
+            if include(&format!("{key}/"), true) {
+                collect_pending(outbox, &path, include, contains, pending)?;
+            }
+        } else if object.is_file() && include(key, false) {
             let known: bool = contains.query_row([format!("uploaded:{key}")], |row| row.get(0))?;
             if !known {
                 pending.push((key.to_owned(), path));
@@ -727,6 +806,61 @@ mod tests {
 
     const MANIFEST: &str = "manifests/parquet/example.json";
 
+    #[test]
+    fn skip_historical_subtrees_only_after_the_verified_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path();
+        let journal = Journal::open(data)?;
+        let scan = || pending_uploads(data, &journal, UploadScope::Collector);
+        for key in [
+            "raw/v1/body",
+            "quarantine/v1/bad",
+            "manifests/raw/v1/m",
+            "manifests/raw/v2/new",
+        ] {
+            raw::durable_write(&data.join("outbox").join(key), b"fixture")?;
+        }
+        assert_eq!(scan()?.len(), 4);
+        journal.set_state("raw_bundles_after_sequence", "123")?;
+        journal.set_state("raw_uploaded_sequence", "122")?;
+        assert_eq!(scan()?.len(), 4);
+        journal.set_state("raw_uploaded_sequence", "123")?;
+        let remaining = scan()?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, "manifests/raw/v2/new");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn each_uploader_only_visits_its_own_outputs() -> Result<()> {
+        let (dest, _) = memory_destination();
+        let dir = tempfile::tempdir()?;
+        let data = dir.path();
+        let journal = Journal::open(data)?;
+        let outbox = data.join("outbox");
+        for key in [
+            "raw/v2/pack",
+            "parquet/v1/shard",
+            MANIFEST,
+            "validation/reports/daily/v1/report.json",
+        ] {
+            raw::durable_write(&outbox.join(key), b"test")?;
+        }
+        // Unowned collectors can stage raw data but cannot publish derived files.
+        assert_eq!(upload_outbox(data, dest.clone()).await?, 1);
+        assert_eq!(
+            pending_uploads(data, &journal, UploadScope::Nightly)?.len(),
+            3
+        );
+        assert!(upload_nightly_outbox(data, dest.clone()).await.is_err());
+        journal.set_state(verify_raw::nightly::FENCE, "2026-12-16")?;
+        assert_eq!(upload_outbox(data, dest.clone()).await?, 0);
+        journal.set_state("nightly.scratch", "1")?;
+        assert!(upload_outbox(data, dest.clone()).await.is_err());
+        assert!(upload_nightly_outbox(data, dest).await.is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn daily_report_waits_for_verified_parquet_and_static_linkage() -> Result<()> {
         use serde_json::json;
@@ -765,7 +899,7 @@ mod tests {
             "static_linkage": { "sample": static_manifest.clone() }
         });
         raw::durable_write(&outbox.join(REPORT), &serde_json::to_vec(&report)?)?;
-        let first = upload_outbox(data.path(), destination("bucket", &store))
+        let first = upload_fixture(data.path(), destination("bucket", &store))
             .await
             .unwrap_err();
         assert!(
@@ -779,7 +913,7 @@ mod tests {
         ));
 
         raw::durable_write(&outbox.join(PARQUET), parquet)?;
-        let second = upload_outbox(data.path(), destination("bucket", &store))
+        let second = upload_fixture(data.path(), destination("bucket", &store))
             .await
             .unwrap_err();
         assert!(
@@ -802,7 +936,7 @@ mod tests {
             }))?,
         )?;
         assert_eq!(
-            upload_outbox(data.path(), destination("bucket", &store)).await?,
+            upload_fixture(data.path(), destination("bucket", &store)).await?,
             4
         );
         assert!(store.head(&ObjectPath::parse(REPORT)?).await.is_ok());
@@ -816,7 +950,7 @@ mod tests {
         let mut mismatch = report;
         mismatch["static_linkage"]["sample"]["unique_references"] = json!(2);
         raw::durable_write(&outbox.join(MISMATCH), &serde_json::to_vec(&mismatch)?)?;
-        let error = upload_outbox(data.path(), destination("bucket", &store))
+        let error = upload_fixture(data.path(), destination("bucket", &store))
             .await
             .unwrap_err();
         assert!(
@@ -872,7 +1006,7 @@ mod tests {
         let manifest = write_manifest(data.path(), &[(first, b"first"), (second, b"second")]);
         raw::durable_write(&outbox.join(first), b"first").unwrap();
 
-        let error = upload_outbox(data.path(), destination("bucket", &store))
+        let error = upload_fixture(data.path(), destination("bucket", &store))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("dependency not uploaded"));
@@ -882,13 +1016,13 @@ mod tests {
 
         raw::durable_write(&outbox.join(second), b"second").unwrap();
         assert_eq!(
-            upload_outbox(data.path(), destination("bucket", &store))
+            upload_fixture(data.path(), destination("bucket", &store))
                 .await
                 .unwrap(),
             2
         );
         assert_eq!(
-            upload_outbox(data.path(), destination("bucket", &store))
+            upload_fixture(data.path(), destination("bucket", &store))
                 .await
                 .unwrap(),
             0
@@ -911,7 +1045,7 @@ mod tests {
         let manifest = write_manifest(data.path(), &[(dependency, b"expected")]);
         raw::durable_write(&outbox.join(dependency), b"corrupt").unwrap();
 
-        let error = upload_outbox(data.path(), destination("bucket", &store))
+        let error = upload_fixture(data.path(), destination("bucket", &store))
             .await
             .unwrap_err();
         assert!(

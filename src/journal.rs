@@ -597,6 +597,43 @@ impl Journal {
         payload_path(&self.spool, hash)
     }
 
+    /// Hash and length are checked before the caller can publish a frame.
+    /// Decoding into a fixed buffer also bounds memory for very large feeds.
+    pub(crate) fn stream_payload(
+        &self,
+        hash: &str,
+        length: u64,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let file =
+            File::open(self.payload_path(hash)?).with_context(|| format!("open payload {hash}"))?;
+        let mut reader = zstd::stream::read::Decoder::new(&file)?;
+        let mut digest = Sha256::new();
+        let mut remaining = length;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buffer)
+                .with_context(|| format!("decompress payload {hash}"))?;
+            if n == 0 {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(n as u64)
+                .context("payload exceeds recorded length")?;
+            digest.update(&buffer[..n]);
+            out.write_all(&buffer[..n])?;
+        }
+        ensure!(
+            remaining == 0 && hex::encode(digest.finalize()) == hash,
+            "corrupt payload {hash}"
+        );
+        crate::release_file_cache(&file);
+        Ok(())
+    }
+
     pub fn read_payload(&self, hash: &str) -> Result<Vec<u8>> {
         self.read_payload_inner(hash, false)
     }
@@ -713,36 +750,6 @@ impl Journal {
         write_state(&self.db, key, value)
     }
 
-    /// Verify every receipt up to the proposed handoff, without pausing polls
-    /// or reading old payload files. The maintenance lock excludes other exporters.
-    pub(crate) fn verify_legacy_chain(&self, through: i64) -> Result<()> {
-        let mut stmt = self.db.prepare(
-            "SELECT key,value FROM state WHERE key GLOB 'uploaded:manifests/raw/*' ORDER BY key",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut last = 0_i64;
-        while let Some(row) = rows.next()? {
-            let key: String = row.get(0)?;
-            let receipt: crate::storage::UploadReceipt =
-                serde_json::from_str(&row.get::<_, String>(1)?)?;
-            let range = crate::raw::ManifestRange::parse(receipt.key.clone())?;
-            ensure!(
-                key.strip_prefix("uploaded:") == Some(receipt.key.as_str())
-                    && range.version == 1
-                    && range.digest == receipt.sha256
-                    && receipt.bytes > 0
-                    && last.checked_add(1) == Some(range.first),
-                "unproven raw receipt chain after {last}"
-            );
-            last = range.last;
-        }
-        ensure!(
-            last == through,
-            "raw receipt chain ends at {last}, expected {through}"
-        );
-        Ok(())
-    }
-
     /// Commit read-back evidence and its raw coverage cursor together. The caller
     /// must verify the remote object and manifest dependencies before this transition.
     pub(crate) fn commit_upload(
@@ -774,19 +781,18 @@ impl Journal {
         transaction.commit().context("commit verified upload")
     }
 
-    /// Find captures beyond the last completed compaction for this UTC date.
-    /// Evicting covered rows can lower the largest local sequence.
-    pub fn pending_compaction_sequence(&self, date: NaiveDate) -> Result<Option<i64>> {
+    /// Find new attempts since certification. Eviction can lower the largest
+    /// local sequence but may never roll back the certified watermark.
+    pub(crate) fn latest_after(&self, date: NaiveDate, covered: i64) -> Result<Option<i64>> {
         let (start, end) = partition_bounds(date)?;
-        let covered = read_sequence(&self.db, &format!("compacted:{date}"))?;
         self.db
             .query_row(
-                "SELECT MAX(sequence) FROM captures
+                "SELECT MAX(sequence) FROM captures INDEXED BY captures_scheduled
                  WHERE scheduled_at >= ?1 AND scheduled_at < ?2 AND sequence > ?3",
                 params![start, end, covered],
                 |row| row.get(0),
             )
-            .with_context(|| format!("read pending compaction captures for {date}"))
+            .with_context(|| format!("read uncertified captures for {date}"))
     }
 
     pub fn evicted_partitions(&self, date: NaiveDate) -> Result<Vec<EvictedPartition>> {
@@ -2019,7 +2025,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_ignores_partial_eviction_and_still_detects_late_captures() -> Result<()> {
+    fn certification_ignores_partial_eviction_and_still_detects_late_captures() -> Result<()> {
         let data = tempfile::tempdir()?;
         let mut journal = Journal::open(data.path())?;
         let marker = test_partition(2, 1);
@@ -2031,13 +2037,13 @@ mod tests {
         let evicted = capture(2_000, Some(archived));
         journal.commit(&local, None)?;
         journal.commit(&evicted, Some(archived))?;
-        assert_eq!(journal.pending_compaction_sequence(date)?, Some(2));
+        assert_eq!(journal.latest_after(date, 0)?, Some(2));
         let key = format!("compacted:{date}");
         journal.set_state(&key, "2")?;
         set_raw_cursors(&journal, 2)?;
         assert!(journal.evict_partition(&marker)?);
 
-        assert_eq!(journal.pending_compaction_sequence(date)?, None);
+        assert_eq!(journal.latest_after(date, 2)?, None);
         assert!(journal.evicted_partitions_needing_restore(None)?.is_empty());
         assert_eq!(journal.get_state(&key)?.as_deref(), Some("2"));
 
@@ -2045,7 +2051,7 @@ mod tests {
         late.agency_id = local.agency_id;
         late.feed_id = local.feed_id;
         journal.commit(&late, None)?;
-        assert_eq!(journal.pending_compaction_sequence(date)?, Some(3));
+        assert_eq!(journal.latest_after(date, 2)?, Some(3));
         assert_eq!(
             journal.evicted_partitions_needing_restore(None)?.as_slice(),
             std::slice::from_ref(&marker),
@@ -2055,7 +2061,7 @@ mod tests {
         journal.rehydrate_capture(&marker, 2, &evicted, Some(archived))?;
         journal.finish_rehydrating(&marker)?;
         assert!(journal.evicted_partitions(date)?.is_empty());
-        assert_eq!(journal.pending_compaction_sequence(date)?, Some(3));
+        assert_eq!(journal.latest_after(date, 2)?, Some(3));
         Ok(())
     }
 

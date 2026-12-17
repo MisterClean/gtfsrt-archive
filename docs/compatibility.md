@@ -87,15 +87,9 @@ and keeps source data. Source files are retained until both possible fetch-day
 generations cover the scheduled day. One blocked agency does not prevent
 preparing or publishing other agencies.
 
-```sh
-gtfsrt-archive compatible-export
-gtfsrt-archive upload
-gtfsrt-archive compatible-publish
-```
-
-These commands are also part of `run`'s supervised maintenance worker. Manual
-export and publication obtain the maintenance lock; do not run them against the
-live journal while its worker owns that lock.
+The [independent nightly service](runbooks.md#run-the-independent-nightly-service)
+builds and publishes realtime tables from certified B2 inputs. The collector
+can still publish the separate static schedule catalog.
 
 See [local retention](local-retention.md) for seven-day packed-source retention
 and [costs](costs.md) for capacity and cost assumptions.

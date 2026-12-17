@@ -1,0 +1,92 @@
+{
+  "measured_utc": "2026-12-17T04:57:21Z",
+  "baseline": "a69885202b2cbfd7702f1208358594ac953f5d37",
+  "baseline_writer": "v2 bundles enabled",
+  "candidate": "v2-only streaming exporter",
+  "environment": "macOS, /usr/bin/time -l maximum resident set size divided by 1048576, three separate exports per release build",
+  "fixture": {
+    "feeds": 67,
+    "slots_per_feed": 10,
+    "interval_seconds": 30,
+    "distinct_per_feed": 5,
+    "common_feed_sizes_kib": [
+      8,
+      64,
+      192
+    ],
+    "special_feed_sizes_mib": [
+      1,
+      8
+    ],
+    "body_generation": "Python random.Random(17), feed order per slot. Each new body repeats one random eighth eight times. Odd slots reuse the preceding even slot, starting at zero."
+  },
+  "check": "Every outbox .zst relative path and byte compared against the first baseline export for that fixture. SHA-256 covers contents concatenated in sorted path order.",
+  "comparison_passed": true,
+  "scope": "One synthetic raw export per process. Excludes live collection, upload, Linux file cache, Railway billing and nightly Parquet.",
+  "samples": [
+    {
+      "version": "baseline",
+      "feed_mib": 1,
+      "rss_mib": [
+        40.12,
+        40.27,
+        40.58
+      ],
+      "seconds": [
+        0.42,
+        0.4,
+        0.43
+      ],
+      "export_bytes": 4431654,
+      "sha256": "042461c9f3c361641096ea3da2e9aa2a809486e0a34c278ceec0f5f6e66a3190"
+    },
+    {
+      "version": "v2-only",
+      "feed_mib": 1,
+      "rss_mib": [
+        34.78,
+        34.98,
+        35.06
+      ],
+      "seconds": [
+        0.74,
+        0.3,
+        0.28
+      ],
+      "export_bytes": 4431654,
+      "sha256": "042461c9f3c361641096ea3da2e9aa2a809486e0a34c278ceec0f5f6e66a3190"
+    },
+    {
+      "version": "baseline",
+      "feed_mib": 8,
+      "rss_mib": [
+        116.02,
+        114.83,
+        116.02
+      ],
+      "seconds": [
+        0.79,
+        0.72,
+        0.74
+      ],
+      "export_bytes": 9022230,
+      "sha256": "587a3fd03193131a705ca4349d318de31c1cfe5dabc49df55cc651d818517795"
+    },
+    {
+      "version": "v2-only",
+      "feed_mib": 8,
+      "rss_mib": [
+        45.72,
+        45.84,
+        47.42
+      ],
+      "seconds": [
+        0.51,
+        0.48,
+        0.48
+      ],
+      "export_bytes": 9022230,
+      "sha256": "587a3fd03193131a705ca4349d318de31c1cfe5dabc49df55cc651d818517795"
+    }
+  ]
+}

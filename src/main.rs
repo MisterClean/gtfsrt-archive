@@ -1,14 +1,14 @@
 mod journal_cache;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 use fs2::FileExt;
 use gtfsrt_archive::{
     archive, collector,
     config::{Config, Profile},
     journal::Journal,
-    monitoring, poll_pressure, raw, reporting, static_gtfs, storage, supervisor, worker_benchmark,
+    monitoring, poll_pressure, raw, static_gtfs, storage, supervisor,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -46,9 +46,9 @@ struct Cli {
 enum Commands {
     /// Supervisor: collector plus lower-priority maintenance process.
     Run,
-    /// Collect only (no uploads or compaction).
+    /// Collect only, without the background worker.
     Collect,
-    /// Background exports, uploads, static checks and daily compaction.
+    /// Upload raw bundles, seal nightly inputs and import verified results.
     Worker {
         /// Refresh the archive's projected GTFS schedule catalog after uploads.
         #[arg(long, env = "ARCHIVE_PUBLISH_COMPATIBLE_SCHEDULES")]
@@ -89,20 +89,10 @@ enum Commands {
     StaticReport {
         manifest: PathBuf,
     },
-    /// Queue a switch to v2 bundles after the existing worker verifies the v1 boundary.
-    RequestRawBundles,
     /// Read back the v1/v2 boundary from B2 and verify every body and attempt.
     VerifyBoundary,
     Export,
     Upload,
-    Compact {
-        #[arg(long)]
-        date: NaiveDate,
-    },
-    /// Prepare all closed fetch-day query files from committed lossless sources.
-    CompatibleExport,
-    /// Publish verified query files and catalogs to the compatible B2 namespace.
-    CompatiblePublish,
     /// Publish versioned schedule tables from the already archived static GTFS ZIPs.
     CompatibleSchedules,
     /// Stream compatible archive objects over an authenticated, read-only HTTP endpoint.
@@ -139,11 +129,6 @@ enum Commands {
         input: PathBuf,
         work_dir: PathBuf,
         trial: String,
-    },
-    /// Write an immutable quality and cost report for one closed UTC day.
-    DailyReport {
-        #[arg(long)]
-        date: NaiveDate,
     },
     Status,
     /// Inspect object-level retention eligibility; this command never deletes data.
@@ -311,10 +296,6 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 serde_json::to_string_pretty(&storage::verify_boundary(&store).await?)?
             );
         }
-        Commands::RequestRawBundles => {
-            raw::request_bundles(&cli.data_dir)?;
-            println!("Raw bundle request recorded. Check status for the committed boundary.");
-        }
         Commands::Export => {
             let _lock = maintenance_lock(&cli.data_dir)?;
             let journal = Journal::open(&cli.data_dir)?;
@@ -326,40 +307,6 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 "{} objects verified",
                 storage::upload_outbox(&cli.data_dir, storage::require_store()?).await?
             );
-        }
-        Commands::Compact { date } => {
-            let _lock = maintenance_lock(&cli.data_dir)?;
-            if let Some(store) = storage::from_env()? {
-                storage::hydrate_for_compaction(&cli.data_dir, store.as_ref(), Some(*date)).await?;
-            }
-            let paths = archive::compact_day(
-                &Journal::open(&cli.data_dir)?,
-                &cli.data_dir.join("outbox"),
-                *date,
-            )?;
-            for path in paths {
-                println!("{}", path.display());
-            }
-        }
-        Commands::CompatibleExport => {
-            let _lock = maintenance_lock(&cli.data_dir)?;
-            let config = load_config(&cli)?;
-            let store = storage::from_env()?;
-            let mut count = 0;
-            while storage::prepare_compatibility(&cli.data_dir, &config, store.as_deref()).await? {
-                count += 1;
-            }
-            println!("{count} compatible agency/days prepared");
-        }
-        Commands::CompatiblePublish => {
-            let _lock = maintenance_lock(&cli.data_dir)?;
-            let count = storage::publish_compatibility(
-                &cli.data_dir,
-                &load_config(&cli)?,
-                storage::require_store()?,
-            )
-            .await?;
-            println!("{count} compatible agency/days published and verified");
         }
         Commands::CompatibleSchedules => {
             let destination = storage::require_store()?;
@@ -436,23 +383,6 @@ async fn dispatch(cli: Cli) -> Result<()> {
             work_dir,
             trial,
         } => archive::benchmark_trial(input, work_dir, trial)?,
-        Commands::DailyReport { date } => {
-            let _lock = maintenance_lock(&cli.data_dir)?;
-            let store = storage::from_env()?;
-            match reporting::write_daily_report(
-                &cli.data_dir,
-                &load_config(&cli)?,
-                store.as_deref(),
-                *date,
-            )
-            .await?
-            {
-                Some(path) => println!("{}", path.display()),
-                None => {
-                    bail!("daily report is held until verified analytical coverage is available")
-                }
-            }
-        }
         Commands::Status => println!("{}", serde_json::to_string_pretty(&health(&cli.data_dir)?)?),
         Commands::Retention {
             after,
@@ -619,35 +549,17 @@ async fn worker(
     const SCHEDULE_REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
     storage::enable_compatibility(&data, &config)?;
     let store = storage::from_env()?;
-    if store.is_none() {
-        tracing::warn!(
-            "B2 not configured; durable local collection and compaction continue; no remote backup yet"
-        );
-    }
+    raw::ensure_bundle_writer(&Journal::open(&data)?)?;
     let requested = std::env::var("ARCHIVE_NIGHTLY_HANDOFF")
         .ok()
-        .map(|v| v.parse::<NaiveDate>())
+        .map(|date| date.parse::<NaiveDate>())
         .transpose()?;
-    let fenced = match storage::collector_is_fenced(&data, requested) {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::error!(%error,"publication handoff deferred");
-            storage::collector_is_fenced(&data, None)?
-        }
-    };
-    let nightly_from = if fenced {
-        Some(
-            Journal::open_readonly(&data)?
-                .get_state("nightly.owner.v2")?
-                .context("missing publishing fence")?
-                .parse::<NaiveDate>()?,
-        )
-    } else {
-        std::env::var("ARCHIVE_NIGHTLY_FROM")
-            .ok()
-            .map(|s| s.parse::<NaiveDate>())
-            .transpose()?
-    };
+    let nightly_from = storage::nightly_start(&data, requested)?;
+    if store.is_none() {
+        tracing::warn!("B2 unavailable, collecting and staging raw bundles locally");
+    } else if nightly_from.is_none() {
+        tracing::warn!("raw uploads only, no nightly start date recorded");
+    }
     let static_config = config.clone();
     let static_data = data.clone();
     let static_token = shutdown.clone();
@@ -661,9 +573,8 @@ async fn worker(
     // Background jobs can request immediate uploads without moving the next
     // five-minute raw deadline or producing a second, almost-empty raw page.
     let mut follow_up = false;
-    let mut background = tokio::task::JoinSet::new();
+    let mut background = tokio::task::JoinSet::<Result<bool>>::new();
     let mut journal_cache = journal_cache::JournalCache::default();
-    let mut prefer_report = true;
     let mut schedule_refresh_due = publish_compatible_schedules.then(Instant::now);
     loop {
         tokio::select! {
@@ -675,14 +586,13 @@ async fn worker(
             }
             Some(result) = background.join_next(), if !background.is_empty() => {
                 match result? {
-                    Ok(worked) => {
-                        prefer_report = worked;
-                        if worked { follow_up = true; }
-                    },
-                    Err(error) => {
-                        prefer_report = false;
-                        tracing::error!(error=%format!("{error:#}"), "background maintenance failed; previous generations retained");
-                    },
+                    Ok(sealed) => {
+                        follow_up |= sealed;
+                        if !follow_up && !poll_pressure::active(&data) {
+                            journal_cache.maintain(&data).await;
+                        }
+                    }
+                    Err(error) => tracing::error!(error=%format!("{error:#}"), "nightly input maintenance failed; retaining local data"),
                 }
             }
             _ = async { if !follow_up { interval.tick().await; } } => {
@@ -711,97 +621,51 @@ async fn worker(
                         Ok(None) => {},
                         Err(error) => tracing::error!(error=%format!("{error:#}"), "remote restore audit failed; retention remains disabled"),
                     }
-                    if std::env::var("ARCHIVE_RAW_BUNDLES").as_deref() == Ok("1")
-                        && let Err(error) = request_verified_switch(&data)
-                    {
-                        tracing::warn!(%error, "raw bundle activation deferred, polling continues");
+                    if !background.is_empty() || poll_pressure::active(&data) {
+                        continue;
                     }
-                    if background.is_empty() {
-                        if fenced {
-                            if let Err(error)=storage::import_nightly(&data,store).await {
-                                tracing::error!(%error,"nightly import failed, retaining local inputs");
-                            }
-                        } else {
-                        match storage::publish_compatibility(&data, &config, Arc::clone(store)).await {
-                            Ok(count) if count > 0 => tracing::info!(count, "compatible archive published and verified"),
-                            Ok(_) => {},
-                            Err(error) => tracing::error!(error=%format!("{error:#}"), "compatible publication failed; source cleanup remains gated"),
+                    if nightly_from.is_some()
+                        && let Err(error) = storage::import_nightly(&data, store).await {
+                        tracing::error!(error=%format!("{error:#}"), "nightly import failed, retaining local inputs");
+                    }
+                    if poll_pressure::active(&data) {
+                        continue;
+                    }
+                    if schedule_refresh_due.is_some_and(|due| Instant::now() >= due) {
+                        if let Err(error) = refresh_worker_schedules(&data, store, &config).await {
+                            tracing::error!(error=%format!("{error:#}"), "compatible schedule refresh failed");
                         }
+                        schedule_refresh_due = Some(Instant::now() + SCHEDULE_REFRESH_INTERVAL);
+                    }
+                    if let Some(first) = nightly_from {
+                        if poll_pressure::active(&data) {
+                            continue;
+                        }
+                        match storage::prune_local_cache(&data, store.as_ref()).await {
+                            Ok(report) => tracing::info!(report=%serde_json::to_string(&report)?, "local cache maintenance complete"),
+                            Err(error) => tracing::error!(error=%format!("{error:#}"), "local cache cleanup failed; remote history retained"),
                         }
                         if poll_pressure::active(&data) {
                             continue;
                         }
-                        if schedule_refresh_due.is_some_and(|due| Instant::now() >= due) {
-                            if let Err(error) = refresh_worker_schedules(&data, store, &config).await {
-                                tracing::error!(error=%format!("{error:#}"), "compatible schedule refresh failed");
-                            }
-                            schedule_refresh_due = Some(Instant::now() + SCHEDULE_REFRESH_INTERVAL);
-                        }
-                        if poll_pressure::active(&data) {
-                            continue;
-                        }
-                        let defer_cleanup = if prefer_report {
-                            reporting::needs_daily_reports(&data)
-                        } else {
-                            Ok(false)
-                        };
-                        match defer_cleanup {
-                            Ok(false) => match storage::prune_local_cache(&data, store.as_ref()).await {
-                                Ok(report) => tracing::info!(report=%serde_json::to_string(&report)?, "local cache maintenance complete"),
-                                Err(error) => tracing::error!(error=%format!("{error:#}"), "local cache cleanup failed; remote history retained"),
-                            },
-                            Ok(true) => {},
-                            Err(error) => tracing::error!(error=%format!("{error:#}"), "daily coverage check failed; local cache retained"),
-                        }
-                        if poll_pressure::active(&data) {
-                            continue;
-                        }
+                        // A late capture can invalidate a previously imported day.
                         if let Err(error) = storage::hydrate_pending_compactions(&data, store.as_ref(), compact_before).await {
-                            tracing::error!(error=%format!("{error:#}"), "compaction recovery failed; continuing raw collection and uploads");
+                            tracing::error!(error=%format!("{error:#}"), "late capture recovery failed; retaining raw inputs");
                             continue;
                         }
-                    }
-                }
-                if background.is_empty() && !poll_pressure::active(&data) {
-                    journal_cache.maintain(&data).await;
-                    let dir = data.clone();
-                    let report_config = config.clone();
-                    let report_store = store.clone();
-                    background.spawn(async move {
-                        if let Some(first) = nightly_from {
-                            let seal_dir=dir.clone();
-                            let seal_config=report_config.clone();
-                            match tokio::task::spawn_blocking(move || storage::prepare_nightly_inputs(&seal_dir,&seal_config,first,compact_before)).await? {
-                                Ok(true)=>return Ok(true),
-                                Ok(false)=>{},
-                                Err(error)=>tracing::error!(%error,"unable to certify nightly input"),
+                        if poll_pressure::active(&data) {
+                            continue;
+                        }
+                        let dir = data.clone();
+                        let config = config.clone();
+                        background.spawn_blocking(move || -> Result<bool> {
+                            if storage::prepare_nightly_inputs(&dir, &config, first, compact_before)? {
+                                return Ok(true);
                             }
-                        }
-                        if fenced {
-                            tokio::task::spawn_blocking(move || Journal::open(&dir)?.compact_verified_pages()).await??;
-                            return Ok(false);
-                        }
-                        let compact_dir = dir.clone();
-                        if tokio::task::spawn_blocking(move || compact_pending_days(&compact_dir, compact_before)).await?? {
-                            // Publish the new Parquet before deriving reports from its coverage.
-                            return Ok(true);
-                        }
-                        if poll_pressure::active(&dir) {
-                            return Ok(false);
-                        }
-                        match storage::prepare_compatibility_before(&dir, &report_config, report_store.as_deref(), compact_before).await {
-                            Ok(true) => return Ok(true),
-                            Ok(false) => {},
-                            Err(error) => tracing::error!(error=%format!("{error:#}"), "compatible export has blocked partitions; continuing daily reporting"),
-                        }
-                        if poll_pressure::active(&dir) {
-                            return Ok(false);
-                        }
-                        if reporting::write_daily_reports(&dir, &report_config, report_store.as_deref()).await? {
-                            return Ok(true);
-                        }
-                        worker_benchmark::run_requested_before(&dir, compact_before).await
-                    });
+                            Journal::open(&dir)?.compact_verified_pages()?;
+                            Ok(false)
+                        });
+                    }
                 }
             }
         }
@@ -829,38 +693,6 @@ async fn refresh_worker_schedules(
         failed_versions = summary.failed_versions,
         "compatible schedule refresh finished"
     );
-    Ok(())
-}
-
-// A deployment can queue the same request as the operator command. Only
-// the maintenance writer changes the format, on its next eligible page.
-fn request_verified_switch(data: &Path) -> Result<()> {
-    let journal = Journal::open_readonly(data)?;
-    if raw::bundles_requested(&journal)? || raw::bundle_boundary(&journal)?.is_some() {
-        return Ok(());
-    }
-    let audit: storage::RestoreAudit = serde_json::from_str(
-        &journal
-            .get_state(storage::RESTORE_AUDIT_STATE)?
-            .context("missing restore audit")?,
-    )?;
-    let age = Utc::now().signed_duration_since(audit.completed_at);
-    anyhow::ensure!(
-        age >= chrono::Duration::zero()
-            && age <= chrono::Duration::hours(36)
-            && matches!(audit.parquet, storage::ParquetRestore::Verified { .. })
-            && audit
-                .raw_samples
-                .iter()
-                .any(|s| s.valid_capture && s.protobuf_valid),
-        "waiting for recent verified raw and replay restore samples"
-    );
-    anyhow::ensure!(
-        maintenance_has_space(data)? && !journal.offline_recovery_pending(0, i64::MAX)?,
-        "disk reserve or offline recovery prevents activation"
-    );
-    raw::request_bundles(data)?;
-    tracing::info!(audit_date=%audit.date, "verified raw bundle request recorded");
     Ok(())
 }
 
@@ -939,54 +771,6 @@ fn log_container_memory() {
     );
 }
 
-/// Runs independently of the five-minute export/upload loop. Cache eviction and
-/// rehydration wait until this job finishes, so its immutable inputs stay local.
-fn compact_pending_days(data: &Path, compact_before: NaiveDate) -> Result<bool> {
-    let journal = Journal::open(data)?;
-    let mut worked = false;
-    let db = rusqlite::Connection::open(data.join("archive.sqlite"))?;
-    let oldest: Option<i64> =
-        db.query_row("SELECT MIN(scheduled_at) FROM captures", [], |r| r.get(0))?;
-    if let Some(oldest) = oldest {
-        let mut date = chrono::DateTime::from_timestamp_millis(oldest)
-            .context("invalid journal timestamp")?
-            .date_naive();
-        // A sequence watermark detects late captures for already compacted days.
-        while date < compact_before {
-            let start = date
-                .and_hms_opt(0, 0, 0)
-                .context("invalid date")?
-                .and_utc()
-                .timestamp_millis();
-            let next = date
-                .checked_add_days(Days::new(1))
-                .context("date overflow")?;
-            let end = next
-                .and_hms_opt(0, 0, 0)
-                .context("invalid date")?
-                .and_utc()
-                .timestamp_millis();
-            if journal.offline_recovery_pending(start, end)? {
-                tracing::info!(%date, "daily compaction waiting for durable outage-gap recovery");
-                date = next;
-                continue;
-            }
-            if let Some(watermark) = journal.pending_compaction_sequence(date)? {
-                if !maintenance_has_space(data)? {
-                    tracing::error!("disk pressure: compaction paused to protect collection");
-                    break;
-                }
-                let started = Instant::now();
-                let manifests = archive::compact_day(&journal, &data.join("outbox"), date)?;
-                journal.set_state(&format!("compacted:{date}"), &watermark.to_string())?;
-                worked = true;
-                tracing::info!(%date,count=manifests.len(),elapsed_seconds=started.elapsed().as_secs_f64(),"daily Parquet committed locally");
-            }
-            date = next;
-        }
-    }
-    Ok(worked)
-}
 fn maintenance_has_space(data: &Path) -> Result<bool> {
     let free = fs2::available_space(data)?;
     let total = fs2::total_space(data)?;
@@ -1081,7 +865,7 @@ fn health(data: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::json!({
         "timestamp": now,
         "metrics_window_start_ms": since,
-        "raw_bundles_requested":raw::bundles_requested(&journal)?,
+        "nightly_owner_since":journal.get_state("nightly.owner.v2")?,
         "raw_bundles_after_sequence":raw::bundle_boundary(&journal)?,
         "raw_uploaded_sequence":uploaded_sequence,
         "captures": stats.total_captures,
@@ -1134,6 +918,30 @@ async fn serve_health(data: PathBuf, shutdown: CancellationToken) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_nightly_job_can_start_realtime_publication() {
+        for retired in [
+            "request-raw-bundles",
+            "compact",
+            "daily-report",
+            "compatible-export",
+            "compatible-publish",
+        ] {
+            assert!(Cli::try_parse_from(["gtfsrt-archive", retired]).is_err());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "gtfsrt-archive",
+                "nightly",
+                "--once",
+                "--publish",
+                "--from",
+                "2026-12-16"
+            ])
+            .is_ok()
+        );
+    }
 
     #[test]
     fn rehearsal_only_runs_as_a_read_only_shadow() {

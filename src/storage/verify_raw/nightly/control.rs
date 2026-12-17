@@ -3,23 +3,23 @@ use std::io::Read;
 use super::*;
 use crate::reporting;
 
+pub(crate) const DERIVED: &[&str] = &[
+    "parquet/",
+    "manifests/parquet/",
+    "compat/",
+    "manifests/compat/",
+    "validation/static-linkage/",
+    "manifests/static-linkage/",
+    DAILY_REPORT_PREFIX,
+];
+
 pub(crate) fn derived(key: &str) -> bool {
-    [
-        "parquet/",
-        "manifests/parquet/",
-        "compat/",
-        "manifests/compat/",
-        "validation/static-linkage/",
-        "manifests/static-linkage/",
-        DAILY_REPORT_PREFIX,
-    ]
-    .iter()
-    .any(|prefix| key.starts_with(prefix))
+    DERIVED.iter().any(|prefix| key.starts_with(prefix))
 }
 
 /// Persist the publishing fence before admitting any maintenance work. A
 /// missing environment variable after restart may never undo the handoff.
-pub fn collector_is_fenced(data: &Path, requested: Option<NaiveDate>) -> Result<bool> {
+pub fn nightly_start(data: &Path, requested: Option<NaiveDate>) -> Result<Option<NaiveDate>> {
     let journal = Journal::open(data)?;
     if let Some(recorded) = journal.get_state(FENCE)? {
         let date = recorded.parse::<NaiveDate>()?;
@@ -27,10 +27,10 @@ pub fn collector_is_fenced(data: &Path, requested: Option<NaiveDate>) -> Result<
             requested.is_none_or(|d| d == date),
             "publishing fence cannot be moved"
         );
-        return Ok(true);
+        return Ok(Some(date));
     }
     let Some(first) = requested else {
-        return Ok(false);
+        return Ok(None);
     };
     let _lock = storage::lock_uploader(data)?;
     ensure!(
@@ -45,9 +45,7 @@ pub fn collector_is_fenced(data: &Path, requested: Option<NaiveDate>) -> Result<
         "previous report missing"
     );
     ensure!(
-        !storage::pending_uploads(data)?
-            .iter()
-            .any(|(k, _)| derived(k)),
+        storage::pending_uploads(data, &journal, storage::UploadScope::Nightly)?.is_empty(),
         "derived uploads must be drained"
     );
     let pending: bool = journal.connection().query_row(
@@ -59,15 +57,27 @@ pub fn collector_is_fenced(data: &Path, requested: Option<NaiveDate>) -> Result<
     ensure!(!pending, "compatible publication still pending");
     journal.set_state(FENCE, &first.to_string())?;
     tracing::info!(%first,"collector realtime publishing fenced");
-    Ok(true)
+    Ok(Some(first))
 }
 
 pub(super) fn receipts(journal: &Journal, pattern: &str) -> Result<Vec<UploadReceipt>> {
+    let mut entries = Vec::new();
+    visit_receipts(journal, pattern, |receipt| {
+        entries.push(receipt);
+        Ok(())
+    })?;
+    Ok(entries)
+}
+
+fn visit_receipts(
+    journal: &Journal,
+    pattern: &str,
+    mut visit: impl FnMut(UploadReceipt) -> Result<()>,
+) -> Result<()> {
     let mut stmt = journal
         .connection()
         .prepare("SELECT key,value FROM state WHERE key GLOB ?1 ORDER BY key")?;
     let mut rows = stmt.query([pattern])?;
-    let mut entries = Vec::new();
     while let Some(row) = rows.next()? {
         let value: UploadReceipt = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
         ensure!(
@@ -76,9 +86,9 @@ pub(super) fn receipts(journal: &Journal, pattern: &str) -> Result<Vec<UploadRec
                 && value.sha256.len() == 64,
             "invalid input receipt"
         );
-        entries.push(value);
+        visit(value)?;
     }
-    Ok(entries)
+    Ok(())
 }
 
 pub(super) fn seal(
@@ -86,7 +96,6 @@ pub(super) fn seal(
     journal: &Journal,
     config: &Config,
     date: NaiveDate,
-    owner: &str,
 ) -> Result<Day> {
     let (start, end) = reporting::bounds(date)?;
     ensure!(
@@ -106,7 +115,7 @@ pub(super) fn seal(
             .get_state(storage::DESTINATION_STATE)?
             .context("unbound collector")?,
         config: signature(config)?,
-        owner: owner.into(),
+        owner: "nightly".into(),
         plans,
         manifests: Vec::new(),
         versions: receipts(journal, "uploaded:static/*/versions/*")?,
@@ -122,7 +131,11 @@ pub(super) fn seal(
         "raw day not yet uploaded"
     );
     let mut cursor = 0_i64;
-    for receipt in receipts(journal, "uploaded:manifests/raw/*")? {
+    // Validate the chain in sequence order without retaining years of receipts.
+    visit_receipts(journal, "uploaded:manifests/raw/*", |receipt| {
+        if cursor >= last {
+            return Ok(());
+        }
         let range = ManifestRange::parse(receipt.key.clone())?;
         ensure!(
             range.digest == receipt.sha256 && cursor.checked_add(1) == Some(range.first),
@@ -132,10 +145,8 @@ pub(super) fn seal(
         if cursor >= first {
             day.manifests.push(receipt);
         }
-        if cursor >= last {
-            break;
-        }
-    }
+        Ok(())
+    })?;
     ensure!(cursor >= last, "incomplete raw chain for {date}");
     Ok(day)
 }
@@ -149,47 +160,30 @@ pub fn prepare_nightly_inputs(
     cutoff: NaiveDate,
 ) -> Result<bool> {
     let journal = Journal::open(data)?;
-    let fence = journal
-        .get_state(FENCE)?
-        .map(|s| s.parse::<NaiveDate>())
-        .transpose()?;
+    ensure!(
+        journal.get_state(FENCE)?.as_deref() == Some(&first.to_string()),
+        "certification requires the recorded nightly owner date"
+    );
     let mut date = first;
     while date < cutoff {
-        let (start, end) = reporting::bounds(date)?;
-        let last: Option<i64> = journal.connection().query_row(
-            "SELECT MAX(sequence) FROM captures INDEXED BY captures_scheduled WHERE scheduled_at>=?1 AND scheduled_at<?2",
-            [start, end],
-            |r| r.get(0),
-        )?;
         let state = format!("nightly.input.{date}");
-        let existing = journal.get_state(&state)?;
-        if let Some(last) = last
-            && existing
-                .as_deref()
-                .and_then(|s| s.split_once('|'))
-                .and_then(|(v, _)| v.parse::<i64>().ok())
-                .is_none_or(|v| v < last)
-        {
-            let owner = if fence.is_some_and(|f| date >= f) {
-                "nightly"
-            } else {
-                "collector"
-            };
-            if owner == "collector"
-                && journal
-                    .get_state(&format!("report.daily.v1.{date}"))?
-                    .is_none()
-            {
-                return Ok(false);
-            }
-            let day = seal(data, &journal, config, date, owner)?;
+        let covered = match journal.get_state(&state)? {
+            Some(value) => value
+                .split_once('|')
+                .context("invalid nightly input marker")?
+                .0
+                .parse::<i64>()?,
+            None => 0,
+        };
+        if let Some(last) = journal.latest_after(date, covered)? {
+            let day = seal(data, &journal, config, date)?;
             reporting::check_slots(&journal, config, date)?;
             ensure!(day.last()? == last, "input changed while sealing {date}");
             let bytes = zstd::stream::encode_all(serde_json::to_vec(&day)?.as_slice(), 3)?;
             let key = day.key(&sha256(&bytes))?;
             raw::durable_write(&data.join("outbox").join(&key), &bytes)?;
             journal.set_state(&state, &format!("{last}|{key}"))?;
-            tracing::info!(%date,%owner,last,"sealed nightly raw input");
+            tracing::info!(%date,owner=%day.owner,last,"sealed nightly raw input");
             return Ok(true);
         }
         date = date.succ_opt().context("input date overflow")?;

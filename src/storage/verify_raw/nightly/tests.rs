@@ -59,7 +59,6 @@ async fn checkpoint_is_frozen_before_export_and_requires_verified_coverage() -> 
     let mut j = Journal::open(data)?;
     let date = "2026-10-02".parse()?;
     let (dest, store) = storage::memory_destination();
-    raw::request_bundles(data)?;
     j.commit(&row(&config, "first", date)?, Some(EMPTY))?;
     raw::export_page(&j, &outbox)?;
     storage::upload_outbox(data, dest.clone()).await?;
@@ -94,6 +93,30 @@ async fn checkpoint_is_frozen_before_export_and_requires_verified_coverage() -> 
     assert!(value["scheduler"].get("unrelated").is_none());
     assert!(value["pending"].get("pending").is_some());
     assert_eq!(j.latest_sequence()?, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_input_waits_until_the_deadline_and_never_publishes() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (dest, store) = storage::memory_destination();
+    let config = config()?;
+    let today = Utc::now().date_naive();
+    process(
+        scratch.path(),
+        &config,
+        &dest,
+        Some(&dest),
+        today,
+        today.succ_opt().unwrap(),
+    )
+    .await?;
+    let overdue = today - chrono::Duration::days(2);
+    let error = process(scratch.path(), &config, &dest, Some(&dest), overdue, today)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("missing certified input"));
+    assert!(list_optional(&store, COMPLETE).await?.is_empty());
     Ok(())
 }
 
@@ -154,19 +177,21 @@ async fn independent_nightly_rebuild_publish_retry_shadow_and_import() -> Result
     j.commit(&row(&config, "yesterday", prior)?, Some(EMPTY))?;
     raw::export_page(&j, &outbox)?;
     archive::compact_test_day(&j, &outbox, prior)?;
-    storage::upload_outbox(data, dest.clone()).await?;
+    storage::upload_fixture(data, dest.clone()).await?;
     reporting::write_daily_report(data, &config, None, prior)
         .await?
         .context("no previous report")?;
     while publication::prepare_between(data, &config, None, prior, date).await? {}
-    storage::upload_outbox(data, dest.clone()).await?;
+    storage::upload_fixture(data, dest.clone()).await?;
     storage::publish_compatibility(data, &config, dest.clone()).await?;
-    raw::request_bundles(data)?;
     j.commit(&row(&config, "today", date)?, Some(EMPTY))?;
     raw::export_page(&j, &outbox)?;
     storage::upload_outbox(data, dest.clone()).await?;
+    assert!(prepare_nightly_inputs(data, &config, date, next).is_err());
     j.set_state(FENCE, &date.to_string())?;
-    assert!(collector_is_fenced(data, None)?);
+    assert_eq!(nightly_start(data, None)?, Some(date));
+    assert!(nightly_start(data, Some(next)).is_err());
+    assert!(prepare_nightly_inputs(data, &config, prior, next).is_err());
     assert!(
         storage::publish_compatibility(data, &config, dest.clone())
             .await
@@ -183,12 +208,12 @@ async fn independent_nightly_rebuild_publish_retry_shadow_and_import() -> Result
     assert_eq!(day.manifests.len(), 1);
     assert!(day.manifests[0].key.starts_with("manifests/raw/v2/"));
     assert_eq!(j.compact_verified_pages()?, 0);
-    let original = j.captures_after(1, 2)?;
+    let original = j.captures_after(0, 2)?;
     let health = j.capture_health(0)?;
     storage::audit::audit_for_day(data, &dest, Utc::now().date_naive(), |_| Ok(0))
         .await?
         .context("missing restore proof")?;
-    assert_eq!(j.compact_verified_pages()?, 1);
+    assert_eq!(j.compact_verified_pages()?, 2);
     assert_eq!(j.compact_verified_pages()?, 0);
     let reopened = Journal::open_readonly(data)?;
     let small: String =
@@ -196,9 +221,9 @@ async fn independent_nightly_rebuild_publish_retry_shadow_and_import() -> Result
             .query_row("SELECT record FROM captures WHERE sequence=2", [], |r| {
                 r.get(0)
             })?;
-    assert!(small.len() < serde_json::to_vec(&original[0].1)?.len());
+    assert!(small.len() < serde_json::to_vec(&original[1].1)?.len());
     assert_eq!(
-        serde_json::to_vec(&reopened.captures_after(1, 2)?)?,
+        serde_json::to_vec(&reopened.captures_after(0, 2)?)?,
         serde_json::to_vec(&original)?
     );
     assert_eq!(

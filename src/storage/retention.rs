@@ -795,7 +795,7 @@ mod tests {
     use super::*;
     use crate::journal::Journal;
     use crate::model::{Capture, sha256};
-    use crate::storage::{UploadDestination, audit::audit_for_day, upload_outbox};
+    use crate::storage::{UploadDestination, audit::audit_for_day, upload_fixture};
 
     const VALID: &[u8] = b"\x0a\x07\x0a\x032.0\x18\x01";
     const INVALID: &[u8] = b"\x0a\x07\x0a";
@@ -865,7 +865,7 @@ mod tests {
                 "static_linkage": {"sample": null},
             }))?,
         )?;
-        upload_outbox(data.path(), Arc::clone(&destination)).await?;
+        upload_fixture(data.path(), Arc::clone(&destination)).await?;
 
         let now = Utc::now();
         let mature = now + TimeDelta::days(31);
@@ -977,7 +977,7 @@ mod tests {
         assert!(outbox.join(&raw.key).is_file());
         assert!(store.head(&ObjectPath::parse(&raw.key)?).await.is_ok());
 
-        let manifest = raw::list_files(&outbox.join("manifests/raw/v1"))?
+        let manifest = raw::list_files(&outbox.join("manifests/raw/v2"))?
             .pop()
             .unwrap();
         fs::remove_file(manifest)?;

@@ -13,7 +13,7 @@ use crate::{
 };
 use serde::Serialize;
 
-pub use control::{collector_is_fenced, prepare_nightly_inputs};
+pub use control::{nightly_start, prepare_nightly_inputs};
 pub use publish::import_nightly;
 
 const INPUTS: &str = "control/v2/days";
@@ -204,28 +204,18 @@ async fn process(
 ) -> Result<()> {
     let mut date = from;
     while date < cutoff {
-        if writer.is_none()
-            && Utc::now().timestamp_millis() < archive::schedule::parquet_deadline_ms(date)?
-            && optional_reference(input.store.as_ref(), date)
-                .await?
-                .is_none()
-        {
-            tracing::info!(%date, "waiting for collector report before shadow replay");
-            return Ok(());
-        }
-        if let Some((key, day)) = control::latest(input, date).await? {
-            ensure!(
-                day.config == signature(config)?,
-                "configuration changed for {date}"
-            );
-            run_day(work, config, input, writer, &key, &day).await?;
-        } else if writer.is_some() {
+        let Some((key, day)) = control::latest(input, date).await? else {
+            if Utc::now().timestamp_millis() < archive::schedule::parquet_deadline_ms(date)? {
+                tracing::info!(%date, "waiting for certified nightly input");
+                return Ok(());
+            }
             anyhow::bail!("missing certified input for {date}");
-        } else {
-            // The bridge may still own publication. Verify the first complete
-            // report from each day without ever granting shadow write access.
-            shadow_legacy(work, input, date).await?;
-        }
+        };
+        ensure!(
+            day.config == signature(config)?,
+            "configuration changed for {date}"
+        );
+        run_day(work, config, input, writer, &key, &day).await?;
         date = date.succ_opt().context("nightly date overflow")?;
     }
     Ok(())
@@ -236,43 +226,6 @@ fn workspace(work: &Path) -> Result<tempfile::TempDir> {
         .prefix("nightly-")
         .tempdir_in(work)
         .context("create private nightly workspace")
-}
-
-async fn shadow_legacy(work: &Path, input: &UploadDestination, date: NaiveDate) -> Result<()> {
-    let store = input.store.as_ref();
-    let report = reference(store, date).await?;
-    let marker = work.join(format!("verified-{date}-{}.json", report.source_set_sha256));
-    if marker.is_file() {
-        return Ok(());
-    }
-    let temp = workspace(work)?;
-    let root = temp.path();
-    let reserve = Arc::new(DiskReserve::for_path(root)?);
-    let reader = Reader::new(store);
-    let first = report
-        .parquet_sources
-        .iter()
-        .map(|p| p.first_sequence)
-        .min()
-        .context("empty report")?;
-    let ranges = index_days(&reader, root, &reserve, &BTreeSet::from([date]), first)
-        .await?
-        .remove(&date)
-        .context("missing raw day")?;
-    let mut scratch = Scratch::create(root)?;
-    let mut stats = metrics(date, ranges.len());
-    stats
-        .source_set_sha256
-        .clone_from(&report.source_set_sha256);
-    stage(&reader, root, &mut scratch, &ranges, &mut stats, &reserve).await?;
-    compare(store, &scratch, &report, root, &mut stats, &reserve).await?;
-    ensure!(
-        reference(store, date).await?.source_set_sha256 == report.source_set_sha256,
-        "shadow input changed"
-    );
-    raw::durable_write(&marker, &serde_json::to_vec(&stats)?)?;
-    tracing::info!(%date,proof=%serde_json::to_string(&stats)?, "nightly shadow replay matched");
-    Ok(())
 }
 
 pub(super) fn metrics(date: NaiveDate, raw_manifests: usize) -> RawVerification {
@@ -401,10 +354,7 @@ async fn rebuild(
     journal.set_state("raw_uploaded_sequence", &last.to_string())?;
     let scratch = Scratch(Connection::open(data.join("input.sqlite"))?);
     for mut plan in plans {
-        archive::write_generation(&scratch, &mut plan, &outbox, &reserve)?;
-        let mut bytes = serde_json::to_vec_pretty(&plan)?;
-        bytes.push(b'\n');
-        raw::durable_write(&outbox.join(archive::manifest_path(&plan)), &bytes)?;
+        archive::write_replay(&scratch, &mut plan, &outbox, &reserve)?;
         stats.parquet_shards += plan.files.len();
         stats.parquet_bytes += plan.files.iter().map(|f| f.bytes).sum::<u64>();
         stats.agencies += 1;
@@ -443,7 +393,7 @@ async fn run_day(
     crate::reporting::check_slots(&Journal::open(data)?, config, date)?;
     control::check_current(input, key, date).await?;
     if let Some(output) = writer {
-        storage::upload_outbox(data, Arc::clone(output)).await?;
+        storage::upload_nightly_outbox(data, Arc::clone(output)).await?;
         publish::pin_receipts(data, day, key, input, output).await?;
     } else {
         let report = reference(input.store.as_ref(), date).await?;

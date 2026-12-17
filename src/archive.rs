@@ -2,6 +2,10 @@
 
 mod benchmark;
 mod encode;
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+pub(crate) use fixtures::compact_test_day;
 mod live_benchmark;
 pub mod schedule;
 mod schema;
@@ -9,7 +13,7 @@ mod verify;
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -30,8 +34,7 @@ use schema::{ColumnEncoding, Shard, Table, Tables};
 
 pub use benchmark::benchmark;
 pub use live_benchmark::{
-    benchmark_live, benchmark_live_range, benchmark_trial, prepare_benchmark_input,
-    prepare_snapshot_input,
+    benchmark_live, benchmark_live_range, benchmark_trial, prepare_snapshot_input,
 };
 pub use verify::{
     read_manifest_metadata, reconstruct, rehydrate_partition, validate, visit_snapshots,
@@ -197,59 +200,6 @@ impl Partition {
     }
 }
 
-/// Compact a UTC scheduled date at a fixed journal high-water mark.
-///
-/// When late captures arrive, a subsequent pass creates a cumulative generation.
-/// Readers select the generation with the greatest last sequence per agency/date.
-pub fn compact_day(journal: &Journal, outbox: &Path, date: NaiveDate) -> Result<Vec<PathBuf>> {
-    fs::create_dir_all(outbox)?;
-    let reserve = Arc::new(DiskReserve::for_path(outbox)?);
-    compact_day_with_reserve(journal, outbox, date, &reserve, ArchiveLayout::ReplayOnly)
-}
-
-fn compact_day_with_reserve(
-    journal: &Journal,
-    outbox: &Path,
-    date: NaiveDate,
-    reserve: &Arc<DiskReserve>,
-    layout: ArchiveLayout,
-) -> Result<Vec<PathBuf>> {
-    let parent = outbox
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let stage = parent.join(".compact-stage");
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(parent.join(".compact.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock).context("another compactor holds the staging lock")?;
-    remove_stage(&stage)?;
-    ensure!(
-        journal.evicted_partitions(date)?.is_empty(),
-        "restore all evicted agency partitions before compacting {date}"
-    );
-    reserve.check(0)?;
-    fs::create_dir(&stage)?;
-
-    let result = compact_partitions(journal, outbox, &stage, date, reserve, layout);
-    let cleanup = remove_stage(&stage);
-    fs2::FileExt::unlock(&lock)?;
-    let manifests = result?;
-    cleanup?;
-    Ok(manifests)
-}
-
-fn remove_stage(stage: &Path) -> Result<()> {
-    match fs::remove_dir_all(stage) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("remove {}", stage.display())),
-    }
-}
-
 fn day_bounds(date: NaiveDate) -> Result<(i64, i64)> {
     let start = date
         .and_hms_opt(0, 0, 0)
@@ -265,51 +215,7 @@ fn day_bounds(date: NaiveDate) -> Result<(i64, i64)> {
     Ok((start, end))
 }
 
-fn compact_partitions(
-    journal: &Journal,
-    outbox: &Path,
-    stage: &Path,
-    date: NaiveDate,
-    reserve: &Arc<DiskReserve>,
-    layout: ArchiveLayout,
-) -> Result<Vec<PathBuf>> {
-    let mut manifests = Vec::new();
-    for mut manifest in plan_partitions(journal, date, layout)? {
-        if let Some(data) = outbox.parent() {
-            crate::poll_pressure::yield_to_polls(data);
-        }
-        let manifest_path = outbox.join(manifest_path(&manifest));
-        if manifest_path.exists() {
-            verify::validate_local_or_uploaded(journal, &manifest_path, &manifest)?;
-        } else {
-            write_generation(journal, &mut manifest, stage, reserve)?;
-            let staged_manifest = stage.join("manifest.json");
-            let mut bytes = serde_json::to_vec_pretty(&manifest)?;
-            bytes.push(b'\n');
-            let mut file = StageFile::create(&staged_manifest, Some(reserve))?;
-            file.write_all(&bytes)?;
-            file.file.sync_all()?;
-            let hash = crate::model::sha256(&bytes);
-            // Hard links reuse the data blocks. Budget a block for each potential
-            // directory level and link before exposing any of this generation.
-            let publication_blocks = (manifest.files.len() as u64 + 1).saturating_mul(8);
-            reserve.check(publication_blocks.saturating_mul(reserve.allocation_block))?;
-            for file in &manifest.files {
-                install_immutable(
-                    &stage.join(&file.path),
-                    &outbox.join(&file.path),
-                    &file.sha256,
-                )?;
-            }
-            install_immutable(&staged_manifest, &manifest_path, &hash)?;
-            fs::remove_file(staged_manifest)?;
-        }
-        manifests.push(manifest_path);
-    }
-    Ok(manifests)
-}
-
-/// Ordered input shared by live compaction and the isolated raw verifier.
+/// Ordered input shared by collector day plans and B2 reconstruction.
 pub(crate) trait CaptureSource {
     fn high_water(&self) -> Result<i64>;
     fn page(
@@ -396,6 +302,40 @@ pub(crate) fn plan_partitions(
         manifests.push(manifest);
     }
     Ok(manifests)
+}
+
+/// Build disposable replay input for an offline benchmark. This never opens an
+/// existing outbox for writing or changes the journal's publication state.
+pub fn benchmark_snapshot(
+    journal: &Journal,
+    dates: &[NaiveDate],
+    parent: &Path,
+) -> Result<tempfile::TempDir> {
+    let snapshot = tempfile::tempdir_in(parent)?;
+    let reserve = Arc::new(DiskReserve::for_path(snapshot.path())?);
+    for &date in dates {
+        ensure!(
+            journal.evicted_partitions(date)?.is_empty(),
+            "incomplete benchmark input"
+        );
+        for mut plan in plan_partitions(journal, date, ArchiveLayout::ReplayOnly)? {
+            write_replay(journal, &mut plan, snapshot.path(), &reserve)?;
+        }
+    }
+    Ok(snapshot)
+}
+
+/// Materialize a checked plan in a private workspace, with the manifest last.
+pub(crate) fn write_replay(
+    source: &impl CaptureSource,
+    manifest: &mut ArchiveManifest,
+    outbox: &Path,
+    reserve: &Arc<DiskReserve>,
+) -> Result<()> {
+    write_generation(source, manifest, outbox, reserve)?;
+    let mut bytes = serde_json::to_vec_pretty(manifest)?;
+    bytes.push(b'\n');
+    crate::raw::durable_write(&outbox.join(manifest_path(manifest)), &bytes)
 }
 
 pub(crate) fn write_generation(
@@ -543,66 +483,11 @@ pub(crate) fn hash_file(path: &Path) -> Result<(u64, String)> {
     Ok((bytes, hex::encode(hash.finalize())))
 }
 
-fn sync_directories(mut path: &Path) -> Result<()> {
-    while !path.as_os_str().is_empty() {
-        File::open(path)?.sync_all()?;
-        let Some(parent) = path.parent() else {
-            break;
-        };
-        path = parent;
-    }
-    Ok(())
-}
-
-fn install_immutable(source: &Path, destination: &Path, hash: &str) -> Result<()> {
-    let parent = destination
-        .parent()
-        .context("archive destination has no parent")?;
-    fs::create_dir_all(parent)?;
-    match fs::hard_link(source, destination) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            ensure!(
-                hash_file(destination)?.1 == hash,
-                "immutable archive file differs from rebuilt {}",
-                destination.display()
-            );
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("install {}", destination.display()));
-        }
-    }
-    sync_directories(parent)
-}
-
-#[cfg(test)]
-pub(crate) fn compact_test_day(
-    journal: &Journal,
-    outbox: &Path,
-    date: NaiveDate,
-) -> Result<Vec<PathBuf>> {
-    compact_test_day_with_layout(journal, outbox, date, ArchiveLayout::ReplayOnly)
-}
-
-#[cfg(test)]
-fn compact_test_day_with_layout(
-    journal: &Journal,
-    outbox: &Path,
-    date: NaiveDate,
-    layout: ArchiveLayout,
-) -> Result<Vec<PathBuf>> {
-    fs::create_dir_all(outbox)?;
-    let reserve = Arc::new(DiskReserve {
-        available: Box::new(|| Ok(1_000_000_000)),
-        minimum: 150_000_000,
-        allocation_block: 4_096,
-    });
-    compact_day_with_reserve(journal, outbox, date, &reserve, layout)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::fixtures::{compact_test_day_with_layout, fixture_with_reserve};
     use super::*;
+    use std::fs;
 
     use arrow_array::{Array, BooleanArray, StringArray, UInt64Array};
     use protobuf::{Message, MessageField};
@@ -822,7 +707,6 @@ mod tests {
     fn disk_pressure_discards_unpublished_stage_and_preserves_committed_generation() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let outbox = dir.path().join("outbox");
-        let stage = dir.path().join(".compact-stage");
         let mut journal = Journal::open(dir.path())?;
         let date = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
         let (start, _) = day_bounds(date)?;
@@ -832,17 +716,22 @@ mod tests {
         let published_files = crate::raw::list_files(&outbox)?;
         journal.commit(&capture("late", start + 30_000, Some(&empty)), Some(&empty))?;
 
-        let stage_to_measure = stage.clone();
+        let stage_to_measure = dir.path().to_owned();
         let minimum = 150_000_000;
         let allocation_block = 4_096;
         let reserve = Arc::new(DiskReserve {
             available: Box::new(move || {
-                let staged = crate::raw::list_files(&stage_to_measure).map_err(io::Error::other)?;
-                for path in staged {
-                    if path.metadata()?.len() > 0 {
-                        // At least one write landed. There is room for metadata
-                        // but no room for the next data write above the floor.
-                        return Ok(minimum + allocation_block);
+                for entry in fs::read_dir(&stage_to_measure)? {
+                    let entry = entry?;
+                    if !entry.file_name().to_string_lossy().starts_with("replay-") {
+                        continue;
+                    }
+                    for path in crate::raw::list_files(&entry.path()).map_err(io::Error::other)? {
+                        if path.metadata()?.len() > 0 {
+                            // At least one write landed. There is room for metadata
+                            // but no room for the next data write above the floor.
+                            return Ok(minimum + allocation_block);
+                        }
                     }
                 }
                 Ok(1_000_000_000)
@@ -852,16 +741,16 @@ mod tests {
         });
 
         for _ in 0..2 {
-            let error = compact_day_with_reserve(
-                &journal,
-                &outbox,
-                date,
-                &reserve,
-                ArchiveLayout::ReplayOnly,
-            )
-            .unwrap_err();
+            let error =
+                fixture_with_reserve(&journal, &outbox, date, &reserve, ArchiveLayout::ReplayOnly)
+                    .unwrap_err();
             assert!(format!("{error:#}").contains("15% volume reserve"));
-            assert!(!stage.exists());
+            assert!(!fs::read_dir(dir.path())?.any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("replay-")
+            }));
             assert_eq!(crate::raw::list_files(&outbox)?, published_files);
         }
         assert_eq!(reconstruct(&published[0], "first")?, empty);
@@ -1051,13 +940,8 @@ mod tests {
         // Simulate a crash after some of the immutable files were linked.
         fs::remove_file(&published[0])?;
         fs::remove_file(outbox.join(&original.files[0].path))?;
-        let stage = dir.path().join(".compact-stage");
-        fs::create_dir(&stage)?;
-        fs::write(stage.join("interrupted-data"), b"partial")?;
-
         assert_eq!(compact_test_day(&journal, &outbox, date)?, published);
         assert_eq!(fs::read(&published[0])?, expected);
-        assert!(!stage.exists());
 
         journal.commit(&capture("late", start + 30_000, Some(&empty)), Some(&empty))?;
         let superseding = compact_test_day(&journal, &outbox, date)?;

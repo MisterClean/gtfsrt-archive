@@ -11,7 +11,6 @@ pub mod reporting;
 pub mod static_gtfs;
 pub mod storage;
 pub mod supervisor;
-pub mod worker_benchmark;
 
 /// Let Linux reclaim clean pages after a bulk pass over immutable archive data.
 /// The filesystem may ignore this hint. Durability and verification are independent of it.

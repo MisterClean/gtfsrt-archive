@@ -2,7 +2,7 @@ use super::*;
 use crate::config::Config;
 use crate::journal::Journal;
 use crate::reporting;
-use crate::storage::upload_outbox;
+use crate::storage::{upload_fixture, upload_outbox};
 use object_store::memory::InMemory;
 
 // Unknown field 100 encoded with a non-canonical varint, followed by an
@@ -65,17 +65,17 @@ async fn fixture() -> Result<(Arc<UploadDestination>, InMemory)> {
     journal.commit(&capture("gap", 300, None), None)?;
     // A second attempt at the original slot is a distinct observation.
     journal.commit(&capture("duplicate slot", DAY - 1, Some(EMPTY)), None)?;
-    raw::export_page(&journal, &outbox)?;
+    raw::historical_fixture(&journal, &outbox)?;
     for d in [date, date.succ_opt().unwrap()] {
         archive::compact_test_day(&journal, &outbox, d)?;
     }
-    upload_outbox(data.path(), destination.clone()).await?;
+    upload_fixture(data.path(), destination.clone()).await?;
     for d in [date, date.succ_opt().unwrap()] {
         reporting::write_daily_report(data.path(), &config, None, d)
             .await?
             .context("missing fixture report")?;
     }
-    upload_outbox(data.path(), destination.clone()).await?;
+    upload_fixture(data.path(), destination.clone()).await?;
     // Drop the entire original journal and outbox before running the verifier.
     Ok((destination, store))
 }
@@ -265,11 +265,11 @@ async fn checks_unique_body_per_block_and_keeps_all_references() -> Result<()> {
         }
         raw::export_page(&journal, &outbox)?;
         archive::compact_test_day(&journal, &outbox, date)?;
-        upload_outbox(data.path(), destination.clone()).await?;
+        upload_fixture(data.path(), destination.clone()).await?;
         reporting::write_daily_report(data.path(), &config, None, date)
             .await?
             .context("missing revision")?;
-        upload_outbox(data.path(), destination.clone()).await?;
+        upload_fixture(data.path(), destination.clone()).await?;
     }
     let result = verify_raw(&destination, &[date]).await?;
     assert_eq!(result[0].attempts, 20);
@@ -314,7 +314,7 @@ async fn rejects_untrusted_report_or_manifest_content() -> Result<()> {
 }
 
 #[tokio::test]
-async fn live_cutover_preserves_every_attempt_and_rebuilds_identical_shards() -> Result<()> {
+async fn v2_continues_a_migrated_journal_and_rebuilds_identical_mixed_day_shards() -> Result<()> {
     let data = tempfile::tempdir()?;
     let (destination, store) = crate::storage::memory_destination();
     let outbox = data.path().join("outbox");
@@ -323,13 +323,11 @@ async fn live_cutover_preserves_every_attempt_and_rebuilds_identical_shards() ->
     let mut collector = Journal::open(data.path())?;
     let worker = Journal::open(data.path())?;
     collector.commit(&capture("legacy", 1, Some(EMPTY)), Some(EMPTY))?;
-    raw::export_page(&worker, &outbox)?;
-    raw::request_bundles(data.path())?;
-    // A request during a v1 upload backlog must leave that writer active.
+    raw::historical_fixture(&worker, &outbox)?;
     collector.commit(&capture("pre-drain", 2, None), None)?;
-    raw::export_page(&worker, &outbox)?;
-    assert_eq!(raw::bundle_boundary(&worker)?, None);
-    upload_outbox(data.path(), destination.clone()).await?;
+    raw::historical_fixture(&worker, &outbox)?;
+    upload_fixture(data.path(), destination.clone()).await?;
+    worker.set_state("raw_bundles_after_sequence", "2")?;
     assert_eq!(list(&store, "manifests/raw/v1").await?.len(), 2);
 
     // A five-minute window at the current polling cadence. Bodies are all
@@ -350,7 +348,7 @@ async fn live_cutover_preserves_every_attempt_and_rebuilds_identical_shards() ->
     assert_eq!(raw::export_through(&worker, &outbox, through)?, 670);
     assert_eq!(raw::bundle_boundary(&worker)?, Some(2));
     assert_eq!(raw::export_through(&worker, &outbox, through)?, 0);
-    upload_outbox(data.path(), destination.clone()).await?;
+    upload_fixture(data.path(), destination.clone()).await?;
     assert_eq!(list(&store, "raw/v2").await?.len(), 1);
     let key = list(&store, "manifests/raw/v2").await?.remove(0);
     let manifest = raw::decode_manifest(read(&store, &key, MAX_MANIFEST_BYTES).await?.as_ref())?;
@@ -366,7 +364,7 @@ async fn live_cutover_preserves_every_attempt_and_rebuilds_identical_shards() ->
     for date in [day, day.succ_opt().unwrap()] {
         archive::compact_test_day(&worker, &outbox, date)?;
     }
-    upload_outbox(data.path(), destination.clone()).await?;
+    upload_fixture(data.path(), destination.clone()).await?;
     assert_eq!(list(&store, "raw/v2").await?.len(), 3);
     assert_eq!(list(&store, "quarantine/v2").await?.len(), 1);
     assert_eq!(
@@ -383,7 +381,7 @@ async fn live_cutover_preserves_every_attempt_and_rebuilds_identical_shards() ->
             .await?
             .context("missing daily report")?;
     }
-    upload_outbox(data.path(), destination.clone()).await?;
+    upload_fixture(data.path(), destination.clone()).await?;
     let report = list(&store, &format!("{DAILY_REPORT_PREFIX}date={day}"))
         .await?
         .remove(0);
@@ -419,7 +417,6 @@ async fn missing_bundle_manifest_blocks_a_later_commit_until_repair() -> Result<
     let outbox = data.path().join("outbox");
     let (destination, store) = crate::storage::memory_destination();
     let mut journal = Journal::open(data.path())?;
-    raw::request_bundles(data.path())?;
     for slot in 1..=2 {
         journal.commit(
             &capture(&slot.to_string(), slot * 30_000, Some(EMPTY)),

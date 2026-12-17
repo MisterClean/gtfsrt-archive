@@ -14,8 +14,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
 
-const RESIDENT_THRESHOLD: u64 = 256 * 1024 * 1024;
-const COOLDOWN: Duration = Duration::from_secs(30 * 60);
+const RESIDENT_THRESHOLD: u64 = 128 * 1024 * 1024;
+const COOLDOWN: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 pub(super) struct JournalCache {

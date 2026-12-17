@@ -205,12 +205,15 @@ data/ (one persistent volume)
   ▼
 maintenance worker    separate process · nice 10 · 768 MiB address-space limit
   every 5 minutes     pack raw blocks → upload → read back and verify SHA-256
-  nightly             replay Parquet → gtfsrt.io-compatible Parquet → daily report
+  after UTC close     certify raw inputs → import verified nightly results
   daily               static GTFS check · restore audit · verified local cleanup
   │
   ▼
 S3-compatible bucket (Backblaze B2 in production)
-  raw/  quarantine/  parquet/  compat/  static/  manifests/  validation/
+  raw/  quarantine/  control/  parquet/  compat/  static/  manifests/  validation/
+  ↕
+archive-nightly       separate Railway cron service with its own /work volume
+  nightly             rebuild from B2 → replay and compatible Parquet → daily report
 ```
 
 `run` starts the collector, the `/health` listener, and a supervisor for the
@@ -256,18 +259,20 @@ backoff (up to 60 seconds) while collection continues.
 
 - **Every five minutes**, the worker freezes the latest committed sequence and
   exports through it. A manifest lists every attempt, including failures and gaps.
-  The default v1 writer makes per-feed packs. The [opt-in v2 writer](docs/runbooks.md#switch-the-raw-writer-to-cross-feed-bundles)
-  combines feeds on the existing volume by scheduled UTC day and validity,
-  targeting 8 MiB per object. Both formats preserve up to four observations per
-  feed in each independent Zstandard level-9 block. The uploader reads back
+  The [v2 writer](docs/runbooks.md#verify-v2-raw-bundles) combines feeds by
+  scheduled UTC day and validity, targeting 8 MiB per object. Each independent
+  Zstandard level-9 block covers up to four observations of one feed. The
+  worker streams each distinct body once per block through a 64 KiB buffer,
+  checking the original length and SHA-256. The uploader reads back
   and verifies every dependency before publishing the manifest and recording
   its own verification receipt.
 - **At 2 a.m. America/Chicago** (3 a.m. on the spring-forward day), the
-  previous UTC day becomes eligible for compaction:
-  1. Each agency-day becomes *replay Parquet*: every capture plus the exact
-     bodies, written as an immutable generation with its manifest written last.
+  collector can certify the previous UTC day. The separate `archive-nightly`
+  service checks the certified attempts against B2 and produces three outputs.
+  1. Each agency-day gets an immutable *replay Parquet* generation with
+     all captures and the exact valid bodies. Its manifest is written last.
   2. The replay data is projected into the *gtfsrt.io-compatible tables* by
-     fetch date. The worker uploads these as an immutable generation, copies
+     fetch date. The nightly service uploads these as an immutable generation, copies
      them to their canonical names in the bucket, verifies them, and then
      publishes the agency-day commit and the inventory.
   3. A daily quality report covers every feed's outcomes, freshness,
@@ -329,6 +334,10 @@ The compatible tables are a projection. Unknown fields and unprojected
 extensions live in the replay and raw layers.
 
 ### Object layout
+
+Raw v1 objects remain readable for recovery. New raw objects use v2. Replay
+and compatible paths keep their own version numbers so existing readers,
+including the Cloudflare gateway, continue to use the same URLs.
 
 ```text
 raw/v1/feed=<feed>/date=<YYYY-MM-DD>/<sha256>.gtfr.zst             valid bodies
@@ -475,12 +484,14 @@ covers adding a publisher end to end.
 
 | Variable | Used by | Purpose |
 | --- | --- | --- |
+| `ARCHIVE_NIGHTLY_HANDOFF` | collector | First UTC capture date owned by nightly. The recorded date survives restarts. Without ownership the collector can still archive raw data. |
+| `ARCHIVE_NIGHTLY_FROM` | nightly | Same first date, also accepted as `--from` |
+| `ARCHIVE_READ_KEY_ID`, `ARCHIVE_READ_SECRET` | nightly | Read the private archive and certified input in B2 |
 | `ARCHIVE_PUBLISH_COMPATIBLE_SCHEDULES` | `worker` | Publish the schedule Parquet catalog every three hours |
 | `ARCHIVE_STATIC_READ_ACCESS_KEY_ID`, `ARCHIVE_STATIC_READ_SECRET_ACCESS_KEY` | `compatible-schedules` | Separate read-only key for `static/` |
 | `ARCHIVE_GATEWAY_TOKEN` | `serve-compatible` | Bearer token, at least 32 ASCII characters |
 | `ARCHIVE_GATEWAY_BIND` | `serve-compatible` | Listen address (defaults to all interfaces on `$PORT`) |
 | `ARCHIVE_GATEWAY_PUBLIC_POLICY` | `serve-compatible` | Enables the filtered `/public/compat/v1/` API |
-| `ARCHIVE_BENCHMARK_ID`, `ARCHIVE_BENCHMARK_START`, `ARCHIVE_BENCHMARK_END_EXCLUSIVE` | `worker` | Runs one benchmark inside the worker |
 
 </details>
 
@@ -501,19 +512,16 @@ Global flags: `--config`, `--data-dir`, `--profile`. Run `gtfsrt-archive <comman
 | `validate-config` | Checks the manifest and prints feed counts. Makes no network requests. |
 | `status` | Prints the health report from the journal. Read-only. |
 | **Maintain** | |
-| `export` · `upload` | Packs new captures into raw blocks, and uploads and verifies the outbox |
-| `compact --date D` | Builds replay Parquet for UTC date `D`, restoring evicted inputs first |
-| `compatible-export` · `compatible-publish` | Builds and publishes the gtfsrt.io-compatible tables |
+| `export` · `upload` | Bundles new captures and verifies uploads of collector objects only |
 | `compatible-schedules` | Publishes archived schedules as Parquet for browser clients |
-| `daily-report --date D` | Writes the quality and cost report for a closed UTC day |
 | `cache-prune` · `rehydrate --date D` | Removes verified local copies, or restores an evicted day from the bucket |
 | **Verify and restore** | |
 | `restore KEY SHA256 OUT` | Downloads one object and verifies it before writing |
 | `restore-audit` | Runs the daily sample audit now |
 | `validate MANIFEST` | Checks a restored generation's hashes, schemas, row counts and coverage |
-| [`request-raw-bundles`](docs/runbooks.md#switch-the-raw-writer-to-cross-feed-bundles) | Queues the one-way writer change on a running, upgraded collector. Review the deployment and recovery gates first. |
-| [`verify-boundary`](docs/runbooks.md#switch-the-raw-writer-to-cross-feed-bundles) | Read back the last v1 page and up to two first v2 pages. Check sequence continuity, unique attempts, payloads and hashes. |
-| [`nightly --once --shadow --from YYYY-MM-DD`](docs/runbooks.md#run-the-independent-nightly-service) | On a separate Railway volume, rebuild eligible days using B2 read credentials. The publisher remains on the collector until the documented handoff. |
+| [`verify-boundary`](docs/runbooks.md#verify-v2-raw-bundles) | Read back the last v1 page and up to two first v2 pages. Check sequence continuity, unique attempts, payloads and hashes. |
+| [`nightly --once --publish --from YYYY-MM-DD`](docs/runbooks.md#run-the-independent-nightly-service) | Rebuilds certified days from B2 and publishes replay, compatible data and reports from the separate Railway service. |
+| `nightly --once --shadow --from YYYY-MM-DD` | Rebuilds and compares certified results with read-only B2 access. Add `--rehearse` to repeat the first date from empty scratch. |
 | [`verify-raw --date D`](docs/runbooks.md#verify-a-full-day-from-b2-raw-packs) | Rebuilds a closed UTC day's replay Parquet from B2 raw packs in temporary storage and verifies the published shards. Repeat `--date` to share a manifest scan. |
 | `reconstruct MANIFEST ATTEMPT OUT` | Writes the exact bytes of one observation |
 | `retention` | Dry run that lists which objects would be eligible for deletion, page by page. It never deletes anything. |
@@ -604,7 +612,10 @@ Production needs:
    current working set, any upload backlog, and the 15% reserve. For all feeds,
    about 60 GB is a reasonable starting size. Adjust it based on measured
    daily growth.
-4. **A gradual rollout.** Start with the `canary` profile, review a full day,
+4. **One [independent nightly job](docs/runbooks.md#run-the-independent-nightly-service)**
+   with its own `/work` volume. Use the same pinned feed configuration and
+   first certified UTC date as the collector.
+5. **A gradual rollout.** Start with the `canary` profile, review a full day,
    and then switch to `all`. The [runbook](docs/runbooks.md) lists the checks.
 
 The reference deployment runs on Railway with a Backblaze B2 bucket. Railway
@@ -622,6 +633,10 @@ itself stays private.
 
 ## Resource footprint
 
+The [v2 exporter comparison](docs/benchmark.md#v2-exporter-memory) measures
+peak memory during synthetic exports. The production readings below predate
+the split into separate services.
+
 | Scenario | Result |
 | --- | --- |
 | Collector, 68 loopback feeds, 62 seconds (Debian, glibc, `MALLOC_ARENA_MAX=2`) | 26.8 MiB mean RSS; 0 late starts |
@@ -634,8 +649,9 @@ the kernel's page cache for the SQLite journal and spool, which the kernel can
 reclaim. The worker advises Linux to release cached pages after bulk spool
 reads, uploads and replay processing. Health checks read indexed fields from
 the journal. Between jobs the Linux worker measures resident database pages
-using `fincore`. At 256 MiB or more it asks Linux to release clean pages via
-GNU `dd` with `iflag=nocache count=0`, at most once per 30 minutes per worker.
+using `fincore`. At 128 MiB or more it asks Linux to release clean pages via
+GNU `dd` with `iflag=nocache count=0`, at most once per 15 minutes per worker.
+The check runs after background maintenance and defers when polls are late.
 The [separate processes](https://sqlite.org/howtocorrupt.html#_posix_advisory_locks_canceled_by_a_separate_thread_doing_close_)
 avoid closing the database file in an SQLite client. The hint never targets
 the WAL or shared memory. Missing utilities log a warning. Cold reads may

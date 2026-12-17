@@ -1602,7 +1602,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_http_request_survives_the_bundle_switch() -> Result<()> {
+    async fn live_http_request_survives_a_concurrent_bundle_export() -> Result<()> {
         use crate::{raw, storage};
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let data = tempfile::tempdir()?;
@@ -1629,11 +1629,9 @@ mod tests {
                 let (mut socket, _) = listener.accept().await?;
                 read_loopback_request(&mut socket).await?;
                 if n == 3 {
-                    // The third attempt is reserved and its HTTP request has
-                    // started. Switch the exporter before delivering its body.
-                    raw::request_bundles(data.path())?;
+                    // The reserved third request must stay out of this page.
                     assert_eq!(raw::export_page(&worker, &outbox)?, 1);
-                    assert_eq!(raw::bundle_boundary(&worker)?, Some(1));
+                    assert_eq!(raw::bundle_boundary(&worker)?, Some(0));
                 }
                 socket.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n\x0a\x05\x0a\x032.0",
@@ -1660,8 +1658,8 @@ mod tests {
             worker.get_state("raw_uploaded_sequence")?.as_deref(),
             Some("4")
         );
-        assert_eq!(raw::list_files(&outbox.join("manifests/raw/v1"))?.len(), 1);
-        assert_eq!(raw::list_files(&outbox.join("manifests/raw/v2"))?.len(), 2);
+        assert!(!outbox.join("manifests/raw/v1").exists());
+        assert_eq!(raw::list_files(&outbox.join("manifests/raw/v2"))?.len(), 3);
         Ok(())
     }
 

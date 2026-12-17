@@ -97,7 +97,6 @@ impl Drop for Scratch {
 
 struct Source {
     path: PathBuf,
-    key: String,
     manifest: ArchiveManifest,
 }
 
@@ -120,11 +119,7 @@ fn sources(root: &Path, dates: Option<(NaiveDate, NaiveDate)>) -> Result<Vec<Sou
         let entry = selected.entry((manifest.date, manifest.agency.clone()));
         match entry {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Source {
-                    path,
-                    key,
-                    manifest,
-                });
+                entry.insert(Source { path, manifest });
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 let previous = &entry.get().manifest;
@@ -136,11 +131,7 @@ fn sources(root: &Path, dates: Option<(NaiveDate, NaiveDate)>) -> Result<Vec<Sou
                     manifest.date
                 );
                 if manifest.last_sequence > previous.last_sequence {
-                    entry.insert(Source {
-                        path,
-                        key,
-                        manifest,
-                    });
+                    entry.insert(Source { path, manifest });
                 }
             }
         }
@@ -267,45 +258,6 @@ fn pin_file(source: &Path, destination: &Path, bytes: u64, reserve: &DiskReserve
             Err(error).with_context(|| format!("pin snapshot input {}", source.display()))
         }
     }
-}
-
-/// Download an explicit date range's replay inputs to a separate workspace for offline runs.
-pub async fn prepare_benchmark_input(
-    input_root: &Path,
-    output_root: &Path,
-    destination: &storage::UploadDestination,
-    start: NaiveDate,
-    end_exclusive: NaiveDate,
-) -> Result<usize> {
-    ensure!(start < end_exclusive, "benchmark date range is empty");
-    ensure!(
-        input_root != output_root,
-        "select a separate benchmark input workspace"
-    );
-    fs::create_dir_all(output_root)?;
-    let selected = sources(input_root, Some((start, end_exclusive)))?;
-    let reserve = DiskReserve::for_path(output_root)?;
-    for source in &selected {
-        let (size, hash) = hash_file(&source.path)?;
-        reserve.check(size)?;
-        storage::restore(
-            destination,
-            &source.key,
-            &hash,
-            &output_root.join(&source.key),
-        )
-        .await?;
-        for file in replay_inputs(&source.manifest) {
-            reserve.check(file.bytes)?;
-            let path = output_root.join(&file.path);
-            storage::restore(destination, &file.path, &file.sha256, &path).await?;
-            ensure!(
-                fs::metadata(&path)?.len() == file.bytes,
-                "restored shard size mismatch"
-            );
-        }
-    }
-    Ok(selected.len())
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

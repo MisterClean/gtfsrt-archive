@@ -178,33 +178,9 @@ table's simpler framing. Compare variants within the same report. A manual
 `benchmark-live` invocation needs its own OS limits; worker-only limits do not
 automatically apply to an operator's shell command.
 
-## Run a single proof in the worker
-
-Set all three variables on the collector service to request a benchmark within
-its maintenance process. This example selects the first partial canary day.
-
-```text
-ARCHIVE_BENCHMARK_ID=first-canary-day
-ARCHIVE_BENCHMARK_START=2026-11-14
-ARCHIVE_BENCHMARK_END_EXCLUSIVE=2026-11-15
-```
-
-Use an ID of 1–64 ASCII letters, digits, underscores, or hyphens. The half-open
-range must cover closed UTC dates. The worker waits until all requested dates
-are eligible for nightly compaction and compaction and daily reporting are idle.
-Children inherit the worker's Linux address-space
-limit and process priority. The report records the process limits and peak
-virtual address space on Linux, along with the count of partitions and replay
-shards restored from B2 and the bytes verified during preparation.
-
-Each ID is single-use. The journal records the start before trial work and
-records success after publishing the immutable report under
-`outbox/validation/benchmarks/v1/<id>-<sha256>.json`. The ordinary upload pass
-verifies that object in B2. Failure records a stage without input or credential
-details. A restarted worker marks a previously running ID as interrupted.
-Use a new ID to retry after correcting the failure. The next eligible run
-clears abandoned benchmark scratch. Remove all three variables to disable
-further requests.
+Run benchmark trials offline on an isolated copy. The production worker
+does not execute benchmark trials. Historical measurements below describe
+the builds and hardware in use at the time.
 
 ## Production memory investigation, December 1, 2026
 
@@ -436,3 +412,25 @@ before and zero after. The Linux test suite also checks isolation, writer
 exclusion and commit visibility with an open WAL transaction during advice.
 The collector still needs hot pages. Measure first inventory separately
 from subsequent runs that reopen the checkpoints on the existing volume.
+
+## V2 exporter memory
+
+Two release builds exported identical synthetic journals on macOS. The baseline
+was `a698852` with v2 bundles enabled. The table shows the median of three
+peak RSS readings from separate `export` processes per build and input size.
+
+| Largest feed | Baseline | Streaming writer | Peak reduction |
+| --- | ---: | ---: | ---: |
+| 1 MiB | 40.27 MiB | 34.98 MiB | 13% |
+| 8 MiB | 116.02 MiB | 45.84 MiB | 60% |
+
+Each fixture has 67 feeds, 10 slots per feed and five distinct bodies per
+feed. The other 66 feeds use 8, 64 or 192 KiB bodies. All 670 observations
+remain in the manifest. Every bundle and manifest matched the baseline by
+relative path and bytes. See the [measurements and hashes](evidence/2026-12-17-v2-export.json).
+
+To evaluate daytime savings after rollout, compare equivalent daytime windows
+on Railway, excluding the independent batch. Check time-weighted memory,
+anonymous and file-backed memory, journal residency before and after trim,
+late polls, skipped slots and raw upload lag. More frequent cache eviction may
+increase cold reads. Keep the current limits during this comparison.
