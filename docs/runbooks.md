@@ -12,7 +12,7 @@ cargo run --locked -- validate-config
 ```
 
 The default canary covers 11 feeds from MBTA, IndyGo, Santa Cruz METRO, and
-RIPTA. The `all` profile collects 67 enabled feeds. RIPTA needs outbound HTTP
+RIPTA. The `all` profile collects 70 enabled feeds. RIPTA needs outbound HTTP
 on port 81.
 Santa Cruz uses the User-Agent and Accept-Encoding pair from the benchmark.
 Use the configured headers when diagnosing a Santa Cruz failure.

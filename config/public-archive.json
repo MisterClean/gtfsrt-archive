@@ -110,6 +110,29 @@
     ]
   },
   {
+    "id": "decatur-il",
+    "provider": "Decatur Public Transit System",
+    "terms": null,
+    "schedule_url": "https://api.us.sparelabs.com/v1/fixedRoute/public/513eeac6-e9a6-41b2-8ebe-ecc614b4f96e/gtfs.zip",
+    "feeds": [
+      {
+        "id": "decatur-il-vp",
+        "url": "https://api.us.sparelabs.com/v1/fixedRoute/public/513eeac6-e9a6-41b2-8ebe-ecc614b4f96e/gtfs-rt/vehicle-positions.pb",
+        "kind": "vehicle_positions"
+      },
+      {
+        "id": "decatur-il-tu",
+        "url": "https://api.us.sparelabs.com/v1/fixedRoute/public/513eeac6-e9a6-41b2-8ebe-ecc614b4f96e/gtfs-rt/trip-updates.pb",
+        "kind": "trip_updates"
+      },
+      {
+        "id": "decatur-il-alerts",
+        "url": "https://api.us.sparelabs.com/v1/fixedRoute/public/513eeac6-e9a6-41b2-8ebe-ecc614b4f96e/gtfs-rt/service-alerts.pb",
+        "kind": "alerts"
+      }
+    ]
+  },
+  {
     "id": "gopasco",
     "provider": "GoPasco / Pasco County Public Transportation",
     "terms": null,

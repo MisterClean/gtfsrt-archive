@@ -573,10 +573,10 @@ mod tests {
         assert_eq!(
             config.expected,
             ExpectedCounts {
-                agencies: 22,
-                vehicle_positions: 23,
-                trip_updates: 23,
-                alerts: 22,
+                agencies: 23,
+                vehicle_positions: 24,
+                trip_updates: 24,
+                alerts: 23,
             }
         );
 
@@ -605,9 +605,9 @@ mod tests {
         }
 
         config.profile = Profile::All;
-        assert_eq!(config.active_feeds().count(), 67);
+        assert_eq!(config.active_feeds().count(), 70);
         assert!(!config.active_feeds().any(|(_, feed)| feed.id == "mbta-tu"));
-        assert_eq!(config.active_agencies().count(), 22);
+        assert_eq!(config.active_agencies().count(), 23);
     }
 
     #[test]
@@ -640,7 +640,7 @@ mod tests {
 
     #[test]
     fn manifest_rejects_mismatched_counts_and_duplicate_urls() {
-        let wrong_counts = MANIFEST.replacen("agencies = 22", "agencies = 23", 1);
+        let wrong_counts = MANIFEST.replacen("agencies = 23", "agencies = 24", 1);
         assert!(
             Config::from_toml(&wrong_counts)
                 .unwrap_err()
