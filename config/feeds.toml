@@ -1,11 +1,11 @@
-version = "2026-12-10.1"
+version = "2026-12-17.1"
 profile = "canary"
 
 [expected]
-agencies = 22
-vehicle_positions = 23
-trip_updates = 23
-alerts = 22
+agencies = 23
+vehicle_positions = 24
+trip_updates = 24
+alerts = 23
 
 [collector]
 user_agent = "gtfsrt-archive/0.1 (+https://github.com/MisterClean/gtfsrt-archive)"
@@ -608,4 +608,30 @@ interval_seconds = 30
 id = "wcta-gb-alerts"
 kind = "alerts"
 url = "https://gtfs-rt.myavail.cloud/GtfsProtoBuf?FeedLabel=WCTA-GB&FeedType=Alerts"
+interval_seconds = 30
+
+[[agencies]]
+id = "decatur-il"
+name = "Decatur Public Transit System"
+canary = false
+
+[agencies.static_gtfs]
+url = "https://api.us.sparelabs.com/v1/fixedRoute/public/513eeac6-e9a6-41b2-8ebe-ecc614b4f96e/gtfs.zip"
+
+[[agencies.feeds]]
+id = "decatur-il-vp"
+kind = "vehicle_positions"
+url = "https://api.us.sparelabs.com/v1/fixedRoute/public/513eeac6-e9a6-41b2-8ebe-ecc614b4f96e/gtfs-rt/vehicle-positions.pb"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "decatur-il-tu"
+kind = "trip_updates"
+url = "https://api.us.sparelabs.com/v1/fixedRoute/public/513eeac6-e9a6-41b2-8ebe-ecc614b4f96e/gtfs-rt/trip-updates.pb"
+interval_seconds = 30
+
+[[agencies.feeds]]
+id = "decatur-il-alerts"
+kind = "alerts"
+url = "https://api.us.sparelabs.com/v1/fixedRoute/public/513eeac6-e9a6-41b2-8ebe-ecc614b4f96e/gtfs-rt/service-alerts.pb"
 interval_seconds = 30

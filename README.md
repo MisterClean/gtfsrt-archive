@@ -92,7 +92,7 @@ Validate the feed manifest. This makes no network requests.
 ```
 
 ```text
-22 agencies, 68 configured feeds; 12 active feeds (Canary)
+23 agencies, 71 configured feeds; 11 active feeds (Canary)
 ```
 
 Start archiving the default `canary` profile into `./data`:
@@ -102,8 +102,8 @@ Start archiving the default `canary` profile into `./data`:
 ```
 
 You don't need cloud credentials to try it. Without them, the archiver logs that
-it has no remote backup and keeps everything on local disk. To collect all 68
-feeds, add `--profile all`.
+it has no remote backup and keeps everything on local disk. To collect all 70
+enabled feeds, add `--profile all`.
 
 In another terminal, check what it's doing:
 
@@ -394,13 +394,13 @@ Validation checks expected counts, duplicate IDs and URLs, HTTPS use, header
 safety and URL shape.
 
 ```toml
-version = "2026-12-10.1"   # bump on every change; recorded on each capture
+version = "2026-12-17.1"   # bump on every change; recorded on each capture
 
 [expected]                 # counts include disabled entries
-agencies = 22
-vehicle_positions = 23
-trip_updates = 23
-alerts = 22
+agencies = 23
+vehicle_positions = 24
+trip_updates = 24
+alerts = 23
 
 [collector]
 user_agent = "gtfsrt-archive/0.1 (+https://github.com/MisterClean/gtfsrt-archive)"
@@ -660,11 +660,11 @@ and the [Railway usage breakdown](docs/costs.md).
 
 ## Covered agencies
 
-The manifest enables 67 feeds from 22 agencies. Agencies marked
+The manifest enables 70 feeds from 23 agencies. Agencies marked
 **canary** are in the default profile.
 
 <details>
-<summary>Show all 22 agencies</summary>
+<summary>Show all 23 agencies</summary>
 
 | Agency | ID | Feeds | Notes |
 | --- | --- | --- | --- |
@@ -672,6 +672,7 @@ The manifest enables 67 feeds from 22 agencies. Agencies marked
 | IndyGo (Indianapolis) | `indygo` | VP · TU · Alerts | **canary**; MyAvail |
 | RIPTA (Rhode Island) | `ripta` | VP · TU · Alerts | **canary**; plain HTTP on port 81 |
 | Santa Cruz METRO | `santa-cruz` | VP · TU · Alerts | **canary**; needs specific request headers |
+| [Decatur Public Transit System (Illinois)](https://www.decaturil.gov/256/Routes-Schedules) | `decatur-il` | VP · TU · Alerts | Spare |
 | CTtransit (Connecticut) | `cttransit` | VP · TU · Alerts | |
 | Pittsburgh Regional Transit | `prt` | Bus and rail: VP · TU · Alerts each | Bus and rail share one schedule |
 | Denver RTD | `rtd` | VP · TU · Alerts | |

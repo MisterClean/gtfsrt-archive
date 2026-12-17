@@ -33,7 +33,7 @@ export function edgeRules(config) {
     `${root}generations/*/${table}/date=*/base64url=${key}/data.parquet`));
   const schedulePrefix = `${root}schedules/base64url=`;
   const versions = [...schedules.keys()].map(key =>
-    `substring(${path}, ${schedulePrefix.length}) strict wildcard "${key}/_feed_digest=v1:*"`).join(' or ');
+    `substring(${path},${schedulePrefix.length}) strict wildcard "${key}/_feed_digest=v1:*"`).join(' or ');
   const tables = [...REQUIRED, ...OPTIONAL].map(table => `ends_with(${path}, "/${table}.parquet")`).join(' or ');
   const rules = [
     rule('almanac_archive_root', 'Block unapproved namespaces, methods, agencies and realtime paths',
