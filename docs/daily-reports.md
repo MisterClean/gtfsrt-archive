@@ -1,11 +1,9 @@
 # Daily quality and cost reports
 
-The maintenance worker writes a report for each closed UTC capture date after
-its raw archive and complete Parquet coverage have matching verified upload
-receipts. It uploads these reports with the ordinary outbox. A failed or late
-compaction leaves that date pending and emits a warning after 4 a.m. Central
-(10:00 UTC during standard time and 09:00 UTC during daylight time). Report
-generation runs in the background so five-minute exports and uploads continue.
+The independent nightly service writes a report for each certified UTC date
+once the raw and replay receipts verify. A failed or late generation leaves
+the date pending. Check coverage by 4 a.m. Central. The collector continues
+its five-minute exports and uploads during the run.
 
 Find immutable reports at
 `validation/reports/daily/v1/date=YYYY-MM-DD/<source-set-sha256>.json`.
@@ -40,13 +38,8 @@ are accounted for. Even then it holds that day's traffic mix constant; it is not
 a measured monthly bill. Canonical capture-day bytes exclude static schedule
 versions and some operational metadata, which remain visible in upload accounting.
 
-To regenerate a closed date while the maintenance worker is stopped:
-
-```sh
-gtfsrt-archive daily-report --date YYYY-MM-DD
-```
-
-The command recovers missing replay inputs from B2 in bounded scratch space. It
-retains existing successful reports on failure. `static-report MANIFEST` performs
+For a failed date, [retry the nightly job](runbooks.md#run-the-independent-nightly-service)
+with its original start date. Existing successful reports remain available.
+`static-report MANIFEST` performs
 the schedule-linkage portion separately and can reconsider an old observation
 after a new static version becomes available.

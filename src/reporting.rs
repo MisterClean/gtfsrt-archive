@@ -462,32 +462,12 @@ struct DailyReport {
     static_linkage: BTreeMap<String, Option<StaticLinkageReport>>,
 }
 
-pub fn needs_daily_reports(data_dir: &Path) -> Result<bool> {
+#[cfg(test)]
+pub(crate) fn needs_daily_reports(data_dir: &Path) -> Result<bool> {
     if !data_dir.join("archive.sqlite").is_file() {
         return Ok(false);
     }
     Ok(!pending_days(data_dir)?.is_empty())
-}
-
-pub async fn write_daily_reports(
-    data_dir: &Path,
-    config: &Config,
-    destination: Option<&UploadDestination>,
-) -> Result<bool> {
-    let days = spawn_blocking({
-        let dir = data_dir.to_owned();
-        move || pending_days(&dir)
-    })
-    .await??;
-    for day in days.into_iter().rev() {
-        if write_daily_report(data_dir, config, destination, day.date)
-            .await?
-            .is_some()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 pub async fn write_daily_report(
@@ -741,6 +721,7 @@ fn existing_report(
     Ok(path.try_exists()?.then_some(path))
 }
 
+#[cfg(test)]
 fn pending_days(data: &Path) -> Result<Vec<ClosedDay>> {
     let journal = Journal::open_readonly(data)?;
     let mut pending = Vec::new();
@@ -1429,7 +1410,6 @@ mod tests {
         );
         assert!(report["costs"]["projection_repeating_capture_day_30_times"].is_null());
         assert!(!needs_daily_reports(data.path())?);
-        assert!(!write_daily_reports(data.path(), &config, None).await?);
 
         journal.allow_test_restore_space();
         archive::rehydrate_partition(&mut journal, &partition, source)?;

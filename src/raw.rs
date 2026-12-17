@@ -102,15 +102,7 @@ pub fn durable_write(path: &Path, bytes: &[u8]) -> Result<()> {
     sync_directory(parent)
 }
 
-const REQUEST: &str = "raw_bundles_requested";
 const CUTOVER: &str = "raw_bundles_after_sequence";
-
-/// Only the existing maintenance writer can honor this request. The scheduler,
-/// reservations and polling tasks are unaffected.
-pub fn request_bundles(data: &Path) -> Result<()> {
-    Journal::open_readonly(data)?;
-    Journal::open(data)?.set_state(REQUEST, "1")
-}
 
 pub fn bundle_boundary(journal: &Journal) -> Result<Option<i64>> {
     let Some(value) = journal.get_state(CUTOVER)? else {
@@ -121,12 +113,27 @@ pub fn bundle_boundary(journal: &Journal) -> Result<Option<i64>> {
     Ok(Some(boundary))
 }
 
-pub fn bundles_requested(journal: &Journal) -> Result<bool> {
-    Ok(journal.get_state(REQUEST)?.as_deref() == Some("1"))
+/// A fresh journal starts at zero. Never reinterpret an interrupted legacy
+/// export as v2, even if the cursor has not advanced past its first page.
+/// Returns the last exported sequence, including any verified historical prefix.
+pub fn ensure_bundle_writer(journal: &Journal) -> Result<i64> {
+    let cursor = sequence_state(journal, EXPORT_CURSOR)?;
+    if let Some(boundary) = bundle_boundary(journal)? {
+        ensure!(boundary <= cursor, "raw cursor behind bundle boundary");
+        return Ok(cursor);
+    }
+    ensure!(
+        cursor == 0
+            && sequence_state(journal, PENDING_PAGE_END)? == 0
+            && sequence_state(journal, "raw_uploaded_sequence")? == 0
+            && journal.get_state("raw_export_manifest")?.is_none(),
+        "unmigrated raw journal: finish the v2 migration with the previous release"
+    );
+    journal.set_state(CUTOVER, "0")?;
+    Ok(0)
 }
 
-/// Caller holds the maintenance lock. A frozen page always resumes in its
-/// original format, including a v1 page interrupted by a migration request.
+/// Caller holds the maintenance lock.
 pub fn export_page(journal: &Journal, outbox: &Path) -> Result<usize> {
     export_through(journal, outbox, journal.latest_sequence()?)
 }
@@ -134,7 +141,7 @@ pub fn export_page(journal: &Journal, outbox: &Path) -> Result<usize> {
 /// Call with the same high-water mark throughout a maintenance pass. Captures
 /// that arrive during compression belong to the next pass.
 pub fn export_through(journal: &Journal, outbox: &Path, through: i64) -> Result<usize> {
-    let cursor = sequence_state(journal, EXPORT_CURSOR)?;
+    let cursor = ensure_bundle_writer(journal)?;
     let pending_end = sequence_state(journal, PENDING_PAGE_END)?;
     let frozen = pending_end > cursor;
     if through <= cursor && !frozen {
@@ -153,37 +160,10 @@ pub fn export_through(journal: &Journal, outbox: &Path, through: i64) -> Result<
         cursor.checked_add(1) == Some(first) && last - cursor == i64::try_from(rows.len())?,
         "raw sequence gap after {cursor}"
     );
-    let mut boundary = bundle_boundary(journal)?;
-    if boundary.is_none()
-        && !frozen
-        && bundles_requested(journal)?
-        && sequence_state(journal, "raw_uploaded_sequence")? == cursor
-    {
-        // Prove the chain, not just the highest observed receipt. Persist the
-        // switch BEFORE freezing a v2 page so a crash cannot change its format.
-        match journal.verify_legacy_chain(cursor) {
-            Ok(()) => {
-                journal.set_state(CUTOVER, &cursor.to_string())?;
-                boundary = Some(cursor);
-                tracing::info!(cursor, "activated cross-feed raw bundles");
-            }
-            Err(error) => tracing::error!(
-                cursor, %error, "cannot prove raw coverage, keeping v1 export active"
-            ),
-        }
-    }
-    ensure!(
-        boundary.is_none_or(|n| n <= cursor),
-        "raw cursor behind bundle boundary"
-    );
     if !frozen {
         journal.set_state(PENDING_PAGE_END, &last.to_string())?;
     }
-    let manifest = if boundary.is_some() {
-        bundle::build(journal, outbox, rows, bundle::TARGET_BYTES)?
-    } else {
-        legacy_page(journal, outbox, rows, first, last)?
-    };
+    let manifest = bundle::build(journal, outbox, rows, bundle::TARGET_BYTES)?;
     let bytes = serde_json::to_vec(&manifest)?;
     let compressed = zstd::stream::encode_all(bytes.as_slice(), 3)?;
     let key = manifest.key(&sha256(&compressed));
@@ -195,86 +175,33 @@ pub fn export_through(journal: &Journal, outbox: &Path, through: i64) -> Result<
     Ok(manifest.captures.len())
 }
 
-fn legacy_page(
-    journal: &Journal,
-    outbox: &Path,
-    rows: Vec<(i64, Capture)>,
-    first: i64,
-    last: i64,
-) -> Result<RawManifest> {
-    let mut groups: BTreeMap<(&str, bool, String), Vec<&Capture>> = BTreeMap::new();
-    for (_, capture) in &rows {
-        if capture.payload_sha256.is_some() {
-            let date = chrono::DateTime::from_timestamp_millis(capture.scheduled_at)
-                .context("invalid capture timestamp")?
-                .format("%Y-%m-%d")
-                .to_string();
-            groups
-                .entry((&capture.feed_id, capture.is_valid(), date))
-                .or_default()
-                .push(capture);
-        }
-    }
-    let mut files = Vec::new();
-    for ((feed, valid, date), captures) in groups {
-        let prefix = if valid { "raw" } else { "quarantine" };
-        let mut object = Vec::new();
-        // Separate valid and quarantined bodies, but retain all observation records.
-        for chunk in captures.chunks(CAPTURES_PER_BLOCK) {
-            let (plain_size, compressed) = compress_block(journal, chunk)?;
-            if !object.is_empty() && object.len() + compressed.len() + 24 > 32 * 1024 * 1024 {
-                files.push(publish_pack(outbox, prefix, feed, &date, &object)?);
-                object.clear();
-            }
-            object.extend_from_slice(MAGIC);
-            object.extend_from_slice(&(plain_size as u64).to_le_bytes());
-            object.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
-            object.extend_from_slice(&compressed);
-        }
-        if !object.is_empty() {
-            files.push(publish_pack(outbox, prefix, feed, &date, &object)?);
-        }
-    }
-    let manifest = RawManifest {
-        schema_version: 1,
-        sequences: vec![],
-        first_sequence: first,
-        last_sequence: last,
-        captures: rows.into_iter().map(|(_, capture)| capture).collect(),
-        files,
-    };
-    Ok(manifest)
-}
-
 fn compress_block(journal: &Journal, captures: &[&Capture]) -> Result<(usize, Vec<u8>)> {
     let mut encoder = zstd::stream::Encoder::new(Vec::new(), 9)?;
-    let mut plain_size = 0;
-    let mut repeated = BTreeMap::new();
-    for (index, capture) in captures.iter().enumerate() {
+    let mut plain_size = 0_usize;
+    let mut seen = BTreeMap::new();
+    for capture in captures {
         let hash = capture
             .payload_sha256
             .as_deref()
             .context("payload reference missing")?;
-        let needed_again = captures[index + 1..]
-            .iter()
-            .any(|later| later.payload_sha256.as_deref() == Some(hash));
-        let body = if needed_again {
-            journal.read_payload(hash)?
-        } else {
-            journal.read_payload_for_export(hash)?
-        };
-        if let Some(previous) = repeated.get(hash) {
-            ensure!(previous == &body, "SHA-256 collision in raw batch");
+        let length = capture.payload_length.context("payload length missing")?;
+        // The immutable, content-addressed spool holds one body per hash.
+        // Emit each body once. Every observation still has its own manifest row.
+        if let Some(previous) = seen.insert(hash, length) {
+            ensure!(
+                previous == length,
+                "inconsistent length for repeated raw payload"
+            );
             continue;
         }
-        plain_size += body.len() + 40;
-        ensure!(plain_size <= MAX_BLOCK, "raw block exceeds safety bound");
+        plain_size = plain_size
+            .checked_add(40)
+            .and_then(|size| size.checked_add(usize::try_from(length).ok()?))
+            .filter(|size| *size <= MAX_BLOCK)
+            .context("raw block exceeds safety bound")?;
         encoder.write_all(&hex::decode(hash)?)?;
-        encoder.write_all(&(body.len() as u64).to_le_bytes())?;
-        encoder.write_all(&body)?;
-        if needed_again {
-            repeated.insert(hash, body);
-        }
+        encoder.write_all(&length.to_le_bytes())?;
+        journal.stream_payload(hash, length, &mut encoder)?;
     }
     Ok((plain_size, encoder.finish()?))
 }
@@ -288,24 +215,6 @@ fn sequence_state(journal: &Journal, key: &str) -> Result<i64> {
         .unwrap_or(0);
     ensure!(value >= 0, "negative journal sequence state {key}");
     Ok(value)
-}
-
-fn publish_pack(
-    outbox: &Path,
-    prefix: &str,
-    feed: &str,
-    date: &str,
-    object: &[u8],
-) -> Result<Artifact> {
-    let hash = sha256(object);
-    let key = format!("{prefix}/v1/feed={feed}/date={date}/{hash}.gtfr.zst");
-    durable_write(&outbox.join(&key), object)?;
-    Ok(Artifact {
-        path: key,
-        sha256: hash,
-        bytes: object.len() as u64,
-        blocks: vec![],
-    })
 }
 
 /// Decodes a raw block and verifies each body hash. Never trusts embedded lengths.
@@ -429,6 +338,33 @@ pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(result)
 }
 
+// Historical reader fixtures need the old single-feed key and no index.
+// Reuse the current encoder so no legacy encoder ships or needs maintaining.
+#[cfg(test)]
+pub(crate) fn historical_fixture(journal: &Journal, outbox: &Path) -> Result<()> {
+    let rows = journal.captures_after(sequence_state(journal, EXPORT_CURSOR)?, 1024)?;
+    let tmp = tempfile::tempdir()?;
+    let mut page = bundle::build(journal, tmp.path(), rows, bundle::TARGET_BYTES)?;
+    page.schema_version = 1;
+    page.sequences.clear();
+    for file in &mut page.files {
+        let feed = &file.blocks[0].feed_id;
+        assert!(file.blocks.iter().all(|block| block.feed_id == *feed));
+        let mut parts = file.path.split('/');
+        let prefix = parts.next().unwrap();
+        let date = parts.nth(1).unwrap();
+        let key = format!("{prefix}/v1/feed={feed}/{date}/{}.gtfr.zst", file.sha256);
+        durable_write(&outbox.join(&key), &fs::read(tmp.path().join(&file.path))?)?;
+        file.path = key;
+        file.blocks.clear();
+    }
+    let bytes = zstd::stream::encode_all(serde_json::to_vec(&page)?.as_slice(), 3)?;
+    let key = page.key(&sha256(&bytes));
+    durable_write(&outbox.join(&key), &bytes)?;
+    journal.set_state("raw_export_manifest", &key)?;
+    journal.set_state(EXPORT_CURSOR, &page.last_sequence.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,7 +389,7 @@ mod tests {
     fn interrupted_export_replays_the_same_manifest_after_new_captures_arrive() {
         let dir = tempfile::tempdir().unwrap();
         let outbox = dir.path().join("outbox");
-        let manifest_dir = outbox.join("manifests/raw/v1");
+        let manifest_dir = outbox.join("manifests/raw/v2");
         let mut journal = Journal::open(dir.path()).unwrap();
         let mut capture = skipped_capture();
         journal.commit(&capture, None).unwrap();
@@ -514,6 +450,38 @@ mod tests {
         assert_eq!(size, plain.len());
         assert_eq!(encoded, zstd::stream::encode_all(plain.as_slice(), 9)?);
 
+        Ok(())
+    }
+
+    #[test]
+    fn corrupted_spool_cannot_advance_a_frozen_v2_page() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outbox = dir.path().join("outbox");
+        let mut journal = Journal::open(dir.path())?;
+        let mut capture = skipped_capture();
+        let body = b"original";
+        let hash = sha256(body);
+        capture.payload_sha256 = Some(hash.clone());
+        capture.payload_length = Some(body.len() as u64);
+        journal.commit(&capture, Some(body))?;
+        let file = dir
+            .path()
+            .join("payloads")
+            .join(&hash[..2])
+            .join(format!("{hash}.zst"));
+        let original = fs::read(&file)?;
+        for invalid in [&b"replaced"[..], b"short", b"too long!"] {
+            fs::write(&file, zstd::stream::encode_all(invalid, 3)?)?;
+            assert!(export_page(&journal, &outbox).is_err());
+            assert_eq!(bundle_boundary(&journal)?, Some(0));
+            assert_eq!(sequence_state(&journal, EXPORT_CURSOR)?, 0);
+            assert_eq!(sequence_state(&journal, PENDING_PAGE_END)?, 1);
+            assert!(list_files(&outbox.join("manifests"))?.is_empty());
+        }
+        fs::write(file, original)?;
+        assert_eq!(export_page(&journal, &outbox)?, 1);
+        assert_eq!(export_page(&journal, &outbox)?, 0);
+        assert_eq!(list_files(&outbox.join("manifests/raw/v2"))?.len(), 1);
         Ok(())
     }
 
@@ -585,7 +553,7 @@ mod tests {
         }
 
         assert_eq!(export_page(&journal, &outbox)?, observations.len());
-        let manifests = list_files(&outbox.join("manifests/raw/v1"))?;
+        let manifests = list_files(&outbox.join("manifests/raw/v2"))?;
         assert_eq!(manifests.len(), 1);
         let manifest: RawManifest =
             serde_json::from_slice(&zstd::stream::decode_all(fs::File::open(&manifests[0])?)?)?;
@@ -627,55 +595,16 @@ mod tests {
     }
 
     #[test]
-    fn frozen_pages_keep_their_format_across_crashes_and_activation_requests() -> Result<()> {
-        for start_in_v2 in [false, true] {
+    fn missing_boundary_never_relabels_an_existing_or_frozen_page() -> Result<()> {
+        for key in [PENDING_PAGE_END, EXPORT_CURSOR, "raw_uploaded_sequence"] {
             let dir = tempfile::tempdir()?;
-            let outbox = dir.path().join("outbox");
             let mut journal = Journal::open(dir.path())?;
-            if start_in_v2 {
-                request_bundles(dir.path())?;
-            }
-            let mut row = skipped_capture();
-            journal.commit(&row, None)?;
-            export_page(&journal, &outbox)?;
-            let first = list_files(&outbox)?;
-            assert_eq!(first.len(), 1);
-            assert!(first[0].starts_with(outbox.join(if start_in_v2 {
-                "manifests/raw/v2"
-            } else {
-                "manifests/raw/v1"
-            })));
-            // Simulate power loss after fsync but before the export cursor commit.
-            journal.set_state(EXPORT_CURSOR, "0")?;
-            drop(journal);
-            request_bundles(dir.path())?;
-            let mut journal = Journal::open(dir.path())?;
-            row.attempt_id = "after".into();
-            journal.commit(&row, None)?;
-            assert_eq!(export_page(&journal, &outbox)?, 1);
-            assert_eq!(first, list_files(&outbox)?);
-            assert_eq!(bundle_boundary(&journal)?, start_in_v2.then_some(0));
-            assert_eq!(export_page(&journal, &outbox)?, 1);
-            assert_eq!(list_files(&outbox)?.len(), 2);
+            journal.commit(&skipped_capture(), None)?;
+            journal.set_state(key, "1")?;
+            assert!(ensure_bundle_writer(&journal).is_err());
+            assert_eq!(bundle_boundary(&journal)?, None);
+            assert!(!dir.path().join("outbox").exists());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn unproven_v1_watermark_keeps_legacy_exports_active() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut journal = Journal::open(dir.path())?;
-        let outbox = dir.path().join("outbox");
-        let mut row = skipped_capture();
-        journal.commit(&row, None)?;
-        export_page(&journal, &outbox)?;
-        journal.set_state("raw_uploaded_sequence", "1")?;
-        request_bundles(dir.path())?;
-        row.attempt_id = "second".into();
-        journal.commit(&row, None)?;
-        assert_eq!(export_page(&journal, &outbox)?, 1);
-        assert_eq!(bundle_boundary(&journal)?, None);
-        assert_eq!(list_files(&outbox.join("manifests/raw/v1"))?.len(), 2);
         Ok(())
     }
 

@@ -283,7 +283,7 @@ pub(super) async fn finish(
 ) -> Result<()> {
     seed_inventory(data, input).await?;
     control::check_current(input, key, day.date).await?;
-    storage::upload_outbox(data, Arc::clone(output)).await?;
+    storage::upload_nightly_outbox(data, Arc::clone(output)).await?;
     control::check_current(input, key, day.date).await?;
     storage::publish_compatibility(data, config, Arc::clone(output)).await?;
     let commits = compare_compat(data, &Reader::new(input.store.as_ref()), day).await?;

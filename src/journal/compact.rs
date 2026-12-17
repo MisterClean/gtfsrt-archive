@@ -44,6 +44,7 @@ fn load(journal: &Journal, key: &str) -> Result<RawManifest> {
     let mut bytes = Vec::new();
     use std::io::Read;
     (&file).take(LIMIT + 1).read_to_end(&mut bytes)?;
+    crate::release_file_cache(&file);
     ensure!(
         bytes.len() as u64 == receipt.bytes && sha256(&bytes) == range.digest,
         "journal page checksum mismatch"

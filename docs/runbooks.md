@@ -95,7 +95,7 @@ disabled until the publisher's validator behavior is verified.
   verification. Investigate key conflicts before retrying.
 - Investigate when verified upload lag exceeds 15 minutes or volume use
   exceeds 70%. At 85%, increase capacity or use a recovery volume before
-  resuming disk-intensive work. The worker pauses compaction when free space
+  resuming disk-intensive work. The worker pauses new exports when free space
   falls below 15%. Retain unuploaded data and the existing journal. Record any
   collection gap if the volume fills.
 - Health includes a cached `spool` sample with physical compressed payload bytes,
@@ -104,87 +104,29 @@ disabled until the publisher's validator behavior is verified.
   This is a recent-rate forecast, not a prediction of scheduled cleanup or other
   disk activity. The worker samples during maintenance, at most once per minute;
   health requests read the cached sample without scanning the payload directory.
-- The worker starts normal compaction on the first maintenance pass at or
-  after 2 a.m. Central. On spring-forward day that is 3 a.m. Central.
-  Once a UTC date is eligible, the worker can retry it on subsequent passes
-  and recompact it if late captures arrive.
-- Keep the previous generation when a compaction or validation pass fails.
-  Diagnose the logged error, then rerun `gtfsrt-archive compact --date YYYY-MM-DD`
-  when the maintenance compactor is idle. Validate the resulting manifest and
-  verify each listed object before using the generation.
+- The collector certifies eligible dates for the independent nightly service
+  after 2 a.m. Central, or 3 a.m. when the clock springs forward. A late
+  capture creates a new revision. On failure, keep the previous generation
+  and follow the [nightly retry procedure](#run-the-independent-nightly-service).
 
 Find static check outcomes by agency under `outbox/static/<agency>/checks`.
 A failed check leaves the previous valid schedule available. Inspect metadata
 coverage and resolve historical schedule candidates as described in
 [Static GTFS archives](static-gtfs.md).
 
-## Switch the raw writer to cross-feed bundles
+## Verify v2 raw bundles
 
-**Allow for a brief interruption during the initial installation.** The current service
-auto-deploys from `main` with a single collector on a persistent volume.
-[Railway documents brief downtime when redeploying with a volume](https://docs.railway.com/deployments/healthchecks).
-A successful health check cannot prove that each scheduled poll ran. Keep
-the branch unmerged while continuous sampling is required and the initial
-installation lacks a rehearsed continuity path. Never overlap collectors
-against one journal, hot-swap the running executable, or count a recovered
-gap record as a successful HTTP observation.
+Keep one collector on its original volume. Disable deployment overlap.
+Compare `gtfsrt-archive status` before and after a restart. Check per-feed
+attempts, pending requests, recovery ranges and the verified upload watermark.
+An offline slot records a missed observation and cannot recover an HTTP body.
 
-### Rehearse without a live feed or bucket
-
-Run the following on the feature branch. The synthetic HTTP test uses
-localhost. The object store is in memory and temporary journals are isolated.
-
-```sh
-cargo test --locked live_http_request_survives_the_bundle_switch
-cargo test --locked live_cutover_preserves_every_attempt_and_rebuilds_identical_shards
-cargo test --locked bundle
-cargo test --locked frozen_pages
-```
-
-The HTTP fixture switches writers while a request is in flight. The replay
-fixture uploads v1, queues the request with a backlog, drains it, then writes
-a 67-feed window at ten slots per feed. With tiny test bodies it has 201
-indexed frames and one valid bundle. It crosses UTC midnight, discards the
-local source and verifies both replay days against the original Parquet.
-The result depends on payload sizes in production. A real page can require
-several objects.
-
-### Activate only on an already upgraded service
-
-1. Confirm the running collector **and** its supervised worker understand both
-   formats. Verify the private destination binding, a recent successful restore
-   audit, backed-up journal and volume, and a tested recovery build that can read
-   v2. Record the last scheduled time per feed, pending requests, attempt counts,
-   recovery ranges and raw upload watermark. Confirm the closed v1 day passes
-   [full replay verification](#verify-a-full-day-from-b2-raw-packs).
-2. For a supervised deployment, set `ARCHIVE_RAW_BUNDLES=1` to request the
-   switch after a recent verified raw and replay restore audit, a disk reserve
-   check and offline recovery. Removing the setting cannot reverse a committed
-   switch. For manual activation, run the following on the existing service.
-   The request writes a journal flag. It launches no worker or collector. Repeat
-   invocations keep the same request.
-
-   ```sh
-   gtfsrt-archive --data-dir /data status
-   gtfsrt-archive --data-dir /data request-raw-bundles
-   gtfsrt-archive --data-dir /data status
-   ```
-
-3. While `raw_bundles_requested` is true and `raw_bundles_after_sequence` is
-   null, the existing exporter finishes any frozen page and waits for verified
-   v1 uploads. It checks the local manifest receipt chain from sequence 1
-   through the export cursor. A missing or conflicting receipt keeps v1
-   active and logs an error. Investigate the evidence without editing cursors.
-4. On the next eligible page the worker saves the last v1 sequence **N**
-   before freezing v2. Zero is valid on a fresh journal. The first new page
-   begins at **N + 1**. Check that `raw_uploaded_sequence` crosses N after
-   read-back and the unuploaded age returns to normal. A boundary by itself
-   proves only the local format choice. No collector restart is required.
-5. Reconcile every scheduled feed slot around the change with actual request
-   starts, outcomes and attempt IDs. Check missing slots, duplicates, new
-   recovery ranges and interrupted requests independently. Verify the first
-   v2 restore sample and the next closed day spanning both versions. Hold
-   further migration if any slot or byte is unexplained.
+Every new page is a cross-feed bundle with a sequence-indexed manifest.
+`raw_bundles_after_sequence` is zero on a fresh journal. On the migrated
+volume it remains the last v1 sequence. If an existing export cursor or
+frozen page lacks that boundary, the worker refuses to guess. Preserve
+the volume and use the previous migration-capable release to verify the
+prefix before upgrading. Never manually edit the journal to force a switch.
 
 **Recovery is forward-only after the boundary.** Keep the compatible worker,
 journal, payloads, outbox and receipt history. Failed uploads retry immutable
@@ -203,84 +145,50 @@ deployment. Reconcile the entire mixed UTC date separately after it closes.
 
 ## Run the independent nightly service
 
-Deploy a pinned build as `archive-nightly` with the Docker start command
-overridden before connecting the repository. Allocate one replica, zero
-overlap, restart policy `NEVER`, 2 vCPU, 3 GB memory and an independent
-16 GB Railway volume at `/work`. Set `ARCHIVE_DATA_DIR=/work` and the same
-`ARCHIVE_PROFILE` and feed configuration as the collector. Never mount
-`/data` here. Every invocation checks the mount and takes the same file lock.
-The production cron expression is `*/15 7-10 * * *` in UTC. The job only
-processes closed UTC dates after the Central batch opens. The application
-limits processing to 90 minutes. Check the 04:00 Central deadline separately.
+Use one `archive-nightly` cron replica with zero overlap, restart policy
+`NEVER` and an independent volume mounted at `/work`. Set
+`ARCHIVE_DATA_DIR=/work` and match the collector's profile, feed configuration,
+bucket, endpoint and region. Never mount the collector's `/data` here.
+Each invocation verifies the mount and locks the workspace. The cron window
+`*/15 7-10 * * *` is UTC. The application enforces the Central batch opening,
+a 90-minute runtime limit and a 4 a.m. Central verification deadline.
 
-Use the collector's bucket, region and endpoint. Add a bucket-scoped B2
-key with list and read permissions in `ARCHIVE_READ_KEY_ID` and
-`ARCHIVE_READ_SECRET` on this service only. Keep AWS write credentials off
-the shadow job. It needs no live agency credentials. Start with
+The production collector records `nightly.owner.v2` as `2026-12-16`.
+Check `nightly_owner_since` and `raw_bundles_after_sequence` in health.
+Keep `ARCHIVE_NIGHTLY_HANDOFF` equal to the recorded date. The date survives
+a restart and cannot be moved. An unassigned collector can capture and
+upload raw and static data but cannot certify a day or publish realtime
+Parquet. Initial ownership requires the first unprocessed date, a previous
+daily report, and drained derived uploads and compatible exports.
 
-```sh
-gtfsrt-archive nightly --once --shadow --from 2026-12-15
-```
-
-An early invocation logs `no eligible nightly capture dates`. This verifies
-the mount and command only. The first mixed date becomes eligible on Dec 16
-at 02:00 Central. An invocation without a report waits for the next tick
-until the deadline. If the bridge has only a published daily report, the
-job can still verify replay by scanning v1 and v2. This fallback alone
-does not qualify the publisher for handoff.
-
-Set `ARCHIVE_NIGHTLY_FROM=2026-12-15` on a collector running the same build
-to seal day indexes while the collector still owns publication. Leave
-`ARCHIVE_NIGHTLY_HANDOFF` unset. The collector checks slots, pending requests,
-recovery, raw receipt continuity and the current per-agency generation.
-The independently rebuilt generation must match those plans. Shadow compares
-replay manifests, shards, the full daily report and compatible manifests,
-including the previous scheduled day's contributions. Review the structured
-`verified nightly generation` messages, runtimes, scratch peak, closure
-and restore evidence. A marker on `/work` skips successful revisions.
-An empty replacement volume redoes the work. Preserve any interrupted
-workspace for diagnosis and monitor free space before retry.
-
-After a certified shadow run, repeat the first date from empty scratch
-on that same isolated service with its read-only key.
+Set `ARCHIVE_READ_KEY_ID` and `ARCHIVE_READ_SECRET` to the private reader.
+Supply the publisher through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
+on the nightly service. Both must point at the same bucket. No live agency
+credentials are needed. Keep the first date fixed across retries.
 
 ```sh
-gtfsrt-archive nightly --once --shadow --from 2026-12-15 --rehearse
+gtfsrt-archive nightly --once --publish --from 2026-12-16
 ```
 
-Normal shadow dates run first. The retry uses a new temporary workspace,
-rechecks B2, compares the full proof and records a separate
-`rehearsed-<date>-<revision>.json` on success. Look for
-`empty scratch shadow retry passed`. Repeat invocations reuse that matching
-proof. Count distinct certified UTC dates only. Remove `--rehearse` before
-switching to publication.
+1. Check for the certified revision at `control/v2/days/`. Pending attempts,
+   incomplete recovery, gaps in verified raw receipts or missing inputs hold
+   certification. An early cron tick waits for the next invocation. A missing
+   index after the deadline fails the run.
+2. Check the rebuilt generation against the certified plan, the daily report,
+   compatible commits, inventory and `control/v2/complete`. Nightly can rebuild
+   from empty scratch. A matching marker on `/work` avoids duplicate work.
+3. Confirm `nightly completion imported` on the collector. The collector checks
+   the replay files before granting cleanup eligibility. A revision of D
+   invalidates the dependent import for D+1. The worker projects verified
+   journal pages only after a successful restore audit and keeps the manifests.
 
-### Transfer publishing ownership
+For an independent comparison, use a separate read-only workspace with
+the same reader and no AWS writer credentials. Choose a certified date.
+`--rehearse` repeats the first date from empty scratch and compares proofs.
 
-1. Require at least three consecutive full certified shadow dates including a
-   busy weekday, the mixed day, a retry from empty scratch and a successful
-   restore. Resolve all differences before switching. Keep one publisher.
-2. Let D be the first unprocessed UTC date. Verify D−1 replay, report,
-   compatible commits and downstream inventory. Drain derived uploads.
-   Back up the collector volume. Disable scheduled shadow execution during
-   the change and confirm no instance is running.
-3. Set `ARCHIVE_NIGHTLY_HANDOFF` on the collector to D in ISO format before
-   the next batch opens. Confirm the log `collector realtime publishing fenced`
-   and the persisted `nightly.owner.v2` value. A rejected request leaves the
-   collector publishing. **Never start the second publisher in that case.**
-   Removing the environment flag cannot undo a persisted handoff.
-4. Restrict the collector to its remaining responsibilities. On the isolated
-   job, keep the independent reader and add a separate scoped publisher
-   through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` bound to the same
-   destination. Test access on private fixtures. Keep raw deletion disabled.
-   Set the command to `gtfsrt-archive nightly --once --publish --from D`
-   with D replaced by the fenced date, then resume the cron schedule.
-5. Check `control/v2/complete`, `nightly completion imported`, the B2 daily
-   report, inventory and next downstream sync. A failed import holds local
-   evidence. The collector streams one agency at a time into scratch to
-   verify the replay files before recording cleanup eligibility. Compatible
-   coverage needs both dependent fetch days. A revision of D also invalidates
-   the dependent import for D+1.
+```sh
+gtfsrt-archive nightly --once --shadow --from 2026-12-16 --rehearse
+```
 
 On failure keep raw collection running and retry the same pinned nightly
 command on the same locked service. Preserve the journal, checkpoints, raw
@@ -386,9 +294,8 @@ generation or a larger range of retained data.
 
 `gtfsrt-archive rehydrate --date YYYY-MM-DD` restores an evicted UTC day's capture
 rows and valid payloads from its committed remote generations, preserving original
-sequence IDs. `compact --date` performs this recovery automatically when B2 is
-configured. The worker also restores a closed date when late captures need a new
-cumulative generation. Missing or corrupt remote files leave the recovery marker
+sequence IDs. The worker restores a closed date when late captures require
+certification of a new cumulative generation. Missing or corrupt remote files leave the recovery marker
 in place and block publication of an incomplete generation. Recovery of an entirely
 lost service volume still needs its journal metadata backup, including the verified
 receipts and eviction markers; keep volume backups for that separate requirement.
@@ -441,10 +348,9 @@ small exclusive-lock batches and protects conditional-request bodies.
 Capture sequence and per-feed schedule watermarks survive eviction. Minute
 rollups preserve health counts across cache removal and interrupted rehydration;
 the rolling report's cutoff is rounded down to a UTC minute and is included as
-`metrics_window_start_ms`. Cache pruning pauses while compaction is active, and
-five-minute raw export/upload continues independently of that compaction job.
-Volume capacity still needs to cover captures awaiting the nightly batch,
-temporary compaction output, rehydration scratch space and the 15% collection
+`metrics_window_start_ms`. Raw export and upload continue while the separate
+job builds Parquet. The collector volume must cover captures awaiting the
+nightly batch, rehydration scratch space and the 15% collection
 reserve. Manifests, receipts,
 rollups and static versions remain local and grow more slowly than the payloads.
 

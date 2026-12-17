@@ -1,4 +1,5 @@
 use super::*;
+use chrono::Utc;
 
 use object_store::memory::InMemory;
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -7,7 +8,26 @@ use protobuf::{Message, MessageField};
 use crate::archive::ArchiveManifest;
 use crate::model::{Capture, SCHEMA_VERSION};
 use crate::proto::gtfs_realtime::{FeedEntity, FeedHeader, FeedMessage, VehiclePosition};
-use crate::storage::{UploadReceipt, require_store, upload_outbox};
+use crate::storage::{UploadReceipt, require_store, upload_fixture};
+
+async fn prepare_compatibility(
+    data: &Path,
+    config: &Config,
+    destination: Option<&UploadDestination>,
+) -> Result<bool> {
+    prepare_compatibility_before(data, config, destination, Utc::now().date_naive()).await
+}
+
+/// Prepare one eligible UTC fetch day. A day becomes eligible together with
+/// its scheduled-day source so the previous day's spillover cannot publish alone.
+async fn prepare_compatibility_before(
+    data: &Path,
+    config: &Config,
+    destination: Option<&UploadDestination>,
+    compact_before: NaiveDate,
+) -> Result<bool> {
+    prepare_between(data, config, destination, NaiveDate::MIN, compact_before).await
+}
 
 const AGENCY: &str = "sample";
 const FEED: &str = "sample-vehicle";
@@ -194,7 +214,7 @@ interval_seconds = 30
     }
 
     async fn upload(&self) -> Result<usize> {
-        upload_outbox(self.data(), Arc::clone(&self.destination)).await
+        upload_fixture(self.data(), Arc::clone(&self.destination)).await
     }
 
     async fn publish(&self) -> Result<usize> {
@@ -680,7 +700,7 @@ async fn live_b2_publication() -> Result<()> {
         journal.set_state(&key, &serde_json::to_string(&job)?)?;
     }
 
-    let upload_receipts = upload_outbox(data, Arc::clone(&destination)).await?;
+    let upload_receipts = upload_fixture(data, Arc::clone(&destination)).await?;
     let newly_published = publish_compatibility(data, &config, Arc::clone(&destination)).await?;
     assert_eq!(newly_published, expected_new);
     let mut verified_files = 0;

@@ -950,7 +950,7 @@ mod tests {
 
     use super::*;
     use crate::model::{Capture, sha256};
-    use crate::storage::{audit::audit_for_day, upload_outbox};
+    use crate::storage::{audit::audit_for_day, upload_fixture};
 
     const ORIGINAL: &[u8] = b"\x0a\x07\x0a\x032.0\x18\x01";
     const LATE: &[u8] = b"\x0a\x07\x0a\x032.0\x18\x02";
@@ -1025,7 +1025,7 @@ mod tests {
         journal.commit(&original, Some(ORIGINAL))?;
         journal.commit(&current, Some(CURRENT))?;
         raw::export_page(&journal, &outbox)?;
-        upload_outbox(data, Arc::clone(&destination)).await?;
+        upload_fixture(data, Arc::clone(&destination)).await?;
 
         let raw_report = audit_for_day(data, &destination, today, |_| Ok(0))
             .await?
@@ -1041,7 +1041,7 @@ mod tests {
             .unwrap();
         let archive = archive::validate(&manifest_path)?;
         journal.set_state(&format!("compacted:{date}"), "1")?;
-        upload_outbox(data, Arc::clone(&destination)).await?;
+        upload_fixture(data, Arc::clone(&destination)).await?;
         let upgraded = audit_for_day(data, &destination, today, |_| Ok(0))
             .await?
             .unwrap();
@@ -1145,16 +1145,17 @@ mod tests {
         });
         let mut journal = Journal::open(data)?;
         let day = DateTime::UNIX_EPOCH.date_naive();
-        if bundles {
-            raw::request_bundles(data)?;
-        }
         let day_after = |days| day.checked_add_days(Days::new(days)).unwrap();
         let cutoffs = |days| RetentionCutoffs::new(day_after(days), 1, 7);
         journal.commit(
             &sample_capture("original", 1_000, 1, ORIGINAL),
             Some(ORIGINAL),
         )?;
-        raw::export_page(&journal, &outbox)?;
+        if bundles {
+            raw::export_page(&journal, &outbox)?;
+        } else {
+            raw::historical_fixture(&journal, &outbox)?;
+        }
         let raw_pack = raw::list_files(&outbox.join("raw"))?.pop().unwrap();
         let raw_key = canonical_key(&outbox_key(&outbox, &raw_pack)?)?;
         let raw_bytes = fs::read(&raw_pack)?;
@@ -1162,7 +1163,7 @@ mod tests {
             .pop()
             .unwrap();
         let manifest = archive::read_manifest_metadata(&manifest_path)?;
-        upload_outbox(data, Arc::clone(&destination)).await?;
+        upload_fixture(data, Arc::clone(&destination)).await?;
         let evidence = audit_for_day(data, &destination, day_after(2), |_| Ok(0)).await?;
         assert!(matches!(
             evidence.map(|report| report.parquet),

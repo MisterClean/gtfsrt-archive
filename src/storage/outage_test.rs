@@ -162,15 +162,6 @@ fn record(attempt: &str, scheduled: i64, timestamp: u64, payload: &[u8]) -> Capt
 
 #[tokio::test]
 async fn storage_outage_keeps_collection_durable_and_upload_recovers_exactly_once() -> Result<()> {
-    check_outage(false).await
-}
-
-#[tokio::test]
-async fn bundle_outage_allows_live_commits_and_resumes_in_sequence() -> Result<()> {
-    check_outage(true).await
-}
-
-async fn check_outage(bundles: bool) -> Result<()> {
     let data = tempfile::tempdir()?;
     let outbox = data.path().join("outbox");
     let store = Arc::new(OutageStore::default());
@@ -179,9 +170,6 @@ async fn check_outage(bundles: bool) -> Result<()> {
         fingerprint: sha256(b"outage-fixture-destination"),
     });
     let mut journal = Journal::open(data.path())?;
-    if bundles {
-        raw::request_bundles(data.path())?;
-    }
     let first = record("first", 1_000, 1, FIRST_BODY);
     journal.commit(&first, Some(FIRST_BODY))?;
     assert_eq!(raw::export_page(&journal, &outbox)?, 1);
@@ -246,11 +234,7 @@ async fn check_outage(bundles: bool) -> Result<()> {
     assert_eq!(writes.iter().collect::<BTreeSet<_>>().len(), writes.len());
 
     let mut restored = BTreeMap::new();
-    let prefix = ObjectPath::from(if bundles {
-        "manifests/raw/v2"
-    } else {
-        "manifests/raw/v1"
-    });
+    let prefix = ObjectPath::from("manifests/raw/v2");
     for item in store
         .memory
         .list(Some(&prefix))

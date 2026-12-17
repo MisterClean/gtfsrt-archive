@@ -494,6 +494,7 @@ pub fn rehydrate_partition(
     journal.finish_rehydrating(partition)
 }
 
+#[cfg(test)]
 pub(super) fn validate_local_or_uploaded(
     journal: &Journal,
     path: &Path,

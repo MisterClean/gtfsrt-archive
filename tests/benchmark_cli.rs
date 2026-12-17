@@ -81,18 +81,6 @@ fn trip_capture(attempt: &str, scheduled_at: i64, delay: i32) -> Result<(Capture
     Ok((capture, body))
 }
 
-fn archive_day(journal: &Journal, outbox: &Path, date: NaiveDate) -> Result<()> {
-    for path in archive::compact_day(journal, outbox, date)? {
-        let manifest = archive::validate(&path)?;
-        for file in manifest.files {
-            if !matches!(file.table.as_str(), "captures" | "snapshot_bodies") {
-                fs::remove_file(outbox.join(&file.path))?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn benchmark(
     input: &Path,
     output: &Path,
@@ -238,7 +226,6 @@ fn date_flags_must_be_paired() -> Result<()> {
 )]
 fn live_benchmark_executes_all_isolated_modes_against_two_dates() -> Result<()> {
     let temp = tempfile::tempdir_in("/dev/shm").or_else(|_| tempfile::tempdir())?;
-    let outbox = temp.path().join("outbox");
     let output = temp.path().join("benchmark");
     let first = DateTime::UNIX_EPOCH.date_naive();
     let second = first.checked_add_days(Days::new(1)).unwrap();
@@ -252,13 +239,12 @@ fn live_benchmark_executes_all_isolated_modes_against_two_dates() -> Result<()> 
     repeat.http_status = Some(304);
     repeat.outcome = "unchanged".into();
     journal.commit(&repeat, None)?;
-    archive_day(&journal, &outbox, first)?;
     let (b, revised) = trip_capture("revised", 86_400_000 + 1, 15)?;
     journal.commit(&b, Some(&revised))?;
-    archive_day(&journal, &outbox, second)?;
+    let outbox = archive::benchmark_snapshot(&journal, &[first, second], temp.path())?;
     drop(journal);
 
-    let (run, capped) = benchmark(&outbox, &output, first, end)?;
+    let (run, capped) = benchmark(outbox.path(), &output, first, end)?;
     ensure!(
         run.status.success(),
         "benchmark failed {}: {}",

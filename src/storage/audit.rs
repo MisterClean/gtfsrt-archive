@@ -742,7 +742,7 @@ mod tests {
     use object_store::path::Path as Key;
 
     use super::*;
-    use crate::storage::upload_outbox;
+    use crate::storage::upload_fixture;
 
     const EMPTY_FEED: &[u8] = b"\x0a\x07\x0a\x032.0\x18\x01";
     const MALFORMED_FEED: &[u8] = b"\x0a\x07\x0a";
@@ -805,7 +805,7 @@ mod tests {
         )?;
         raw::export_page(&journal, &outbox)?;
         archive::compact_test_day(&journal, &outbox, DateTime::UNIX_EPOCH.date_naive())?;
-        assert!(upload_outbox(data.path(), Arc::clone(&destination)).await? > 0);
+        assert!(upload_fixture(data.path(), Arc::clone(&destination)).await? > 0);
         // Remove only synthetic test fixtures. The audit must read the mock remote bytes.
         fs::remove_dir_all(&outbox)?;
 
@@ -849,7 +849,7 @@ mod tests {
         let mut journal = Journal::open(data.path())?;
         journal.commit(&capture("empty-feed", EMPTY_FEED, true), Some(EMPTY_FEED))?;
         raw::export_page(&journal, &outbox)?;
-        upload_outbox(data.path(), Arc::clone(&destination)).await?;
+        upload_fixture(data.path(), Arc::clone(&destination)).await?;
         let local_pack = raw::list_files(&outbox.join("raw"))?
             .pop()
             .context("no raw pack")?;
@@ -894,7 +894,7 @@ mod tests {
             Some(MALFORMED_FEED),
         )?;
         raw::export_page(&journal, &outbox)?;
-        upload_outbox(data.path(), Arc::clone(&destination)).await?;
+        upload_fixture(data.path(), Arc::clone(&destination)).await?;
         let error = audit_fixture(data.path(), &destination).await.unwrap_err();
         assert!(error.to_string().contains("must decode"));
         assert!(journal.get_state(RESTORE_AUDIT_STATE)?.is_none());
