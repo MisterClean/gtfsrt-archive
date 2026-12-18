@@ -1,6 +1,12 @@
 version = "2026-12-17.1"
 profile = "canary"
 
+# Append in deployment order. The collector seals the actual boot time of
+# these feeds from the journal, independently of their first successful poll.
+[[feed_additions]]
+previous_version = "2026-12-10.1"
+feeds = ["decatur-il-vp", "decatur-il-tu", "decatur-il-alerts"]
+
 [expected]
 agencies = 23
 vehicle_positions = 24

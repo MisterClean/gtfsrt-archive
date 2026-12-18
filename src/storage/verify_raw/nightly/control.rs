@@ -107,6 +107,8 @@ pub(super) fn seal(
         "SELECT EXISTS(SELECT 1 FROM pending_attempts WHERE json_extract(record,'$.scheduled_at')>=?1 AND json_extract(record,'$.scheduled_at')<?2)",
         [start,end],|r|r.get(0))?;
     ensure!(!pending, "pending HTTP attempts on {date}");
+    let activations = history::origins(journal, config, end)?;
+    let historical = history::resolve(config, &activations, end)?;
     let plans = archive::plan_partitions(journal, date, ArchiveLayout::ReplayOnly)?;
     let mut day = Day {
         schema: 2,
@@ -114,7 +116,8 @@ pub(super) fn seal(
         destination: journal
             .get_state(storage::DESTINATION_STATE)?
             .context("unbound collector")?,
-        config: signature(config)?,
+        config: history::signature(&historical)?,
+        activations,
         owner: "nightly".into(),
         plans,
         manifests: Vec::new(),
@@ -148,6 +151,7 @@ pub(super) fn seal(
         Ok(())
     })?;
     ensure!(cursor >= last, "incomplete raw chain for {date}");
+    reporting::check_slots(journal, &historical, date)?;
     Ok(day)
 }
 
@@ -177,7 +181,6 @@ pub fn prepare_nightly_inputs(
         };
         if let Some(last) = journal.latest_after(date, covered)? {
             let day = seal(data, &journal, config, date)?;
-            reporting::check_slots(&journal, config, date)?;
             ensure!(day.last()? == last, "input changed while sealing {date}");
             let bytes = zstd::stream::encode_all(serde_json::to_vec(&day)?.as_slice(), 3)?;
             let key = day.key(&sha256(&bytes))?;

@@ -17,6 +17,7 @@ fn work_volume_is_exclusive_and_refuses_collector_state() -> Result<()> {
 fn config() -> Result<Config> {
     let mut config = Config::from_toml(include_str!("../../../../config/feeds.toml"))?;
     config.profile = Profile::All;
+    config.feed_additions.clear();
     config.agencies.truncate(1);
     let agency = &mut config.agencies[0];
     agency.enabled = true;
@@ -163,6 +164,28 @@ async fn missing_manifest_or_conflicting_revision_holds_publication() -> Result<
     Ok(())
 }
 
+async fn seed_predecessor(
+    data: &Path,
+    config: &Config,
+    dest: &Arc<UploadDestination>,
+    prior: NaiveDate,
+) -> Result<()> {
+    let outbox = data.join("outbox");
+    let mut j = Journal::open(data)?;
+    let date = prior.succ_opt().unwrap();
+    j.commit(&row(config, "yesterday", prior)?, Some(EMPTY))?;
+    raw::export_page(&j, &outbox)?;
+    archive::compact_test_day(&j, &outbox, prior)?;
+    storage::upload_fixture(data, dest.clone()).await?;
+    reporting::write_daily_report(data, config, None, prior)
+        .await?
+        .context("no previous report")?;
+    while publication::prepare_between(data, config, None, prior, date).await? {}
+    storage::upload_fixture(data, dest.clone()).await?;
+    storage::publish_compatibility(data, config, dest.clone()).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn independent_nightly_rebuild_publish_retry_shadow_and_import() -> Result<()> {
     let config = config()?;
@@ -170,20 +193,11 @@ async fn independent_nightly_rebuild_publish_retry_shadow_and_import() -> Result
     let data = source.path();
     let outbox = data.join("outbox");
     let (dest, store) = storage::memory_destination();
-    let mut j = Journal::open(data)?;
     let prior: NaiveDate = "2026-10-01".parse()?;
     let date = prior.succ_opt().unwrap();
     let next = date.succ_opt().unwrap();
-    j.commit(&row(&config, "yesterday", prior)?, Some(EMPTY))?;
-    raw::export_page(&j, &outbox)?;
-    archive::compact_test_day(&j, &outbox, prior)?;
-    storage::upload_fixture(data, dest.clone()).await?;
-    reporting::write_daily_report(data, &config, None, prior)
-        .await?
-        .context("no previous report")?;
-    while publication::prepare_between(data, &config, None, prior, date).await? {}
-    storage::upload_fixture(data, dest.clone()).await?;
-    storage::publish_compatibility(data, &config, dest.clone()).await?;
+    seed_predecessor(data, &config, &dest, prior).await?;
+    let mut j = Journal::open(data)?;
     j.commit(&row(&config, "today", date)?, Some(EMPTY))?;
     raw::export_page(&j, &outbox)?;
     storage::upload_outbox(data, dest.clone()).await?;
@@ -310,5 +324,136 @@ async fn independent_nightly_rebuild_publish_retry_shadow_and_import() -> Result
     );
     fs::write(outbox.join(&day.manifests[0].key), b"bad locator")?;
     assert!(reopened.captures_after(1, 2).is_err());
+    Ok(())
+}
+
+#[test]
+fn decatur_history_preserves_the_certified_predecessor() -> Result<()> {
+    let mut config = Config::from_toml(include_str!("../../../../config/feeds.toml"))?;
+    let tmp = tempfile::tempdir()?;
+    let j = Journal::open(tmp.path())?;
+    let (start, end) = reporting::bounds("2026-12-17".parse()?)?;
+    // Decatur is absent from the canary scheduler.
+    assert!(history::origins(&j, &config, end)?.is_empty());
+    assert_eq!(
+        history::resolve(&config, &[], end)?.active_feeds().count(),
+        11
+    );
+    config.profile = Profile::All;
+    assert!(history::origins(&j, &config, end).is_err());
+    let origin = start + 80_427_712;
+    for id in &config.feed_additions[0].feeds {
+        j.set_state(&format!("collector.origin.{id}"), &origin.to_string())?;
+    }
+    assert!(history::origins(&j, &config, start)?.is_empty());
+    let old = history::resolve(&config, &[], start)?;
+    assert_eq!(old.active_feeds().count(), 67);
+    // Digest of the original 2026-12-16 v2 certificate, before feed history.
+    assert_eq!(
+        history::signature(&old)?,
+        "86517b2dd34841aea3ee5822eb0581b6f90893b10d387035d9742dbcbab65a0e"
+    );
+    assert_eq!(history::origins(&j, &config, end)?, [origin]);
+    let active = history::resolve(&config, &[origin], end)?;
+    assert_eq!(active.active_feeds().count(), 70);
+    assert!(history::resolve(&config, &[end], end).is_err());
+    j.set_state("collector.origin.decatur-il-vp", &(origin + 1).to_string())?;
+    assert!(history::origins(&j, &config, end).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixed_start_replays_old_and_mixed_days_without_republishing() -> Result<()> {
+    let old = config()?;
+    let source = tempfile::tempdir()?;
+    let data = source.path();
+    let work = tempfile::tempdir()?;
+    let outbox = data.join("outbox");
+    let (dest, store) = storage::memory_destination();
+    let prior: NaiveDate = "2026-10-01".parse()?;
+    let first = prior.succ_opt().unwrap();
+    let date = first.succ_opt().unwrap();
+    let cutoff = date.succ_opt().unwrap();
+    seed_predecessor(data, &old, &dest, prior).await?;
+    let mut j = Journal::open(data)?;
+    j.set_state(FENCE, &first.to_string())?;
+    j.commit(&row(&old, "first", first)?, Some(EMPTY))?;
+    raw::export_page(&j, &outbox)?;
+    storage::upload_outbox(data, dest.clone()).await?;
+    assert!(prepare_nightly_inputs(data, &old, first, date)?);
+    storage::upload_outbox(data, dest.clone()).await?;
+    process(work.path(), &old, &dest, Some(&dest), first, date).await?;
+    import_nightly(data, &dest).await?;
+    let previous = list(&store, COMPLETE)
+        .await?
+        .pop()
+        .context("missing proof")?;
+    let etag = store.head(&ObjectPath::parse(&previous)?).await?.e_tag;
+
+    // Existing feed polls once before the release. The new feed has two
+    // daily slots, one before activation and one after.
+    let mut new = old.clone();
+    new.version = "next".into();
+    let mut added = Config::from_toml(include_str!("../../../../config/feeds.toml"))?
+        .agencies
+        .remove(1);
+    added.feeds.truncate(1);
+    added.feeds[0].interval_seconds = 43_200;
+    let id = added.feeds[0].id.clone();
+    new.feed_additions.push(crate::config::FeedAddition {
+        previous_version: old.version.clone(),
+        feeds: vec![id.clone()],
+        activated_at_ms: None,
+    });
+    new.agencies.push(added);
+    let origin = reporting::bounds(date)?.0 + 54_000_000;
+    j.set_state(&format!("collector.origin.{id}"), &origin.to_string())?;
+    let morning = row(&old, "before", date)?;
+    assert!(morning.scheduled_at < origin);
+    j.commit(&morning, Some(EMPTY))?;
+    raw::export_page(&j, &outbox)?;
+    storage::upload_outbox(data, dest.clone()).await?;
+    let err = prepare_nightly_inputs(data, &new, first, cutoff).unwrap_err();
+    assert!(err.to_string().contains(&id));
+    assert!(j.get_state(&format!("nightly.input.{date}"))?.is_none());
+
+    let mut only_added = new.clone();
+    only_added.agencies.remove(0);
+    let evening = row(&only_added, "after", date)?;
+    assert!(evening.scheduled_at >= origin);
+    j.commit(&evening, Some(EMPTY))?;
+    raw::export_page(&j, &outbox)?;
+    storage::upload_outbox(data, dest.clone()).await?;
+    assert!(prepare_nightly_inputs(data, &new, first, cutoff)?);
+    storage::upload_outbox(data, dest.clone()).await?;
+    let (key, mut day) = control::latest(&dest, date)
+        .await?
+        .context("missing input")?;
+    assert_eq!(day.activations, [origin]);
+    assert!(day.verified_config(&old).is_err());
+    day.activations[0] += 1;
+    assert!(day.verified_config(&new).is_err());
+    process(work.path(), &new, &dest, Some(&dest), first, cutoff).await?;
+    process(work.path(), &new, &dest, Some(&dest), first, cutoff).await?;
+    assert_eq!(list(&store, COMPLETE).await?.len(), 2);
+    assert_eq!(
+        store.head(&ObjectPath::parse(&previous)?).await?.e_tag,
+        etag
+    );
+    import_nightly(data, &dest).await?;
+    assert_eq!(j.get_state(&format!("nightly.imported.{date}"))?, Some(key));
+    let report = reference(&store, date).await?;
+    let path = format!(
+        "{DAILY_REPORT_PREFIX}date={date}/{}.json",
+        report.source_set_sha256
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&read(&store, &path, MAX_MANIFEST_BYTES).await?)?;
+    assert_eq!(report["schedule_coverage"], "complete");
+    assert_eq!(report["feed_additions"][0]["activated_at_ms"], origin);
+    assert_eq!(report["feeds"][&id]["expected_slots"], 1);
+    assert_eq!(report["journal_metrics"]["attempts"], 2);
+    assert_eq!(report["parquet_sources"].as_array().unwrap().len(), 2);
+    process(work.path(), &new, &dest, None, first, cutoff).await?;
     Ok(())
 }

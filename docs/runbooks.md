@@ -62,8 +62,8 @@ to deployment health. [Railway service metrics](https://docs.railway.com/observa
 ## Add a publisher
 
 Add its agency record, static URL, and expanded realtime URLs to
-`config/feeds.toml`. Use unique stable agency and feed IDs and preserve
-existing IDs when URLs change for the same feed. Adjust the expected counts
+`config/feeds.toml`. Use unique stable agency and feed IDs. Assign a new feed
+ID if the source URL or feed kind changes. Adjust the expected counts
 and increment the configuration version. Set a publisher-specific polling
 interval when required. Use `headers_from_env` for secret headers and
 `query_from_env` for secret query parameters. Query credentials require HTTPS
@@ -71,6 +71,21 @@ and are applied only to the request, with redirects disabled.
 Test a representative fixture and run `validate-config` before enabling
 the agency in the deployment profile. Keep realtime conditional requests
 disabled until the publisher's validator behavior is verified.
+
+For each release that adds realtime feeds, append one `[[feed_additions]]`
+entry in deployment order. Set `previous_version` to the previous release's
+`version` and list every newly enabled feed ID in `feeds`. Keep earlier entries
+unchanged. This history covers additions only. Removing feeds, changing
+intervals or editing historical source metadata requires a separate migration.
+
+Deploy the same revision to the collector and the independent nightly service.
+The collector reads the shared boot time of each new group from
+`collector.origin.<feed_id>` in its journal. It includes these UTC millisecond
+timestamps in the certified day. Missing or inconsistent origins hold
+certification. Never infer an origin from the first successful response.
+Verify that existing feeds have a full day of slots and each new feed starts
+at its first staggered slot at or after activation. The transition report
+lists the affected feeds, previous version and `activated_at_ms`.
 
 ## Diagnose collection and upload failures
 
@@ -197,6 +212,15 @@ fence or compact rows. Checkpoints are private scheduler recovery evidence,
 and require reconciliation with later raw pages, outstanding reservations,
 validator bodies and the local tail before a replacement collector can start.
 There is no automatic failover or permission to delete raw data.
+
+If a feed addition blocked certification, update the collector first and
+wait for `sealed nightly raw input` with owner `nightly`. Confirm the revision
+is in B2 and the previous cron invocation has exited before running the
+matching nightly release. Keep `--from 2026-12-16`. The publisher checks the
+historical configuration and existing completion proof before skipping a
+completed revision. For December 17 UTC the expected total is 193,557 slots
+across 67 full-day feeds and three Decatur feeds with 199 slots each.
+Check the next UTC day for 201,600 slots if the 70-feed schedule is unchanged.
 
 ## Verify a full day from B2 raw packs
 

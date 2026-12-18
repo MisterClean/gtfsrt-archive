@@ -1,6 +1,7 @@
 //! The collector seals an input revision. Only a separate, locked process
 //! may publish that revision. Its scratch database is always reconstructible.
 pub(crate) mod control;
+mod history;
 mod publish;
 
 use std::{fs::OpenOptions, path::PathBuf, time::Duration};
@@ -33,6 +34,8 @@ struct Day {
     date: NaiveDate,
     destination: String,
     config: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    activations: Vec<i64>,
     owner: String,
     // These plans contain no files yet. Each generation is a digest over
     // the original sequence and all capture metadata, including body hashes.
@@ -64,15 +67,6 @@ impl Day {
             self.last()?
         ))
     }
-}
-
-fn signature(config: &Config) -> Result<String> {
-    let feeds: Vec<_> = config.active_feeds().map(|(a, f)| (&a.id, &f.id)).collect();
-    Ok(sha256(&serde_json::to_vec(&(
-        &config.version,
-        feeds,
-        publication::config_signature(config, None)?,
-    ))?))
 }
 
 fn lock_work(path: &Path) -> Result<std::fs::File> {
@@ -164,10 +158,7 @@ async fn rehearse(
     let (key, day) = control::latest(input, date)
         .await?
         .context("retry requires certified input")?;
-    ensure!(
-        day.config == signature(config)?,
-        "configuration changed for {date}"
-    );
+    day.verified_config(config)?;
     let prior = reference(
         input.store.as_ref(),
         date.pred_opt().context("no previous UTC date")?,
@@ -211,10 +202,6 @@ async fn process(
             }
             anyhow::bail!("missing certified input for {date}");
         };
-        ensure!(
-            day.config == signature(config)?,
-            "configuration changed for {date}"
-        );
         run_day(work, config, input, writer, &key, &day).await?;
         date = date.succ_opt().context("nightly date overflow")?;
     }
@@ -371,6 +358,7 @@ async fn run_day(
     day: &Day,
 ) -> Result<()> {
     let date = day.date;
+    let historical = day.verified_config(config)?;
     let previous = date.pred_opt().context("no previous UTC date")?;
     let prior = reference(input.store.as_ref(), previous).await?;
     let revision = revision_id(key, &prior.source_set_sha256)?;
@@ -390,7 +378,7 @@ async fn run_day(
     let reader = Reader::new(input.store.as_ref());
     let mut stats = metrics(date, day.manifests.len());
     rebuild(data, &reader, day, &mut stats).await?;
-    crate::reporting::check_slots(&Journal::open(data)?, config, date)?;
+    crate::reporting::check_slots(&Journal::open(data)?, &historical, date)?;
     control::check_current(input, key, date).await?;
     if let Some(output) = writer {
         storage::upload_nightly_outbox(data, Arc::clone(output)).await?;
@@ -400,7 +388,7 @@ async fn run_day(
         publish::check_replay(data, &report, &reader).await?;
         stats.source_set_sha256 = report.source_set_sha256;
     }
-    publish::prepare(data, config, &reader, day, &prior).await?;
+    publish::prepare(data, &historical, &reader, day, &prior).await?;
     control::check_current(input, key, date).await?;
     ensure!(
         reference(input.store.as_ref(), previous)
@@ -410,6 +398,7 @@ async fn run_day(
         "previous day changed"
     );
     if let Some(output) = writer {
+        // The shared inventory must retain feeds added after a repaired date.
         publish::finish(data, config, input, output, day, key, &done).await?;
     } else {
         publish::compare_compat(data, &reader, day).await?;
