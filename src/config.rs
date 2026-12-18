@@ -24,10 +24,22 @@ type Headers = BTreeMap<String, String>;
 pub struct Config {
     pub version: String,
     #[serde(default)]
+    pub(crate) feed_additions: Vec<FeedAddition>,
+    #[serde(default)]
     pub profile: Profile,
     pub expected: ExpectedCounts,
     pub collector: CollectorConfig,
     pub agencies: Vec<AgencyConfig>,
+}
+
+/// An additive catalog change. Only the collector can supply a schedule origin.
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FeedAddition {
+    pub previous_version: String,
+    pub feeds: Vec<String>,
+    #[serde(skip_deserializing)]
+    pub activated_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -213,6 +225,22 @@ impl Config {
             "expected manifest counts {:?}, got {counts:?}",
             self.expected
         );
+        let mut versions = HashSet::from([&self.version]);
+        let mut added = HashSet::new();
+        for change in &self.feed_additions {
+            ensure!(
+                !change.previous_version.trim().is_empty()
+                    && versions.insert(&change.previous_version)
+                    && !change.feeds.is_empty(),
+                "feed additions require distinct versions and nonempty feed lists"
+            );
+            for id in &change.feeds {
+                ensure!(
+                    feed_ids.contains(id) && added.insert(id),
+                    "unknown or repeated feed addition {id}"
+                );
+            }
+        }
         Ok(())
     }
 }

@@ -184,9 +184,9 @@ impl Schedule {
         })
     }
 
-    fn record(&mut self, capture: &Capture, feed: &mut FeedReport, version: &str) {
+    fn record(&mut self, capture: &Capture, feed: &mut FeedReport, versions: &Versions) {
         let offset = capture.scheduled_at.saturating_sub(self.first);
-        if capture.config_version != version
+        if !versions.matches(capture)
             || capture.agency_id != self.agency
             || offset < 0
             || offset % self.interval_ms != 0
@@ -208,8 +208,44 @@ impl Schedule {
     }
 }
 
+struct Versions {
+    current: String,
+    // Each boundary names the version immediately before it.
+    changes: Vec<(i64, String)>,
+}
+
+impl Versions {
+    fn at_index(&self, index: usize) -> &str {
+        self.changes
+            .get(index)
+            .map_or(&self.current, |(_, previous)| previous)
+    }
+
+    fn matches(&self, capture: &Capture) -> bool {
+        let index = self
+            .changes
+            .partition_point(|(at, _)| *at <= capture.scheduled_at);
+        if capture.config_version == self.at_index(index) {
+            return true;
+        }
+        // plan_recovery records missed slots under the restarting version.
+        // Only a payload-free offline gap can cross that boundary.
+        capture.outcome == "skipped"
+            && capture.error_category.as_deref() == Some("offline")
+            && capture.started_at.is_none()
+            && capture.http_status.is_none()
+            && capture.payload_sha256.is_none()
+            && capture.payload_length.is_none()
+            && self
+                .changes
+                .get(index)
+                .is_some_and(|(at, _)| capture.completed_at >= *at)
+            && capture.config_version == self.at_index(index + 1)
+    }
+}
+
 struct Observations {
-    version: String,
+    versions: Versions,
     schedules: BTreeMap<String, Schedule>,
     feeds: BTreeMap<String, FeedReport>,
 }
@@ -218,13 +254,23 @@ impl Observations {
     fn new(config: &Config, start: i64, end: i64) -> Result<Self> {
         let mut schedules = BTreeMap::new();
         let mut feeds = BTreeMap::new();
+        let mut changes = Vec::new();
+        let mut origins = BTreeMap::new();
+        for change in &config.feed_additions {
+            if let Some(at) = change.activated_at_ms {
+                changes.push((at, change.previous_version.clone()));
+                for id in &change.feeds {
+                    origins.insert(id, at);
+                }
+            }
+        }
         for (agency, feed) in config.active_feeds() {
             let schedule = Schedule::new(
                 &agency.id,
                 &feed.id,
                 feed.interval_seconds,
                 feed.kind == FeedKind::VehiclePositions,
-                start,
+                origins.get(&feed.id).copied().unwrap_or(start).max(start),
                 end,
             )?;
             feeds.insert(
@@ -238,7 +284,10 @@ impl Observations {
             schedules.insert(feed.id.clone(), schedule);
         }
         Ok(Self {
-            version: config.version.clone(),
+            versions: Versions {
+                current: config.version.clone(),
+                changes,
+            },
             schedules,
             feeds,
         })
@@ -269,7 +318,7 @@ impl Observations {
         let mut vehicle_feed = true;
         if let Some(schedule) = self.schedules.get_mut(&capture.feed_id) {
             vehicle_feed = schedule.track_vehicles;
-            schedule.record(capture, feed, &self.version);
+            schedule.record(capture, feed, &self.versions);
         } else {
             feed.outside_configured_schedule += 1;
         }
@@ -450,6 +499,8 @@ struct DailyReport {
     parquet_deadline_met: bool,
     source_set_sha256: String,
     config_version_for_schedule_proof: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    feed_additions: Vec<crate::config::FeedAddition>,
     schedule_coverage: &'static str,
     header_stale_after_seconds: u64,
     vehicle_stale_after_seconds: u64,
@@ -565,6 +616,16 @@ pub async fn write_daily_report(
         parquet_deadline_met: verified_at <= plan.parquet_deadline_ms,
         source_set_sha256: plan.marker.source_set_sha256.clone(),
         config_version_for_schedule_proof: config.version.clone(),
+        feed_additions: config
+            .feed_additions
+            .iter()
+            .filter(|change| {
+                change
+                    .activated_at_ms
+                    .is_some_and(|at| (plan.start..plan.end).contains(&at))
+            })
+            .cloned()
+            .collect(),
         schedule_coverage: if full_schedule {
             "complete"
         } else {
@@ -625,14 +686,19 @@ pub(crate) fn check_slots(journal: &Journal, config: &Config, date: NaiveDate) -
         }
     }
     ensure!(
-        !observations.schedules.is_empty()
-            && observations
-                .feeds
-                .values()
-                .all(|f| f.expected_slots == Some(f.accounted_slots)
-                    && f.outside_configured_schedule == 0),
-        "unaccounted feed slots on {date}"
+        !observations.schedules.is_empty(),
+        "no active feeds on {date}"
     );
+    for (id, feed) in &observations.feeds {
+        ensure!(
+            feed.expected_slots == Some(feed.accounted_slots)
+                && feed.outside_configured_schedule == 0,
+            "unaccounted feed slots on {date} for {id}: expected {:?}, accounted {}, outside {}",
+            feed.expected_slots,
+            feed.accounted_slots,
+            feed.outside_configured_schedule
+        );
+    }
     Ok(())
 }
 
@@ -1243,6 +1309,52 @@ mod tests {
             collector_version: "test".to_owned(),
             schema_version: SCHEMA_VERSION,
         }
+    }
+
+    #[test]
+    fn transition_counts_only_active_slots_and_preserves_offline_recovery() -> Result<()> {
+        let mut config = Config::from_toml(include_str!("../config/feeds.toml"))?;
+        config.profile = crate::config::Profile::All;
+        let (start, end) = bounds("2026-12-17".parse()?)?;
+        let boot = start + 80_427_712;
+        config.feed_additions[0].activated_at_ms = Some(boot);
+        let mut day = Observations::new(&config, start, end)?;
+        let slots =
+            |obs: &Observations| obs.schedules.values().map(|s| s.slots.len()).sum::<usize>();
+        assert_eq!(slots(&day), 67 * 2_880 + 3 * 199);
+        assert_eq!(
+            slots(&Observations::new(&config, end, end + DAY_MS)?),
+            70 * 2_880
+        );
+
+        let first = day.schedules["decatur-il-vp"].first;
+        let mut row = observation(&config, "fixture", first - 30_000, None);
+        row.agency_id = "decatur-il".into();
+        row.feed_id = "decatur-il-vp".into();
+        day.record(&row, None)?;
+        assert_eq!(day.feeds["decatur-il-vp"].outside_configured_schedule, 1);
+        row.scheduled_at = first;
+        day.record(&row, None)?;
+        assert_eq!(day.feeds["decatur-il-vp"].accounted_slots, 1);
+
+        let mut gap = observation(&config, "restart", boot - 1, None);
+        assert!(!day.versions.matches(&gap));
+        gap.started_at = None;
+        gap.http_status = None;
+        gap.outcome = "skipped".into();
+        gap.error_category = Some("offline".into());
+        gap.completed_at = boot - 1;
+        assert!(!day.versions.matches(&gap));
+        gap.completed_at = boot;
+        assert!(day.versions.matches(&gap));
+        gap.config_version = "unknown".into();
+        assert!(!day.versions.matches(&gap));
+        gap.config_version
+            .clone_from(&config.feed_additions[0].previous_version);
+        assert!(day.versions.matches(&gap));
+        gap.scheduled_at = boot;
+        assert!(!day.versions.matches(&gap));
+        Ok(())
     }
 
     #[test]
